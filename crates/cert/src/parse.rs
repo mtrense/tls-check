@@ -34,6 +34,15 @@ pub struct ParsedChain {
     pub certificates: Vec<Certificate>,
     /// `cert.unparseable` (`CRIT`) per certificate that could not be parsed.
     pub findings: Vec<Finding>,
+    /// Whether the first certificate sent (the leaf) could be parsed, i.e. `certificates[0]` is the leaf.
+    pub leaf_parsed: bool,
+}
+
+impl ParsedChain {
+    /// The leaf certificate, `None` if the chain is empty or the leaf could not be parsed.
+    pub fn leaf(&self) -> Option<&Certificate> {
+        self.leaf_parsed.then(|| self.certificates.first()).flatten()
+    }
 }
 
 /// Parses one DER-encoded certificate.
@@ -71,10 +80,13 @@ pub fn parse(der: &[u8]) -> Result<Certificate, ParseError> {
 
 /// Parses every certificate of a chain as sent by the server (leaf first).
 pub fn parse_chain<C: AsRef<[u8]>>(chain: &[C]) -> ParsedChain {
-    let mut parsed = ParsedChain { certificates: Vec::new(), findings: Vec::new() };
+    let mut parsed = ParsedChain { certificates: Vec::new(), findings: Vec::new(), leaf_parsed: false };
     for (i, der) in chain.iter().enumerate() {
         match parse(der.as_ref()) {
-            Ok(cert) => parsed.certificates.push(cert),
+            Ok(cert) => {
+                parsed.leaf_parsed |= i == 0;
+                parsed.certificates.push(cert);
+            }
             Err(e) => parsed.findings.push(
                 Finding::new(
                     "cert.unparseable",
@@ -375,6 +387,15 @@ mod tests {
         assert_eq!(finding.severity, Severity::Crit);
         assert_eq!(finding.title, "Certificate #1 of the chain cannot be parsed");
         assert!(finding.detail.is_some());
+        assert_eq!(parsed.leaf().map(|c| c.serial.as_str()), Some("01"));
+    }
+
+    #[test]
+    fn no_leaf_when_the_first_certificate_is_unparseable() {
+        let parsed = parse_chain(&[b"junk".to_vec(), ec_p256()]);
+        assert_eq!(parsed.certificates.len(), 1);
+        assert_eq!(parsed.leaf(), None);
+        assert_eq!(parse_chain::<Vec<u8>>(&[]).leaf(), None);
     }
 
     #[test]

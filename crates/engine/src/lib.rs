@@ -130,12 +130,14 @@ async fn quick_with<C: Connector>(
     // The connection is not used any further; dropping it closes the socket.
     let negotiated = handshaken.negotiated;
     let chain = cert::parse_chain(&handshaken.chain);
+    let hostname_finding = chain.leaf().and_then(|leaf| cert::check_hostname(&target.host, leaf));
 
     let mut report = Report::new(target.clone());
     report.findings.extend(resolution.findings());
     report.findings.extend(connection_findings);
     report.findings.extend(negotiated.findings());
     report.findings.extend(chain.findings);
+    report.findings.extend(hostname_finding);
     report.connection = Some(connection);
     report.handshake = Some(handshake_summary(&negotiated));
     report.chain = chain.certificates;
@@ -298,6 +300,50 @@ mod tests {
         let issuers: Vec<_> = report.chain.iter().map(|c| c.issuer.as_str()).collect();
         assert_eq!(issuers, ["CN=Test Intermediate", "CN=Test Root"]);
         assert_eq!(report.chain[1].subject, "CN=Test Intermediate");
+    }
+
+    #[tokio::test]
+    async fn hostname_mismatch_is_critical() {
+        let (client, _server) =
+            testkit::serve(testkit::server_config(testkit::self_signed(&["other.example"]), &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options())
+                .await
+                .unwrap();
+
+        assert_eq!(ids(&report), ["cert.hostname_mismatch"]);
+        assert_eq!(report.worst_severity(), Some(Severity::Crit));
+    }
+
+    #[tokio::test]
+    async fn ip_target_matches_ip_san() {
+        let (client, _server) =
+            testkit::serve(testkit::server_config(testkit::self_signed(&["192.0.2.1"]), &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report = quick_with(&dns_v4("192.0.2.9"), &connector, &"192.0.2.1".parse().unwrap(), &options())
+            .await
+            .unwrap();
+
+        assert_eq!(report.findings, []);
+    }
+
+    #[tokio::test]
+    async fn unparseable_leaf_is_not_hostname_checked() {
+        let mut identity = testkit::with_intermediate(&["example.com"]);
+        identity.chain[0] = rustls::pki_types::CertificateDer::from(b"junk".to_vec());
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options())
+                .await
+                .unwrap();
+
+        // The intermediate (now chain[0]) must not be mistaken for the leaf.
+        assert_eq!(ids(&report), ["cert.unparseable"]);
     }
 
     #[tokio::test]
