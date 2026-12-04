@@ -100,7 +100,7 @@ Notes / deviations:
 - `--warn-days` must be greater than `--crit-days` (usage error otherwise); `--ip` conflicts with `--all-ips`, `-4`, `-6`.
 - Hostnames: ASCII only, lowercased, trailing dot removed, labels may contain `_`; internationalized names are rejected with a hint to use punycode (see M4).
 - Live-network tests must be `#[ignore]`d; `just test-live` runs them, `just test`/`just coverage` skip them.
-- CI workflow written (actions pinned to commit SHAs, tools pinned: just 1.59.0, cargo-deny 0.22.3, cargo-tarpaulin 0.37.6) but not yet run on GitHub — verify on first push.
+- CI workflow written (actions pinned to commit SHAs, tools pinned: just 1.59.0, cargo-deny 0.22.3, cargo-tarpaulin 0.37.6); green on ubuntu-latest and macos-latest since the first push (`6ae717f`).
 - `deny.toml`: `multiple-versions = "deny"`, `openssl`/`openssl-sys`/`native-tls` banned, crates.io only.
 
 Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `just check` passes locally and in CI.
