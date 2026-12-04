@@ -20,19 +20,24 @@ pub use exit::Exit;
 
 /// Runs `tls-check` with the given command line (including the program name),
 /// writing regular output to `out` and diagnostics to `err`.
+///
+/// Human output is colored when the process's stdout supports it (a terminal, `NO_COLOR` unset or
+/// `0`, `TERM` not `dumb`; `FORCE_COLOR`/`CLICOLOR_FORCE` force it) and `--no-color` is not given.
 pub fn run<I, T>(command_line: I, out: &mut impl Write, err: &mut impl Write) -> Exit
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    run_with(command_line, out, err, tls_check_engine::quick_blocking)
+    let terminal_color = supports_color::on(supports_color::Stream::Stdout).is_some();
+    run_with(command_line, out, err, terminal_color, tls_check_engine::quick_blocking)
 }
 
-/// [`run`] with the check itself injected, so tests need no network.
+/// [`run`] with color support and the check itself injected, so tests need no terminal or network.
 fn run_with<I, T>(
     command_line: I,
     out: &mut impl Write,
     err: &mut impl Write,
+    terminal_color: bool,
     check: impl FnOnce(&Target, &Options) -> Result<Report, CheckError>,
 ) -> Exit
 where
@@ -65,7 +70,7 @@ where
     let options = Options { timeout: args.timeout };
     match check(&args.target, &options) {
         Ok(report) => {
-            let _ = render::plain(&report, out);
+            let _ = render::human(&report, terminal_color && !args.no_color, out);
             Exit::from_worst_severity(report.worst_severity())
         }
         Err(e) => {
@@ -144,10 +149,32 @@ mod tests {
         args: &[&str],
         check: impl FnOnce(&Target, &Options) -> Result<Report, CheckError>,
     ) -> (Exit, String, String) {
+        check_capture_with_terminal(args, false, check)
+    }
+
+    fn check_capture_with_terminal(
+        args: &[&str],
+        terminal_color: bool,
+        check: impl FnOnce(&Target, &Options) -> Result<Report, CheckError>,
+    ) -> (Exit, String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let command_line = std::iter::once("tls-check").chain(args.iter().copied());
-        let exit = run_with(command_line, &mut out, &mut err, check);
+        let exit = run_with(command_line, &mut out, &mut err, terminal_color, check);
         (exit, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn colors_follow_terminal_support_and_no_color_flag() {
+        for (args, terminal_color, colored) in [
+            (&["example.com"][..], true, true),
+            (&["example.com"], false, false),
+            (&["--no-color", "example.com"], true, false),
+            (&["--no-color", "example.com"], false, false),
+        ] {
+            let (_, out, _) =
+                check_capture_with_terminal(args, terminal_color, |_, _| Ok(report_with(&[Severity::Warn])));
+            assert_eq!(out.contains('\x1b'), colored, "{args:?} terminal_color={terminal_color}: {out:?}");
+        }
     }
 
     fn report_with(severities: &[Severity]) -> Report {
@@ -165,7 +192,7 @@ mod tests {
                 Ok(report_with(&[]))
             });
         assert_eq!(exit, Exit::Ok);
-        assert_eq!(out, "Target     example.com:443\nNo findings\n");
+        assert_eq!(out, "Connection\n  Target       example.com:443\n\nFindings\n  No findings\n");
         assert_eq!(err, "");
     }
 

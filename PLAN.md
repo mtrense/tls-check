@@ -118,7 +118,7 @@ Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `jus
 - [x] Wire the internal crate dependencies (`cli → engine → net/…`) and add them to `[workspace.dependencies]` as they are first used (`cli → engine → net → model` done; `cert`/`probe`/`online` get wired in M2/M6/M7 when first used)
 - [x] `cargo deny`: rustls/aws-lc-rs/hickory/tokio likely introduce duplicate crate versions; add targeted `[bans] skip` entries with a reason rather than relaxing `multiple-versions` (done along with the DNS work, see notes; `cargo deny check` green)
 - [x] `model`: `Handshake` fields are plain strings for now (version, cipher suite, group); switch to registry types once M7 adds them, or keep strings and add IDs (`net::Negotiated` keeps the rustls code points, so IDs are available); `sct_count: usize` cannot distinguish "0 SCTs" from "not counted yet" — consider `Option<usize>` or filling it in M2 (decided: keep names and add IDs via `model::CodePoint`, `sct_count: Option<usize>`, see notes)
-- [ ] `cli`: human renderer: sectioned output (Connection / Handshake / Certificate / Findings), colors, TTY detection, `NO_COLOR`, `--no-color`; show SCT count once `Handshake::sct_count` is `Some` (replaces the interim plain renderer `crates/cli/src/render.rs`, which prints aligned `Label value` lines + findings `SEV title (id)` and is already tested; `--no-color` is currently accepted and has nothing to disable)
+- [x] `cli`: human renderer: sectioned output (Connection / Handshake / Certificate / Findings), colors, TTY detection, `NO_COLOR`, `--no-color`; show SCT count once `Handshake::sct_count` is `Some`
 - [x] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages (`net::DnsError` already has `Display` messages prefixed `DNS:`; NXDOMAIN, no A/AAAA, query failure and resolver config errors are distinct variants; `net::ConnectError` has messages prefixed `connect:` listing every failed address with its reason; `net::HandshakeError` messages are prefixed `TLS handshake:`)
 
 Notes:
@@ -148,12 +148,16 @@ Notes:
 - `model::CodePoint { id: u16, name: String }` (`crates/model/src/report.rs`): IANA code point plus display name (hex if unnamed), `Display` = name, JSON `{"id": 772, "name": "TLSv1.3"}` (id decimal). `Handshake::{version, cipher_suite}: CodePoint`, `key_exchange_group: Option<CodePoint>`; the engine fills the ids via `u16::from(rustls wire type)`. Placeholder until the M7 registry types exist. `Handshake::sct_count: Option<usize>`, `None` = not counted (the renderer does not show SCTs yet).
 - Options parsed but not implemented yet make the run fail with `error: <option> is not yet implemented` (exit 3) before any network access: `Args::unimplemented_option()` in `crates/cli/src/args.rs` lists `--full`, `--json`, `--all-ips`, `-4`, `-6`, `--ip`, `--sni`, `--no-sni`, `--starttls`, `--no-starttls`, `--alpn`, `--client-cert`, `--ca-file`; remove each entry (and its test case) when implementing it. `--quick`, `--online`, `--offline` (nothing but the target is contacted yet), `--timeout`, `--no-color`, `--warn-days`/`--crit-days` are accepted (the latter two have no effect until M2).
 
-Demo: `tls-check example.com` shows connection and handshake details; `tls-check 127.0.0.1:1` exits 3.
+- Human renderer (`crates/cli/src/render.rs`, `render::human(report, color, out)`): bold section headings, rows `  <label padded to 12> <value>`; Connection and Findings always shown, Handshake only with a handshake, Certificate only with a non-empty chain (`#<i> Subject` / `Issuer` per certificate, placeholder until M2), `SCTs` row only when `sct_count` is `Some`, handshake time labeled `Time`. Findings as `  <SEV padded to 4>  <title> (<id>)` plus indented detail; colors: OK green, INFO cyan, WARN yellow, CRIT bold red, id dimmed, values unstyled. Severity is padded *before* styling so columns stay aligned. Findings are rendered in report order (not sorted by severity).
+- Color decision: `cli::run` asks `supports-color` for stdout (TTY, `NO_COLOR` set and not `0`, `TERM=dumb`; `FORCE_COLOR`/`CLICOLOR_FORCE` force colors and win over `NO_COLOR` — the crate's behavior, accepted), `--no-color` always disables; `run_with` gets the terminal result injected (`terminal_color: bool`). Deps `owo-colors` 4 and `supports-color` 3 (pulls `is_ci`), no `cargo deny` changes needed.
+- `model::Severity`/`Grade` `Display` now use `f.pad`, so width/alignment format specs work (previously `{:<4}` was ignored).
+
+Demo: `tls-check example.com` shows connection and handshake details (colored on a terminal, plain with `--no-color`, `NO_COLOR=1` or when piped); `tls-check 127.0.0.1:1` exits 3.
 
 ## M2 – Certificate analysis and trust
 
 - [ ] `model`: `Certificate` is a placeholder (subject, issuer only) — extend with the fields below; `Report::chain` is still empty: the engine (`quick_with`) discards `Handshaken::chain` and `Handshaken::signature` — fill the chain from there
-- [ ] `cert`: parse chain with `x509-parser`: subject, SANs, issuer, serial, fingerprints, key type/size, signature algorithm, validity
+- [ ] `cert`: parse chain with `x509-parser`: subject, SANs, issuer, serial, fingerprints, key type/size, signature algorithm, validity (extend the Certificate section of `cli::render::human`, which currently prints only `#<i> Subject`/`Issuer` rows per chain entry and is hidden while the chain is empty)
 - [ ] `cert`: hostname match (incl. wildcards, IP SANs), finding `CRIT` on mismatch
 - [ ] `cert`: expiry rules: expired / not yet valid → `CRIT`; < 3 days → `CRIT`; < ⅓ lifetime → `WARN`; `--warn-days`/`--crit-days` overrides (currently parsed but not passed on: add them to `engine::Options`)
 - [ ] `cert`: key and signature rules: RSA < 2048, SHA-1 on non-root, weak EC curves
@@ -169,7 +173,7 @@ Demo: `tls-check expired.badssl.com`, `wrong.host.badssl.com`, `self-signed.bads
 
 - [ ] `cli`: `--json` renderer serializing the full `Report` (remove `--json` from `Args::unimplemented_option`), findings with stable string IDs (e.g. `cert.expired`, `kx.no_pq`, `dns.partial_failure`); consider a central list of finding IDs so they stay stable/documented
 - [ ] `model`: document the JSON schema (versioned field `schema_version`); `CodePoint` serializes as `{"id": <decimal u16>, "name": …}` — decide whether ids should be hex strings (`"0x1301"`, as TLS docs write them) or numbers; decide serialization of `Duration` (serde default is `{secs, nanos}`, probably milliseconds is nicer) and of `Host` (currently `{"type": "name"|"ip", "value": …}`)
-- [ ] `cli`: snapshot tests (`insta`) for human and JSON output against local fixtures
+- [ ] `cli`: snapshot tests (`insta`) for human and JSON output against local fixtures (replace the hand-written expected strings in `crates/cli/src/render.rs` tests; JSON output must never contain color escapes, ignore `terminal_color` there)
 
 Demo: `tls-check --json example.com | jq .findings`.
 
@@ -231,7 +235,7 @@ Demo: `tls-check --full tls-v1-0.badssl.com:1010`, `rc4.badssl.com`, `3des.badss
 - [ ] `engine`: `--full` implies `--all-ips` (unless `--ip` pins one address); per-IP consistency findings
 - [ ] `net` (request) + `engine` (finding): HSTS: single `HEAD /` for HTTP targets (ALPN or HTTPS port), parse `max-age`, `includeSubDomains`, `preload`
 - [ ] `engine`: grade calculation as documented in the README (`--full` is rejected by `Args::unimplemented_option` until the full mode exists — remove it there), with the reason for the cap shown
-- [ ] `cli`: grade in human and JSON output (full mode only)
+- [ ] `cli`: grade in human and JSON output (full mode only) (human: add a section/line to `render::human`; `Grade` `Display` honors width since M1)
 
 Demo: `tls-check --full example.com` shows a grade with explanation; a legacy fixture shows `C`/`F`.
 
@@ -253,3 +257,7 @@ Demo: download a release binary on a clean Linux box and run `tls-check --full e
 - [ ] `probe`: Ticketbleed, CCS injection
 
 Demo: findings against known-vulnerable containerized servers.
+
+## Open / later
+
+- [ ] `cli`: consider sorting findings by severity (worst first) in the human output, or a one-line summary (worst severity, counts) at the end; currently rendered in engine order

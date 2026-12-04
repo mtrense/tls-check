@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+owo-colors.workspace = true
+supports-color.workspace = true
 tls-check-engine.workspace = true
 tls-check-model.workspace = true
 

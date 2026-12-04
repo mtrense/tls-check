@@ -20,7 +20,7 @@ pub enum Severity {
 
 impl fmt::Display for Severity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        f.pad(match self {
             Severity::Ok => "OK",
             Severity::Info => "INFO",
             Severity::Warn => "WARN",
@@ -44,7 +44,7 @@ pub enum Grade {
 
 impl fmt::Display for Grade {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        f.pad(match self {
             Grade::APlus => "A+",
             Grade::A => "A",
             Grade::AMinus => "A-",
@@ -188,6 +188,12 @@ mod tests {
         let shown: Vec<_> = all.iter().map(ToString::to_string).collect();
         assert_eq!(shown, ["OK", "INFO", "WARN", "CRIT"]);
         assert_eq!(serde_json::to_string(&all).unwrap(), r#"["ok","info","warn","crit"]"#);
+    }
+
+    #[test]
+    fn severity_and_grade_display_honor_width() {
+        assert_eq!(format!("[{:<4}]", Severity::Ok), "[OK  ]");
+        assert_eq!(format!("[{:>3}]", Grade::A), "[  A]");
     }
 
     #[test]

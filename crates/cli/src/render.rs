@@ -1,41 +1,103 @@
-//! Plain-text rendering of a [`Report`].
-//!
-//! Interim format until the sectioned, colored human renderer exists (see `PLAN.md` M1).
+//! Human-readable rendering of a [`Report`]: sections, aligned `label value` lines, optional colors.
 
+use std::fmt::Display;
 use std::io::{self, Write};
 use std::time::Duration;
 
-use tls_check_model::Report;
+use owo_colors::{OwoColorize, Style};
+use tls_check_model::{Report, Severity};
 
-/// Writes `report` as aligned `label value` lines followed by the findings.
-pub(crate) fn plain(report: &Report, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "{:<10} {}", "Target", report.target)?;
+/// Width of the label column (after the two-space indent).
+const LABEL_WIDTH: usize = 12;
+
+/// Writes `report` as sections (Connection / Handshake / Certificate / Findings).
+///
+/// With `color`, headings, severities and finding ids are styled with ANSI escapes; without, the output
+/// is plain text. Sections without data are omitted (Connection and Findings are always shown).
+pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::Result<()> {
+    let p = Painter { color };
+
+    p.heading(out, "Connection")?;
+    row(out, "Target", &report.target)?;
     if let Some(conn) = &report.connection {
         let addresses: Vec<_> = conn.addresses.iter().map(ToString::to_string).collect();
-        writeln!(out, "{:<10} {}", "Addresses", addresses.join(", "))?;
-        writeln!(out, "{:<10} {} ({})", "Connected", conn.peer, millis(conn.connect_time))?;
+        row(out, "Addresses", addresses.join(", "))?;
+        row(out, "Connected", format_args!("{} ({})", conn.peer, millis(conn.connect_time)))?;
     }
+
     if let Some(hs) = &report.handshake {
-        writeln!(out, "{:<10} {}", "Version", hs.version)?;
-        writeln!(out, "{:<10} {}", "Cipher", hs.cipher_suite)?;
-        let group = hs.key_exchange_group.as_ref().map_or("-", |group| group.name.as_str());
-        writeln!(out, "{:<10} {}", "Group", group)?;
-        writeln!(out, "{:<10} {}", "ALPN", hs.alpn.as_deref().unwrap_or("-"))?;
-        writeln!(out, "{:<10} {}", "OCSP", if hs.ocsp_stapled { "stapled" } else { "not stapled" })?;
-        writeln!(out, "{:<10} {}", "Handshake", millis(hs.handshake_time))?;
+        writeln!(out)?;
+        p.heading(out, "Handshake")?;
+        row(out, "Version", &hs.version)?;
+        row(out, "Cipher", &hs.cipher_suite)?;
+        row(out, "Group", hs.key_exchange_group.as_ref().map_or("-", |g| g.name.as_str()))?;
+        row(out, "ALPN", hs.alpn.as_deref().unwrap_or("-"))?;
+        row(out, "OCSP", if hs.ocsp_stapled { "stapled" } else { "not stapled" })?;
+        if let Some(count) = hs.sct_count {
+            row(out, "SCTs", count)?;
+        }
+        row(out, "Time", millis(hs.handshake_time))?;
     }
+
+    if !report.chain.is_empty() {
+        writeln!(out)?;
+        p.heading(out, "Certificate")?;
+        for (i, cert) in report.chain.iter().enumerate() {
+            let index = format!("#{i}");
+            row(out, format_args!("{index} Subject"), &cert.subject)?;
+            row(out, format_args!("{:width$} Issuer", "", width = index.len()), &cert.issuer)?;
+        }
+    }
+
+    writeln!(out)?;
+    p.heading(out, "Findings")?;
     if report.findings.is_empty() {
-        writeln!(out, "No findings")?;
-    } else {
-        writeln!(out, "Findings")?;
+        writeln!(out, "  No findings")?;
     }
     for finding in &report.findings {
-        writeln!(out, "  {:<4} {} ({})", finding.severity, finding.title, finding.id)?;
+        let severity = format!("{:<4}", finding.severity);
+        let id = format!("({})", finding.id);
+        writeln!(
+            out,
+            "  {}  {} {}",
+            p.paint(&severity, severity_style(finding.severity)),
+            finding.title,
+            p.paint(&id, Style::new().dimmed()),
+        )?;
         if let Some(detail) = &finding.detail {
-            writeln!(out, "       {detail}")?;
+            writeln!(out, "        {detail}")?;
         }
     }
     Ok(())
+}
+
+/// Applies styles only when colors are enabled.
+struct Painter {
+    color: bool,
+}
+
+impl Painter {
+    fn paint(&self, text: &str, style: Style) -> String {
+        if self.color { text.style(style).to_string() } else { text.to_owned() }
+    }
+
+    fn heading(&self, out: &mut impl Write, title: &str) -> io::Result<()> {
+        writeln!(out, "{}", self.paint(title, Style::new().bold()))
+    }
+}
+
+fn severity_style(severity: Severity) -> Style {
+    match severity {
+        Severity::Ok => Style::new().green(),
+        Severity::Info => Style::new().cyan(),
+        Severity::Warn => Style::new().yellow(),
+        Severity::Crit => Style::new().bold().red(),
+    }
+}
+
+/// Writes an indented `label value` line; labels are padded to [`LABEL_WIDTH`].
+fn row(out: &mut impl Write, label: impl Display, value: impl Display) -> io::Result<()> {
+    writeln!(out, "  {:<LABEL_WIDTH$} {value}", label.to_string())
 }
 
 fn millis(d: Duration) -> String {
@@ -44,25 +106,20 @@ fn millis(d: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use tls_check_model::{CodePoint, Connection, Finding, Handshake, Severity};
+    use std::time::Duration;
+
+    use tls_check_model::{Certificate, CodePoint, Connection, Finding, Handshake, Severity};
 
     use super::*;
 
-    fn render(report: &Report) -> String {
+    fn render(report: &Report, color: bool) -> String {
         let mut out = Vec::new();
-        plain(report, &mut out).unwrap();
+        human(report, color, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
-    #[test]
-    fn full_report() {
-        let mut report = Report::new("example.com".parse().unwrap());
-        report.connection = Some(Connection {
-            addresses: vec!["2001:db8::1".parse().unwrap(), "192.0.2.1".parse().unwrap()],
-            peer: "192.0.2.1:443".parse().unwrap(),
-            connect_time: Duration::from_micros(12_400),
-        });
-        report.handshake = Some(Handshake {
+    fn handshake() -> Handshake {
+        Handshake {
             version: CodePoint::new(0x0303, "TLSv1.2"),
             cipher_suite: CodePoint::new(0xc02b, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
             key_exchange_group: Some(CodePoint::new(0x001d, "X25519")),
@@ -70,34 +127,63 @@ mod tests {
             ocsp_stapled: true,
             sct_count: None,
             handshake_time: Duration::from_millis(31),
+        }
+    }
+
+    fn full_report() -> Report {
+        let mut report = Report::new("example.com".parse().unwrap());
+        report.connection = Some(Connection {
+            addresses: vec!["2001:db8::1".parse().unwrap(), "192.0.2.1".parse().unwrap()],
+            peer: "192.0.2.1:443".parse().unwrap(),
+            connect_time: Duration::from_micros(12_400),
         });
+        report.handshake = Some(handshake());
+        report.chain = vec![
+            Certificate { subject: "CN=example.com".into(), issuer: "CN=Example CA".into() },
+            Certificate { subject: "CN=Example CA".into(), issuer: "CN=Example Root".into() },
+        ];
         report.findings = vec![
             Finding::new("kx.no_pq", Severity::Warn, "No post-quantum key exchange")
                 .with_detail("Negotiated X25519 with TLSv1.2"),
             Finding::new("tcp.unreachable_address", Severity::Info, "1 of 2 addresses unreachable"),
         ];
+        report
+    }
+
+    #[test]
+    fn sections_without_color() {
         assert_eq!(
-            render(&report),
+            render(&full_report(), false),
             "\
-Target     example.com:443
-Addresses  2001:db8::1, 192.0.2.1
-Connected  192.0.2.1:443 (12 ms)
-Version    TLSv1.2
-Cipher     TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-Group      X25519
-ALPN       -
-OCSP       stapled
-Handshake  31 ms
+Connection
+  Target       example.com:443
+  Addresses    2001:db8::1, 192.0.2.1
+  Connected    192.0.2.1:443 (12 ms)
+
+Handshake
+  Version      TLSv1.2
+  Cipher       TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+  Group        X25519
+  ALPN         -
+  OCSP         stapled
+  Time         31 ms
+
+Certificate
+  #0 Subject   CN=example.com
+     Issuer    CN=Example CA
+  #1 Subject   CN=Example CA
+     Issuer    CN=Example Root
+
 Findings
-  WARN No post-quantum key exchange (kx.no_pq)
-       Negotiated X25519 with TLSv1.2
-  INFO 1 of 2 addresses unreachable (tcp.unreachable_address)
+  WARN  No post-quantum key exchange (kx.no_pq)
+        Negotiated X25519 with TLSv1.2
+  INFO  1 of 2 addresses unreachable (tcp.unreachable_address)
 "
         );
     }
 
     #[test]
-    fn minimal_report() {
+    fn minimal_report_omits_empty_sections() {
         let mut report = Report::new("192.0.2.1:8443".parse().unwrap());
         report.handshake = Some(Handshake {
             version: CodePoint::new(0x0304, "TLSv1.3"),
@@ -108,12 +194,58 @@ Findings
             sct_count: None,
             handshake_time: Duration::ZERO,
         });
-        let out = render(&report);
-        assert!(out.starts_with("Target     192.0.2.1:8443\nVersion    TLSv1.3\n"), "{out}");
-        assert!(
-            out.contains("Group      -\nALPN       h2\nOCSP       not stapled\nHandshake  0 ms\n"),
-            "{out}"
+        assert_eq!(
+            render(&report, false),
+            "\
+Connection
+  Target       192.0.2.1:8443
+
+Handshake
+  Version      TLSv1.3
+  Cipher       TLS_AES_256_GCM_SHA384
+  Group        -
+  ALPN         h2
+  OCSP         not stapled
+  Time         0 ms
+
+Findings
+  No findings
+"
         );
-        assert!(out.ends_with("No findings\n"), "{out}");
+    }
+
+    #[test]
+    fn sct_count_shown_once_counted() {
+        let mut report = Report::new("example.com".parse().unwrap());
+        report.handshake = Some(Handshake { sct_count: Some(2), ..handshake() });
+        let out = render(&report, false);
+        assert!(out.contains("  OCSP         stapled\n  SCTs         2\n  Time         31 ms\n"), "{out}");
+    }
+
+    #[test]
+    fn plain_output_has_no_escapes() {
+        assert!(!render(&full_report(), false).contains('\x1b'));
+    }
+
+    #[test]
+    fn colored_headings_and_severities() {
+        let mut report = full_report();
+        report.findings = [Severity::Ok, Severity::Info, Severity::Warn, Severity::Crit]
+            .into_iter()
+            .map(|s| Finding::new("test.id", s, "Title"))
+            .collect();
+        let out = render(&report, true);
+        // bold headings
+        assert!(out.starts_with("\x1b[1mConnection\x1b[0m\n"), "{out:?}");
+        assert!(out.contains("\n\x1b[1mFindings\x1b[0m\n"), "{out:?}");
+        // severities padded before styling so columns stay aligned
+        assert!(out.contains("  \x1b[32mOK  \x1b[0m  Title"), "{out:?}");
+        assert!(out.contains("  \x1b[36mINFO\x1b[0m  Title"), "{out:?}");
+        assert!(out.contains("  \x1b[33mWARN\x1b[0m  Title"), "{out:?}");
+        assert!(out.contains("  \x1b[31;1mCRIT\x1b[0m  Title"), "{out:?}");
+        // ids are dimmed
+        assert!(out.contains("Title \x1b[2m(test.id)\x1b[0m\n"), "{out:?}");
+        // values themselves are not styled
+        assert!(out.contains("  Version      TLSv1.2\n"), "{out:?}");
     }
 }
