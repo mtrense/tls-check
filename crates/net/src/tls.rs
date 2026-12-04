@@ -169,6 +169,8 @@ pub struct HandshakeOptions {
     pub server_name: Host,
     /// `false` for `--no-sni`: send no SNI at all, e.g. to see the server's default certificate.
     pub send_sni: bool,
+    /// ALPN protocol IDs to offer, in preference order; empty to send no ALPN extension.
+    pub alpn: Vec<Vec<u8>>,
     /// Limit for the whole handshake.
     pub timeout: Duration,
 }
@@ -235,6 +237,7 @@ where
     // Every check is a fresh, independent handshake.
     config.resumption = Resumption::disabled();
     config.enable_sni = options.send_sni;
+    config.alpn_protocols.clone_from(&options.alpn);
 
     let start = Instant::now();
     let connect = TlsConnector::from(Arc::new(config)).connect(server_name, stream);
@@ -350,7 +353,38 @@ mod tests {
     }
 
     fn opts(host: &Host) -> HandshakeOptions {
-        HandshakeOptions { server_name: host.clone(), send_sni: true, timeout: TIMEOUT }
+        HandshakeOptions { server_name: host.clone(), send_sni: true, alpn: Vec::new(), timeout: TIMEOUT }
+    }
+
+    #[tokio::test]
+    async fn offers_alpn_and_records_the_selected_protocol() {
+        for versions in [&[&TLS13], &[&TLS12]] {
+            let config = testkit::server_config(testkit::self_signed(&["example.com"]), versions);
+            let (client, server) = testkit::serve(testkit::with_alpn(&config, &["http/1.1"]));
+            let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let options = HandshakeOptions { alpn: alpn.clone(), ..opts(&name("example.com")) };
+            let done = handshake(client, &options).await.unwrap();
+            assert_eq!(done.negotiated.alpn_name().as_deref(), Some("http/1.1"));
+            assert_eq!(server.await.unwrap().unwrap().offered_alpn, alpn);
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_no_alpn_extension_by_default() {
+        let config = testkit::server_config(testkit::self_signed(&["example.com"]), &[&TLS13]);
+        let (client, server) = testkit::serve(testkit::with_alpn(&config, &["h2"]));
+        let done = handshake(client, &opts(&name("example.com"))).await.unwrap();
+        assert_eq!(done.negotiated.alpn, None);
+        assert_eq!(server.await.unwrap().unwrap().offered_alpn, Vec::<Vec<u8>>::new());
+    }
+
+    #[tokio::test]
+    async fn server_without_a_common_protocol_fails_the_handshake() {
+        let config = testkit::server_config(testkit::self_signed(&["example.com"]), &[&TLS13]);
+        let (client, _server) = testkit::serve(testkit::with_alpn(&config, &["h2"]));
+        let options = HandshakeOptions { alpn: vec![b"http/1.1".to_vec()], ..opts(&name("example.com")) };
+        let error = handshake(client, &options).await.unwrap_err();
+        assert!(error.to_string().contains("NoApplicationProtocol"), "{error}");
     }
 
     async fn run(

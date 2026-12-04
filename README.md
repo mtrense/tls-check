@@ -71,7 +71,7 @@ The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1
 | `--no-sni` | Do not send SNI (useful to see the default certificate); the certificate is still verified against the hostname |
 | `--starttls <proto>` | Upgrade via STARTTLS: `smtp`, `imap`, `pop3`, `ftp`, `xmpp`, `ldap`, `postgres` |
 | `--no-starttls` | Force direct TLS even on well-known STARTTLS ports |
-| `--alpn <list>` | Comma-separated ALPN protocols to offer (default `h2,http/1.1` for HTTPS ports) |
+| `--alpn <list>` | Comma-separated ALPN protocols to offer, `--alpn ''` for none (default `h2,http/1.1` on the HTTPS ports 443 and 8443, none otherwise) |
 | `--client-cert <pem>` | Client certificate (chain) for mutual TLS |
 | `--client-key <pem>` | Private key for `--client-cert` |
 | `--ca-file <pem>` | Validate against these roots only, instead of the system and Mozilla stores |

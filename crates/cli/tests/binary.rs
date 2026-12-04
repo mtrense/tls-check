@@ -244,3 +244,20 @@ fn live_quick_check() {
     assert!(stdout.starts_with("Connection\n  Target       example.com:443\n"), "{stdout}");
     assert!(stdout.contains("\n  Version      TLSv1."), "{stdout}");
 }
+
+#[test]
+fn alpn_list_is_offered_and_the_selected_protocol_shown() {
+    let identity = testkit::with_intermediate(&["127.0.0.1"]);
+    let root = identity.root.clone().unwrap();
+    let config = testkit::server_config(identity, &[&TLS13]);
+
+    let out = check_loopback_with(
+        &["--json", "--alpn", "h2,http/1.1"],
+        testkit::with_alpn(&config, &["http/1.1"]),
+        &root,
+        "alpn.pem",
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stdout(&out).contains(r#""alpn": "http/1.1""#), "{}", stdout(&out));
+}

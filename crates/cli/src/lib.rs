@@ -79,6 +79,7 @@ where
         ip: args.ip,
         family: args.family(),
         all_ips: args.all_ips,
+        alpn: args.alpn_protocols(),
     };
     match check(&args.target, &options) {
         Ok(report) => {
@@ -282,6 +283,28 @@ mod tests {
             });
             assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "{args:?}");
         }
+    }
+
+    #[test]
+    fn passes_alpn_to_the_check() {
+        for (args, expected) in [
+            (&["example.com"][..], None),
+            (&["--alpn", "h2,http/1.1", "example.com"], Some(vec!["h2".to_owned(), "http/1.1".to_owned()])),
+            (&["--alpn", "", "example.com"], Some(vec![])),
+        ] {
+            let (exit, _, err) = check_capture(args, |_, options| {
+                assert_eq!(options.alpn, expected);
+                Ok(report_with(&[]))
+            });
+            assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn empty_alpn_entry_exits_4() {
+        let (exit, _, err) = check_capture(&["--alpn", "h2,", "example.com"], |_, _| panic!("must not run"));
+        assert_eq!(exit, Exit::Usage);
+        assert_eq!(err.trim(), "error: --alpn: empty protocol name in the list");
     }
 
     #[test]

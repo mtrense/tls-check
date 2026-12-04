@@ -49,6 +49,18 @@ pub struct Options {
     pub family: Option<Family>,
     /// `--all-ips`: check every address (concurrently) instead of the first reachable one.
     pub all_ips: bool,
+    /// `--alpn`: ALPN protocols to offer, in preference order (empty: none); `None` for the default by
+    /// port, see [`default_alpn`].
+    pub alpn: Option<Vec<String>>,
+}
+
+/// Ports treated as HTTPS: the default ALPN offer applies (and, later, the HSTS check).
+pub const HTTPS_PORTS: [u16; 2] = [443, 8443];
+
+/// ALPN protocols offered without `--alpn`: `h2,http/1.1` on [`HTTPS_PORTS`], none otherwise (an
+/// unexpected protocol can make non-HTTP servers abort the handshake).
+pub fn default_alpn(port: u16) -> Vec<String> {
+    if HTTPS_PORTS.contains(&port) { vec!["h2".to_owned(), "http/1.1".to_owned()] } else { Vec::new() }
 }
 
 /// Server name indication sent in the handshake.
@@ -275,6 +287,13 @@ impl<C: Connector> EndpointCheck<'_, C> {
         let handshake_options = net::HandshakeOptions {
             server_name: server_name.clone(),
             send_sni: options.sni != Sni::None,
+            alpn: options
+                .alpn
+                .clone()
+                .unwrap_or_else(|| default_alpn(target.port))
+                .into_iter()
+                .map(String::into_bytes)
+                .collect(),
             timeout: options.timeout,
         };
         let handshaken = net::handshake(connected.stream, &handshake_options).await?;
@@ -356,6 +375,7 @@ mod tests {
             ip: None,
             family: None,
             all_ips: false,
+            alpn: None,
         }
     }
 
@@ -790,6 +810,57 @@ mod tests {
         assert_eq!(endpoint(&report).handshake.sni, None);
         assert_eq!(ids(&report), ["cert.hostname_mismatch"]);
         assert_eq!(findings(&report)[0].title, "Certificate is not valid for example.com");
+    }
+
+    /// Quick run against a server accepting `h2`; returns the report and the ALPN protocols offered.
+    async fn check_alpn(target: &str, alpn: Option<&[&str]>) -> (Report, Vec<String>) {
+        let identity = testkit::self_signed(&["example.com"]);
+        let config = testkit::server_config(identity, &[&TLS13]);
+        let (client, server) = testkit::serve(testkit::with_alpn(&config, &["h2"]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        let alpn = alpn.map(|list| list.iter().map(|p| (*p).to_owned()).collect());
+        let options = Options { alpn, ..options() };
+        let report = quick_with(
+            || Ok(dns_v4("192.0.2.1")),
+            &connector,
+            &target.parse().unwrap(),
+            &options,
+            &no_stores(),
+            now(),
+        )
+        .await
+        .unwrap();
+        let offered = server.await.unwrap().unwrap().offered_alpn;
+        (report, offered.into_iter().map(|p| String::from_utf8(p).unwrap()).collect())
+    }
+
+    #[tokio::test]
+    async fn https_ports_offer_h2_and_http11_by_default() {
+        for target in ["example.com", "example.com:443", "example.com:8443"] {
+            let (report, offered) = check_alpn(target, None).await;
+            assert_eq!(offered, ["h2", "http/1.1"], "{target}");
+            assert_eq!(endpoint(&report).handshake.alpn.as_deref(), Some("h2"), "{target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_ports_offer_no_alpn_by_default() {
+        for target in ["example.com:993", "example.com:8080"] {
+            let (report, offered) = check_alpn(target, None).await;
+            assert_eq!(offered, Vec::<String>::new(), "{target}");
+            assert_eq!(endpoint(&report).handshake.alpn, None, "{target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_alpn_list_replaces_the_default() {
+        let (report, offered) = check_alpn("example.com:993", Some(&["imap", "h2"])).await;
+        assert_eq!(offered, ["imap", "h2"]);
+        assert_eq!(endpoint(&report).handshake.alpn.as_deref(), Some("h2"));
+
+        let (report, offered) = check_alpn("example.com", Some(&[])).await;
+        assert_eq!(offered, Vec::<String>::new());
+        assert_eq!(endpoint(&report).handshake.alpn, None);
     }
 
     #[tokio::test]

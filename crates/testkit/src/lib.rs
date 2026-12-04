@@ -351,6 +351,13 @@ fn server_with_provider(
     Arc::new(config)
 }
 
+/// `config` with the server accepting the ALPN `protocols` (in its preference order).
+pub fn with_alpn(config: &ServerConfig, protocols: &[&str]) -> Arc<ServerConfig> {
+    let mut config = config.clone();
+    config.alpn_protocols = protocols.iter().map(|p| p.as_bytes().to_vec()).collect();
+    Arc::new(config)
+}
+
 /// What the server observed during a successful handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Served {
@@ -359,6 +366,8 @@ pub struct Served {
     pub version: ProtocolVersion,
     /// `supported_groups` offered by the client, in its preference order.
     pub offered_groups: Vec<NamedGroup>,
+    /// ALPN protocols offered by the client, in its preference order; empty if it sent no ALPN extension.
+    pub offered_alpn: Vec<Vec<u8>>,
 }
 
 /// Starts a rustls server on an in-memory stream; returns the client end and the server task.
@@ -369,12 +378,15 @@ pub fn serve(config: Arc<ServerConfig>) -> (DuplexStream, JoinHandle<std::io::Re
     let task = tokio::spawn(async move {
         let start = tokio_rustls::LazyConfigAcceptor::new(Acceptor::default(), server).await?;
         let offered_groups = start.client_hello().named_groups().map_or_default(<[_]>::to_vec);
+        let offered_alpn =
+            start.client_hello().alpn().map_or_default(|protocols| protocols.map(<[u8]>::to_vec).collect());
         let tls = start.into_stream(config).await?;
         let (_, conn) = tls.get_ref();
         let observed = Served {
             sni: conn.server_name().map(ToString::to_string),
             version: conn.protocol_version().unwrap(),
             offered_groups,
+            offered_alpn,
         };
         Ok(observed)
     });

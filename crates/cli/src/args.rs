@@ -73,8 +73,8 @@ pub struct Args {
     #[arg(long)]
     pub no_starttls: bool,
 
-    /// Comma-separated ALPN protocols to offer (default h2,http/1.1 for HTTPS ports)
-    #[arg(long, value_name = "LIST", value_delimiter = ',', num_args = 1)]
+    /// Comma-separated ALPN protocols to offer, empty for none (default h2,http/1.1 for HTTPS ports)
+    #[arg(long, value_name = "LIST", value_delimiter = ',', num_args = 1, value_parser = parse_alpn)]
     pub alpn: Option<Vec<String>>,
 
     /// Client certificate (chain) for mutual TLS
@@ -133,6 +133,14 @@ fn parse_sni(s: &str) -> Result<String, String> {
     tls_check_model::parse_hostname(s).map_err(|e| e.to_string())
 }
 
+/// One `--alpn` protocol name; empty names are checked in [`Args::validate`], as `--alpn ''` means none.
+fn parse_alpn(s: &str) -> Result<String, String> {
+    if s.len() > 255 {
+        return Err("ALPN protocol names cannot be longer than 255 bytes".into());
+    }
+    Ok(s.to_owned())
+}
+
 impl Args {
     /// Checks that clap cannot express declaratively.
     ///
@@ -146,6 +154,9 @@ impl Args {
             && warn <= crit_days
         {
             return Err(format!("--warn-days ({warn}) must be greater than --crit-days ({crit_days})"));
+        }
+        if self.alpn.as_ref().is_some_and(|list| list.len() > 1 && list.iter().any(String::is_empty)) {
+            return Err("--alpn: empty protocol name in the list".into());
         }
         // An IP-literal target is not resolved, so a filter excluding its family would leave nothing.
         if let (Some(family), Host::Ip(ip)) = (self.family(), &self.target.host) {
@@ -167,13 +178,17 @@ impl Args {
         }
     }
 
+    /// `--alpn`: the protocols to offer (`--alpn ''` offers none); `None` without the option.
+    pub fn alpn_protocols(&self) -> Option<Vec<String>> {
+        self.alpn.as_ref().map(|list| list.iter().filter(|p| !p.is_empty()).cloned().collect())
+    }
+
     /// The first given option that is accepted by the parser but not implemented yet.
     pub fn unimplemented_option(&self) -> Option<&'static str> {
         let given = [
             (self.full, "--full"),
             (self.starttls.is_some(), "--starttls"),
             (self.no_starttls, "--no-starttls"),
-            (self.alpn.is_some(), "--alpn"),
             (self.client_cert.is_some(), "--client-cert"),
         ];
         given.into_iter().find_map(|(set, name)| set.then_some(name))
@@ -253,6 +268,36 @@ mod tests {
         assert_eq!((a.warn_days, a.crit_days), (Some(30), Some(7)));
         assert_eq!(a.target.port, 8443);
         assert!(a.validate().is_ok());
+    }
+
+    #[test]
+    fn alpn_list() {
+        for (args, expected) in [
+            (&["x"][..], None),
+            (&["--alpn", "h2", "x"], Some(vec!["h2"])),
+            (&["--alpn", "h2,http/1.1", "x"], Some(vec!["h2", "http/1.1"])),
+            (&["--alpn=acme-tls/1", "x"], Some(vec!["acme-tls/1"])),
+            (&["--alpn", "", "x"], Some(vec![])),
+            (&["--alpn=", "x"], Some(vec![])),
+        ] {
+            let a = parse(args).unwrap();
+            assert_eq!(a.validate(), Ok(()), "{args:?}");
+            let expected = expected.map(|list| list.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            assert_eq!(a.alpn_protocols(), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_alpn_lists_are_rejected() {
+        for list in ["h2,", ",h2", "h2,,http/1.1"] {
+            let a = parse(&["--alpn", list, "x"]).unwrap();
+            assert_eq!(a.validate(), Err("--alpn: empty protocol name in the list".to_owned()), "{list}");
+        }
+        let too_long = "a".repeat(256);
+        let err = parse(&["--alpn", &too_long, "x"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("longer than 255 bytes"), "{err}");
+        assert!(parse(&["--alpn", &"a".repeat(255), "x"]).is_ok());
     }
 
     #[test]
@@ -384,6 +429,7 @@ mod tests {
             &["-4", "x"],
             &["-6", "x"],
             &["--all-ips", "x"],
+            &["--alpn", "h2", "x"],
         ] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), None, "{args:?}");
         }
@@ -391,7 +437,6 @@ mod tests {
             (&["--full", "x"][..], "--full"),
             (&["--starttls", "smtp", "x"], "--starttls"),
             (&["--no-starttls", "x"], "--no-starttls"),
-            (&["--alpn", "h2", "x"], "--alpn"),
             (&["--client-cert", "c", "--client-key", "k", "x"], "--client-cert"),
             (&["--json", "--full", "x"], "--full"),
         ] {
