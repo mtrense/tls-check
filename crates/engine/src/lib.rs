@@ -8,7 +8,7 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use tls_check_model::{Connection, Handshake, Report, Target};
+use tls_check_model::{CodePoint, Connection, Handshake, Report, Target};
 use tls_check_net::{
     self as net, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated, SystemResolver,
 };
@@ -140,13 +140,16 @@ async fn quick_with<C: Connector>(
 
 fn handshake_summary(negotiated: &Negotiated) -> Handshake {
     Handshake {
-        version: negotiated.version_name(),
-        cipher_suite: negotiated.cipher_suite_name(),
-        key_exchange_group: negotiated.group_name(),
+        version: CodePoint::new(u16::from(negotiated.version), negotiated.version_name()),
+        cipher_suite: CodePoint::new(u16::from(negotiated.cipher_suite), negotiated.cipher_suite_name()),
+        key_exchange_group: negotiated
+            .group
+            .zip(negotiated.group_name())
+            .map(|(group, name)| CodePoint::new(u16::from(group), name)),
         alpn: negotiated.alpn_name(),
         ocsp_stapled: negotiated.ocsp_response.is_some(),
         // Counted from the certificate / stapled OCSP response in M2/M6.
-        sct_count: 0,
+        sct_count: None,
         handshake_time: negotiated.handshake_time,
     }
 }
@@ -263,12 +266,13 @@ mod tests {
             })
         );
         let handshake = report.handshake.as_ref().unwrap();
-        assert_eq!(handshake.version, "TLSv1.3");
-        assert!(handshake.cipher_suite.starts_with("TLS_"), "{}", handshake.cipher_suite);
-        assert_eq!(handshake.key_exchange_group.as_deref(), Some("X25519MLKEM768"));
+        assert_eq!(handshake.version, CodePoint::new(0x0304, "TLSv1.3"));
+        assert!(handshake.cipher_suite.name.starts_with("TLS_"), "{}", handshake.cipher_suite);
+        assert_eq!(handshake.cipher_suite.id >> 8, 0x13, "{:#06x}", handshake.cipher_suite.id);
+        assert_eq!(handshake.key_exchange_group, Some(CodePoint::new(0x11ec, "X25519MLKEM768")));
         assert_eq!(handshake.alpn, None);
         assert!(!handshake.ocsp_stapled);
-        assert_eq!(handshake.sct_count, 0);
+        assert_eq!(handshake.sct_count, None);
         assert_eq!(report.findings, []);
         assert_eq!(report.worst_severity(), None);
         assert_eq!(report.chain, []);
@@ -297,8 +301,8 @@ mod tests {
         assert_eq!(connection.addresses.len(), 2);
         assert_eq!(connection.peer, "192.0.2.2:8443".parse::<SocketAddr>().unwrap());
         let handshake = report.handshake.as_ref().unwrap();
-        assert_eq!(handshake.version, "TLSv1.2");
-        assert_eq!(handshake.key_exchange_group.as_deref(), Some("X25519"));
+        assert_eq!(handshake.version, CodePoint::new(0x0303, "TLSv1.2"));
+        assert_eq!(handshake.key_exchange_group, Some(CodePoint::new(0x001d, "X25519")));
         assert!(handshake.ocsp_stapled);
     }
 
@@ -386,7 +390,7 @@ mod tests {
         let report = quick_blocking(&target, &options()).unwrap();
 
         assert_eq!(report.connection.unwrap().peer, SocketAddr::from(([127, 0, 0, 1], port)));
-        assert_eq!(report.handshake.unwrap().version, "TLSv1.3");
+        assert_eq!(report.handshake.unwrap().version.name, "TLSv1.3");
         assert_eq!(report.findings, []);
     }
 

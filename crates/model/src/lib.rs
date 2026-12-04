@@ -3,5 +3,5 @@
 pub mod report;
 pub mod target;
 
-pub use report::{Certificate, Connection, Finding, Grade, Handshake, Report, Severity};
+pub use report::{Certificate, CodePoint, Connection, Finding, Grade, Handshake, Report, Severity};
 pub use target::{DEFAULT_PORT, Host, Target, TargetError};

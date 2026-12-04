@@ -89,15 +89,40 @@ pub struct Connection {
     pub connect_time: Duration,
 }
 
+/// A TLS registry value: IANA code point plus display name (hex code point if unnamed).
+///
+/// Displays as its name. Placeholder until the M7 registry types exist.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CodePoint {
+    pub id: u16,
+    pub name: String,
+}
+
+impl CodePoint {
+    pub fn new(id: u16, name: impl Into<String>) -> Self {
+        CodePoint { id, name: name.into() }
+    }
+}
+
+impl fmt::Display for CodePoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
 /// Negotiated handshake parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handshake {
-    pub version: String,
-    pub cipher_suite: String,
-    pub key_exchange_group: Option<String>,
+    /// Protocol version, e.g. `0x0304` `TLSv1.3`.
+    pub version: CodePoint,
+    /// IANA cipher suite, e.g. `0x1301` `TLS_AES_128_GCM_SHA256`.
+    pub cipher_suite: CodePoint,
+    /// Key exchange group, e.g. `0x11ec` `X25519MLKEM768`; `None` for TLS 1.2 RSA key exchange.
+    pub key_exchange_group: Option<CodePoint>,
     pub alpn: Option<String>,
     pub ocsp_stapled: bool,
-    pub sct_count: usize,
+    /// Signed certificate timestamps seen; `None` while they are not counted.
+    pub sct_count: Option<usize>,
     pub handshake_time: Duration,
 }
 
@@ -194,6 +219,13 @@ mod tests {
     }
 
     #[test]
+    fn code_point_displays_name_and_serializes_id_and_name() {
+        let group = CodePoint::new(0x11ec, "X25519MLKEM768");
+        assert_eq!(group.to_string(), "X25519MLKEM768");
+        assert_eq!(serde_json::to_string(&group).unwrap(), r#"{"id":4588,"name":"X25519MLKEM768"}"#);
+    }
+
+    #[test]
     fn report_serde_round_trip() {
         let mut report = report_with(&[Severity::Warn]);
         report.connection = Some(Connection {
@@ -202,12 +234,12 @@ mod tests {
             connect_time: Duration::from_millis(12),
         });
         report.handshake = Some(Handshake {
-            version: "TLSv1.3".into(),
-            cipher_suite: "TLS_AES_128_GCM_SHA256".into(),
-            key_exchange_group: Some("X25519MLKEM768".into()),
+            version: CodePoint::new(0x0304, "TLSv1.3"),
+            cipher_suite: CodePoint::new(0x1301, "TLS_AES_128_GCM_SHA256"),
+            key_exchange_group: Some(CodePoint::new(0x11ec, "X25519MLKEM768")),
             alpn: Some("h2".into()),
             ocsp_stapled: false,
-            sct_count: 2,
+            sct_count: Some(2),
             handshake_time: Duration::from_millis(30),
         });
         report.chain.push(Certificate { subject: "CN=example.com".into(), issuer: "CN=CA".into() });

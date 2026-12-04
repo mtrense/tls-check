@@ -18,7 +18,8 @@ pub(crate) fn plain(report: &Report, out: &mut impl Write) -> io::Result<()> {
     if let Some(hs) = &report.handshake {
         writeln!(out, "{:<10} {}", "Version", hs.version)?;
         writeln!(out, "{:<10} {}", "Cipher", hs.cipher_suite)?;
-        writeln!(out, "{:<10} {}", "Group", hs.key_exchange_group.as_deref().unwrap_or("-"))?;
+        let group = hs.key_exchange_group.as_ref().map_or("-", |group| group.name.as_str());
+        writeln!(out, "{:<10} {}", "Group", group)?;
         writeln!(out, "{:<10} {}", "ALPN", hs.alpn.as_deref().unwrap_or("-"))?;
         writeln!(out, "{:<10} {}", "OCSP", if hs.ocsp_stapled { "stapled" } else { "not stapled" })?;
         writeln!(out, "{:<10} {}", "Handshake", millis(hs.handshake_time))?;
@@ -43,7 +44,7 @@ fn millis(d: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use tls_check_model::{Connection, Finding, Handshake, Severity};
+    use tls_check_model::{CodePoint, Connection, Finding, Handshake, Severity};
 
     use super::*;
 
@@ -62,12 +63,12 @@ mod tests {
             connect_time: Duration::from_micros(12_400),
         });
         report.handshake = Some(Handshake {
-            version: "TLSv1.2".into(),
-            cipher_suite: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256".into(),
-            key_exchange_group: Some("X25519".into()),
+            version: CodePoint::new(0x0303, "TLSv1.2"),
+            cipher_suite: CodePoint::new(0xc02b, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
+            key_exchange_group: Some(CodePoint::new(0x001d, "X25519")),
             alpn: None,
             ocsp_stapled: true,
-            sct_count: 0,
+            sct_count: None,
             handshake_time: Duration::from_millis(31),
         });
         report.findings = vec![
@@ -99,12 +100,12 @@ Findings
     fn minimal_report() {
         let mut report = Report::new("192.0.2.1:8443".parse().unwrap());
         report.handshake = Some(Handshake {
-            version: "TLSv1.3".into(),
-            cipher_suite: "TLS_AES_256_GCM_SHA384".into(),
+            version: CodePoint::new(0x0304, "TLSv1.3"),
+            cipher_suite: CodePoint::new(0x1302, "TLS_AES_256_GCM_SHA384"),
             key_exchange_group: None,
             alpn: Some("h2".into()),
             ocsp_stapled: false,
-            sct_count: 0,
+            sct_count: None,
             handshake_time: Duration::ZERO,
         });
         let out = render(&report);
