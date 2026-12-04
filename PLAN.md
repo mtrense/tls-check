@@ -107,8 +107,9 @@ Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `jus
 
 ## M1 – Quick handshake
 
-- [ ] `net`: DNS resolution (A + AAAA) via `hickory-resolver`, list all addresses
-- [ ] `net`: TCP connect with timeout to the first reachable address, measure connect time
+- [x] `net`: DNS resolution (A + AAAA) via `hickory-resolver`, list all addresses
+- [ ] `net`/`engine`: surface a partial DNS failure (one family's query failed while the other returned addresses) as an `INFO` finding; `resolve()` currently drops it silently
+- [ ] `net`: TCP connect with timeout to the first reachable address, measure connect time (`net::resolve` already returns addresses deduplicated and interleaved IPv6-first per RFC 8305, so trying them in order alternates families)
 - [ ] `net`: rustls handshake with a permissive "capture everything" verifier (validation is done separately in M2 so broken certs are still reported)
 - [ ] `net`: record negotiated version, cipher suite, key exchange group, ALPN, stapled OCSP presence, SCT presence, handshake time
 - [ ] `net`: offer `X25519MLKEM768` first; finding `WARN` when not negotiated
@@ -117,7 +118,14 @@ Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `jus
 - [ ] `cargo deny`: rustls/aws-lc-rs/hickory/tokio likely introduce duplicate crate versions; add targeted `[bans] skip` entries with a reason rather than relaxing `multiple-versions`
 - [ ] `model`: `Handshake` fields are plain strings for now (version, cipher suite, group); switch to registry types once M7 adds them, or keep strings and add IDs
 - [ ] `cli`: human renderer: sectioned output (Connection / Handshake / Certificate / Findings), colors, TTY detection, `NO_COLOR`, `--no-color`
-- [ ] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages
+- [ ] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages (`net::DnsError` already has `Display` messages prefixed `DNS:`; NXDOMAIN, no A/AAAA, query failure and resolver config errors are distinct variants)
+
+Notes:
+
+- DNS (`crates/net/src/dns.rs`): `Lookup` trait (A/AAAA queries) with `SystemResolver` (hickory, OS config + hosts file) and test fakes; `resolve(&lookup, &host)` returns IP literals unqueried, queries A and AAAA concurrently, succeeds if either family yields addresses. Error precedence when nothing was found: any query failure → `Failed`, else NXDOMAIN → `NxDomain`, else `NoAddresses`.
+- Names are not made fully qualified: single-label names go through the system search list (hickory `ndots` handling), same as other tools on the host.
+- hickory pulled in duplicate `syn`/`windows-sys`/`windows-link` versions (Android/Windows-only subtrees); targeted `[bans] skip` entries with reasons added to `deny.toml`.
+- `SystemResolver::new()` fails inside the Claude Code macOS sandbox ("failed to access System Configuration dynamic store"); `net` tests (`localhost_from_hosts_file`) and `just check` must run unsandboxed there. Not an issue for CI or normal use.
 
 Demo: `tls-check example.com` shows connection and handshake details; `tls-check 127.0.0.1:1` exits 3.
 
@@ -147,11 +155,11 @@ Demo: `tls-check --json example.com | jq .findings`.
 
 - [ ] `net`: `--sni <name>` and `--no-sni`
 - [ ] `engine`: `--ip <addr>` (hostname still used for SNI and validation)
-- [ ] `net`: `-4` / `-6` address family filters
+- [ ] `net`: `-4` / `-6` address family filters (best done in `net::resolve` by skipping the other family's query, so a broken AAAA setup does not slow down `-4`)
 - [ ] `engine`: `--all-ips`: check every address, report per-IP results and inconsistencies (different leaf certificate, version, cipher)
 - [ ] `net`: `--alpn <list>`, default `h2,http/1.1` for HTTPS ports, none otherwise
 - [ ] `net`: `--client-cert` / `--client-key` for mTLS; report whether the server requested a client certificate and which CAs it accepts
-- [ ] `net`: `--timeout <dur>` applied to DNS, connect and handshake (parser in `crates/cli/src/duration.rs` accepts integer `ms`/`s`/`m` only)
+- [ ] `net`: `--timeout <dur>` applied to DNS, connect and handshake (parser in `crates/cli/src/duration.rs` accepts integer `ms`/`s`/`m` only); `SystemResolver::new()` takes no options yet — set hickory `ResolverOpts::timeout`/`attempts` or wrap `resolve()` in `tokio::time::timeout`
 - [ ] `model`: internationalized hostnames: convert U-labels to punycode (e.g. `idna` crate) instead of rejecting them
 
 Demo: `tls-check --all-ips` on a multi-IP host; `tls-check --no-sni <ip>` shows the default certificate; `client.badssl.com` with and without a client certificate.
@@ -173,8 +181,8 @@ Demo: `tls-check smtp.gmail.com:587`, `tls-check imap.gmail.com:143`.
 - [ ] `online`: CRL: download and check when OCSP is unavailable (many CAs dropped OCSP)
 - [ ] `online`: AIA: fetch missing intermediates via `caIssuers`, re-validate, report "chain completed via AIA" as `WARN`
 - [ ] `cert` (counting) + `online` (log list): CT: count SCTs (embedded, stapled, TLS extension); online: check log IDs against the known log list
-- [ ] `online`: CAA: look up records (walking up the tree), check whether the issuer is permitted
-- [ ] `online`: DANE/TLSA: look up `_<port>._tcp.<host>`, match against the chain (DNSSEC status reported)
+- [ ] `online`: CAA: look up records (walking up the tree), check whether the issuer is permitted (reuse the hickory setup from `net::dns::SystemResolver`; hickory is already in `[workspace.dependencies]`)
+- [ ] `online`: DANE/TLSA: look up `_<port>._tcp.<host>`, match against the chain (DNSSEC status reported; needs hickory feature `dnssec-aws-lc-rs`, check `cargo deny` duplicates afterwards)
 
 Demo: `tls-check revoked.badssl.com` → `CRIT` online, `INFO` (unknown) with `--offline`; CAA output for a well-known domain.
 

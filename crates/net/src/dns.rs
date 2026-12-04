@@ -1,0 +1,399 @@
+//! DNS resolution of the target host (A + AAAA).
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use hickory_resolver::TokioResolver;
+use hickory_resolver::net::NetError;
+use hickory_resolver::proto::rr::RData;
+use tls_check_model::Host;
+
+/// Failure of a single A or AAAA query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupError {
+    /// The name does not exist (NXDOMAIN).
+    NxDomain,
+    /// The name exists but has no record of the queried type (NODATA).
+    NoRecords,
+    /// The query could not be answered (timeout, SERVFAIL, transport error, …).
+    Failed(String),
+}
+
+/// Source of A and AAAA records; implemented by [`SystemResolver`] and by fakes in tests.
+pub trait Lookup {
+    fn ipv4(&self, name: &str) -> impl Future<Output = Result<Vec<Ipv4Addr>, LookupError>> + Send;
+    fn ipv6(&self, name: &str) -> impl Future<Output = Result<Vec<Ipv6Addr>, LookupError>> + Send;
+}
+
+/// [`Lookup`] backed by `hickory-resolver` with the operating system's resolver configuration and hosts file.
+#[derive(Clone)]
+pub struct SystemResolver {
+    inner: TokioResolver,
+}
+
+impl fmt::Debug for SystemResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SystemResolver").finish_non_exhaustive()
+    }
+}
+
+impl SystemResolver {
+    /// Reads the system configuration (`/etc/resolv.conf`, registry on Windows).
+    ///
+    /// # Errors
+    ///
+    /// [`DnsError::Config`] if the configuration cannot be read or is unusable.
+    pub fn new() -> Result<Self, DnsError> {
+        let inner = TokioResolver::builder_tokio()
+            .and_then(hickory_resolver::ResolverBuilder::build)
+            .map_err(|e| DnsError::Config(e.to_string()))?;
+        Ok(SystemResolver { inner })
+    }
+}
+
+impl Lookup for SystemResolver {
+    async fn ipv4(&self, name: &str) -> Result<Vec<Ipv4Addr>, LookupError> {
+        let lookup = self.inner.ipv4_lookup(name).await.map_err(|e| classify(&e))?;
+        Ok(lookup
+            .answers()
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::A(a) => Some(a.0),
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn ipv6(&self, name: &str) -> Result<Vec<Ipv6Addr>, LookupError> {
+        let lookup = self.inner.ipv6_lookup(name).await.map_err(|e| classify(&e))?;
+        Ok(lookup
+            .answers()
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::AAAA(a) => Some(a.0),
+                _ => None,
+            })
+            .collect())
+    }
+}
+
+fn classify(error: &NetError) -> LookupError {
+    if error.is_nx_domain() {
+        LookupError::NxDomain
+    } else if error.is_no_records_found() {
+        LookupError::NoRecords
+    } else {
+        LookupError::Failed(error.to_string())
+    }
+}
+
+/// Resolution of the target host failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsError {
+    /// The name does not exist.
+    NxDomain { name: String },
+    /// The name exists but has neither A nor AAAA records.
+    NoAddresses { name: String },
+    /// No address was found and at least one query failed.
+    Failed { name: String, reason: String },
+    /// The system resolver configuration could not be loaded.
+    Config(String),
+}
+
+impl fmt::Display for DnsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DnsError::NxDomain { name } => write!(f, "DNS: '{name}' does not exist (NXDOMAIN)"),
+            DnsError::NoAddresses { name } => write!(f, "DNS: '{name}' has no A or AAAA records"),
+            DnsError::Failed { name, reason } => write!(f, "DNS: resolving '{name}' failed: {reason}"),
+            DnsError::Config(reason) => {
+                write!(f, "DNS: cannot load the system resolver configuration: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DnsError {}
+
+/// Resolves `host` to all its addresses.
+///
+/// IP literals are returned as-is without any query. Names are queried for A and AAAA concurrently; the
+/// result is deduplicated and interleaved IPv6-first (RFC 8305 §4), so a "first reachable address"
+/// strategy alternates between families. Resolution succeeds if either family yields an address.
+///
+/// # Errors
+///
+/// [`DnsError`] if no address was found.
+pub async fn resolve(lookup: &impl Lookup, host: &Host) -> Result<Vec<IpAddr>, DnsError> {
+    let name = match host {
+        Host::Ip(ip) => return Ok(vec![*ip]),
+        Host::Name(name) => name,
+    };
+    let (v4_result, v6_result) = tokio::join!(lookup.ipv4(name), lookup.ipv6(name));
+    let v4 = dedup(v4_result.as_deref().unwrap_or_default());
+    let v6 = dedup(v6_result.as_deref().unwrap_or_default());
+
+    let mut addresses = Vec::with_capacity(v4.len() + v6.len());
+    let (mut v4, mut v6) = (v4.into_iter(), v6.into_iter());
+    loop {
+        let (a, b) = (v6.next(), v4.next());
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        addresses.extend(a.map(IpAddr::V6));
+        addresses.extend(b.map(IpAddr::V4));
+    }
+    if !addresses.is_empty() {
+        return Ok(addresses);
+    }
+
+    let errors = [v4_result.err(), v6_result.err()];
+    let failures: Vec<&str> = errors
+        .iter()
+        .filter_map(|e| match e {
+            Some(LookupError::Failed(reason)) => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    let name = name.clone();
+    if !failures.is_empty() {
+        Err(DnsError::Failed { name, reason: failures.join("; ") })
+    } else if errors.contains(&Some(LookupError::NxDomain)) {
+        Err(DnsError::NxDomain { name })
+    } else {
+        Err(DnsError::NoAddresses { name })
+    }
+}
+
+fn dedup<T: PartialEq + Copy>(items: &[T]) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !out.contains(item) {
+            out.push(*item);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    struct Fake {
+        v4: Result<Vec<Ipv4Addr>, LookupError>,
+        v6: Result<Vec<Ipv6Addr>, LookupError>,
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "fakes answer immediately")]
+    impl Lookup for Fake {
+        async fn ipv4(&self, _name: &str) -> Result<Vec<Ipv4Addr>, LookupError> {
+            self.v4.clone()
+        }
+        async fn ipv6(&self, _name: &str) -> Result<Vec<Ipv6Addr>, LookupError> {
+            self.v6.clone()
+        }
+    }
+
+    /// Panics on any query.
+    struct NoQueries;
+
+    #[expect(clippy::unused_async_trait_impl, reason = "fakes answer immediately")]
+    impl Lookup for NoQueries {
+        async fn ipv4(&self, name: &str) -> Result<Vec<Ipv4Addr>, LookupError> {
+            panic!("unexpected A query for {name}")
+        }
+        async fn ipv6(&self, name: &str) -> Result<Vec<Ipv6Addr>, LookupError> {
+            panic!("unexpected AAAA query for {name}")
+        }
+    }
+
+    #[expect(clippy::unnecessary_wraps, reason = "used directly as a lookup result")]
+    fn v4(addrs: &[&str]) -> Result<Vec<Ipv4Addr>, LookupError> {
+        Ok(addrs.iter().map(|a| a.parse().unwrap()).collect())
+    }
+
+    #[expect(clippy::unnecessary_wraps, reason = "used directly as a lookup result")]
+    fn v6(addrs: &[&str]) -> Result<Vec<Ipv6Addr>, LookupError> {
+        Ok(addrs.iter().map(|a| a.parse().unwrap()).collect())
+    }
+
+    fn ips(addrs: &[&str]) -> Vec<IpAddr> {
+        addrs.iter().map(|a| a.parse().unwrap()).collect()
+    }
+
+    fn name() -> Host {
+        Host::Name("example.com".into())
+    }
+
+    async fn run(fake: Fake) -> Result<Vec<IpAddr>, DnsError> {
+        resolve(&fake, &name()).await
+    }
+
+    #[tokio::test]
+    async fn ip_literal_is_returned_without_query() {
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            let host = Host::Ip(ip.parse().unwrap());
+            assert_eq!(resolve(&NoQueries, &host).await, Ok(ips(&[ip])));
+        }
+    }
+
+    #[tokio::test]
+    async fn both_families_interleaved_ipv6_first() {
+        let fake = Fake {
+            v4: v4(&["192.0.2.1", "192.0.2.2", "192.0.2.3"]),
+            v6: v6(&["2001:db8::1", "2001:db8::2"]),
+        };
+        assert_eq!(
+            run(fake).await,
+            Ok(ips(&["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2", "192.0.2.3"]))
+        );
+    }
+
+    #[tokio::test]
+    async fn more_ipv6_than_ipv4() {
+        let fake = Fake { v4: v4(&["192.0.2.1"]), v6: v6(&["2001:db8::1", "2001:db8::2", "2001:db8::3"]) };
+        assert_eq!(run(fake).await, Ok(ips(&["2001:db8::1", "192.0.2.1", "2001:db8::2", "2001:db8::3"])));
+    }
+
+    #[tokio::test]
+    async fn duplicates_are_removed_keeping_order() {
+        let fake = Fake {
+            v4: v4(&["192.0.2.2", "192.0.2.1", "192.0.2.2"]),
+            v6: v6(&["2001:db8::1", "2001:db8::1"]),
+        };
+        assert_eq!(run(fake).await, Ok(ips(&["2001:db8::1", "192.0.2.2", "192.0.2.1"])));
+    }
+
+    #[tokio::test]
+    async fn one_family_missing_or_failing_is_fine() {
+        let only_v4 = ["192.0.2.1"];
+        for v6_result in [Ok(vec![]), Err(LookupError::NoRecords), Err(LookupError::Failed("timeout".into()))]
+        {
+            let fake = Fake { v4: v4(&only_v4), v6: v6_result };
+            assert_eq!(run(fake).await, Ok(ips(&only_v4)));
+        }
+        let only_v6 = ["2001:db8::1"];
+        let fake = Fake { v4: Err(LookupError::Failed("SERVFAIL".into())), v6: v6(&only_v6) };
+        assert_eq!(run(fake).await, Ok(ips(&only_v6)));
+    }
+
+    #[tokio::test]
+    async fn nxdomain() {
+        let fake = Fake { v4: Err(LookupError::NxDomain), v6: Err(LookupError::NxDomain) };
+        assert_eq!(run(fake).await, Err(DnsError::NxDomain { name: "example.com".into() }));
+        // One family reports NXDOMAIN, the other nothing: still NXDOMAIN.
+        let fake = Fake { v4: Ok(vec![]), v6: Err(LookupError::NxDomain) };
+        assert_eq!(run(fake).await, Err(DnsError::NxDomain { name: "example.com".into() }));
+    }
+
+    #[tokio::test]
+    async fn no_addresses() {
+        for (a, aaaa) in [
+            (Ok(vec![]), Ok(vec![])),
+            (Err(LookupError::NoRecords), Err(LookupError::NoRecords)),
+            (Ok(vec![]), Err(LookupError::NoRecords)),
+        ] {
+            let fake = Fake { v4: a, v6: aaaa };
+            assert_eq!(run(fake).await, Err(DnsError::NoAddresses { name: "example.com".into() }));
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_wins_over_empty_answers() {
+        let fake = Fake { v4: Err(LookupError::Failed("timed out".into())), v6: Err(LookupError::NoRecords) };
+        assert_eq!(
+            run(fake).await,
+            Err(DnsError::Failed { name: "example.com".into(), reason: "timed out".into() })
+        );
+        // NXDOMAIN on one family and a failure on the other: the failure makes NXDOMAIN unreliable.
+        let fake = Fake { v4: Err(LookupError::NxDomain), v6: Err(LookupError::Failed("SERVFAIL".into())) };
+        assert_eq!(
+            run(fake).await,
+            Err(DnsError::Failed { name: "example.com".into(), reason: "SERVFAIL".into() })
+        );
+    }
+
+    #[tokio::test]
+    async fn both_failed_reasons_are_combined() {
+        let fake = Fake {
+            v4: Err(LookupError::Failed("A timed out".into())),
+            v6: Err(LookupError::Failed("AAAA timed out".into())),
+        };
+        assert_eq!(
+            run(fake).await,
+            Err(DnsError::Failed {
+                name: "example.com".into(),
+                reason: "A timed out; AAAA timed out".into()
+            })
+        );
+    }
+
+    mod system {
+        use hickory_resolver::net::NoRecords;
+        use hickory_resolver::proto::op::{Query, ResponseCode};
+        use hickory_resolver::proto::rr::{Name, RecordType};
+
+        use super::*;
+
+        fn no_records(code: ResponseCode) -> NetError {
+            let query = Query::query(Name::from_ascii("example.com.").unwrap(), RecordType::A);
+            NoRecords::new(query, code).into()
+        }
+
+        #[test]
+        fn classify_errors() {
+            assert_eq!(classify(&no_records(ResponseCode::NXDomain)), LookupError::NxDomain);
+            assert_eq!(classify(&no_records(ResponseCode::NoError)), LookupError::NoRecords);
+            assert_eq!(
+                classify(&NetError::from("request timed out")),
+                LookupError::Failed("request timed out".into())
+            );
+        }
+
+        /// Uses the hosts file only, so it works without network access.
+        #[tokio::test]
+        async fn localhost_from_hosts_file() {
+            let resolver = SystemResolver::new().unwrap();
+            let addrs = resolve(&resolver, &Host::Name("localhost".into())).await.unwrap();
+            assert!(addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)), "{addrs:?}");
+            assert!(format!("{resolver:?}").starts_with("SystemResolver"));
+        }
+
+        #[tokio::test]
+        #[ignore = "needs live DNS"]
+        async fn live_example_com() {
+            let resolver = SystemResolver::new().unwrap();
+            let addrs = resolve(&resolver, &Host::Name("example.com".into())).await.unwrap();
+            assert!(addrs.iter().any(IpAddr::is_ipv4), "{addrs:?}");
+            assert!(addrs.iter().any(IpAddr::is_ipv6), "{addrs:?}");
+        }
+
+        #[tokio::test]
+        #[ignore = "needs live DNS"]
+        async fn live_nxdomain() {
+            let resolver = SystemResolver::new().unwrap();
+            let name = "does-not-exist.example.com";
+            let result = resolve(&resolver, &Host::Name(name.into())).await;
+            assert_eq!(result, Err(DnsError::NxDomain { name: name.into() }));
+        }
+    }
+
+    #[test]
+    fn error_messages() {
+        let n = || "example.com".to_owned();
+        assert_eq!(
+            DnsError::NxDomain { name: n() }.to_string(),
+            "DNS: 'example.com' does not exist (NXDOMAIN)"
+        );
+        assert_eq!(
+            DnsError::NoAddresses { name: n() }.to_string(),
+            "DNS: 'example.com' has no A or AAAA records"
+        );
+        assert_eq!(
+            DnsError::Failed { name: n(), reason: "timed out".into() }.to_string(),
+            "DNS: resolving 'example.com' failed: timed out"
+        );
+        assert!(DnsError::Config("no resolv.conf".into()).to_string().contains("no resolv.conf"));
+    }
+}
