@@ -17,6 +17,7 @@ owo-colors.workspace = true
 supports-color.workspace = true
 tls-check-engine.workspace = true
 tls-check-model.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 tls-check-net.workspace = true

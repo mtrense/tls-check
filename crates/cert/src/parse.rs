@@ -1,0 +1,386 @@
+//! DER → [`Certificate`] via `x509-parser`.
+
+use std::fmt;
+use std::fmt::Write as _;
+use std::net::IpAddr;
+use std::sync::LazyLock;
+
+use aws_lc_rs::digest;
+use time::OffsetDateTime;
+use tls_check_model::{AltName, Certificate, Finding, Fingerprints, PublicKey, Severity, Validity};
+use x509_parser::certificate::X509Certificate;
+use x509_parser::der_parser::oid::Oid;
+use x509_parser::extensions::GeneralName;
+use x509_parser::oid_registry::{self, OidRegistry};
+use x509_parser::prelude::FromDer;
+use x509_parser::x509::SubjectPublicKeyInfo;
+
+/// A certificate could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError(String);
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Parsed chain plus findings about certificates that could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedChain {
+    /// Parseable certificates in the order sent (unparseable ones are left out).
+    pub certificates: Vec<Certificate>,
+    /// `cert.unparseable` (`CRIT`) per certificate that could not be parsed.
+    pub findings: Vec<Finding>,
+}
+
+/// Parses one DER-encoded certificate.
+///
+/// # Errors
+///
+/// [`ParseError`] if `der` is not a well-formed X.509 certificate.
+pub fn parse(der: &[u8]) -> Result<Certificate, ParseError> {
+    let (rest, x509) = X509Certificate::from_der(der).map_err(|e| ParseError(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(ParseError(format!("{} byte(s) of trailing data after the certificate", rest.len())));
+    }
+    let subject_alt_names = match x509.subject_alternative_name() {
+        Ok(Some(ext)) => ext.value.general_names.iter().map(alt_name).collect(),
+        Ok(None) => Vec::new(),
+        Err(e) => return Err(ParseError(format!("subject alternative names: {e}"))),
+    };
+    Ok(Certificate {
+        subject: x509.subject().to_string(),
+        subject_alt_names,
+        issuer: x509.issuer().to_string(),
+        serial: x509.raw_serial_as_string(),
+        fingerprints: Fingerprints {
+            sha256: fingerprint(&digest::SHA256, der),
+            sha1: fingerprint(&digest::SHA1_FOR_LEGACY_USE_ONLY, der),
+        },
+        public_key: public_key(x509.public_key()),
+        signature_algorithm: oid_name(&x509.signature_algorithm.algorithm),
+        validity: Validity {
+            not_before: datetime(x509.validity().not_before.timestamp())?,
+            not_after: datetime(x509.validity().not_after.timestamp())?,
+        },
+    })
+}
+
+/// Parses every certificate of a chain as sent by the server (leaf first).
+pub fn parse_chain<C: AsRef<[u8]>>(chain: &[C]) -> ParsedChain {
+    let mut parsed = ParsedChain { certificates: Vec::new(), findings: Vec::new() };
+    for (i, der) in chain.iter().enumerate() {
+        match parse(der.as_ref()) {
+            Ok(cert) => parsed.certificates.push(cert),
+            Err(e) => parsed.findings.push(
+                Finding::new(
+                    "cert.unparseable",
+                    Severity::Crit,
+                    format!("Certificate #{i} of the chain cannot be parsed"),
+                )
+                .with_detail(e.to_string()),
+            ),
+        }
+    }
+    parsed
+}
+
+fn datetime(timestamp: i64) -> Result<OffsetDateTime, ParseError> {
+    OffsetDateTime::from_unix_timestamp(timestamp).map_err(|e| ParseError(format!("validity: {e}")))
+}
+
+/// Colon-separated uppercase hex digest of `data`.
+fn fingerprint(algorithm: &'static digest::Algorithm, data: &[u8]) -> String {
+    let digest = digest::digest(algorithm, data);
+    let mut out = String::with_capacity(digest.as_ref().len() * 3);
+    for (i, byte) in digest.as_ref().iter().enumerate() {
+        if i > 0 {
+            out.push(':');
+        }
+        let _ = write!(out, "{byte:02X}");
+    }
+    out
+}
+
+fn alt_name(name: &GeneralName<'_>) -> AltName {
+    match name {
+        GeneralName::DNSName(dns) => AltName::Dns((*dns).to_owned()),
+        GeneralName::IPAddress(bytes) => match ip_address(bytes) {
+            Some(ip) => AltName::Ip(ip),
+            None => AltName::Other(format!("IP:invalid ({} bytes)", bytes.len())),
+        },
+        GeneralName::RFC822Name(email) => AltName::Email((*email).to_owned()),
+        GeneralName::URI(uri) => AltName::Uri((*uri).to_owned()),
+        other => AltName::Other(other.to_string()),
+    }
+}
+
+fn ip_address(bytes: &[u8]) -> Option<IpAddr> {
+    match bytes.len() {
+        4 => <[u8; 4]>::try_from(bytes).ok().map(IpAddr::from),
+        16 => <[u8; 16]>::try_from(bytes).ok().map(IpAddr::from),
+        _ => None,
+    }
+}
+
+fn public_key(spki: &SubjectPublicKeyInfo<'_>) -> PublicKey {
+    let (algorithm, fixed_bits) = key_algorithm(&spki.algorithm.algorithm);
+    let curve = (algorithm == "EC")
+        .then(|| spki.algorithm.parameters.as_ref().and_then(|p| p.as_oid().ok()))
+        .flatten()
+        .map(|curve| curve_name(&curve));
+    // x509-parser derives EC sizes from the point length (P-521 → 528), so known curves win.
+    let curve_bits = curve.as_ref().and_then(|(_, bits)| *bits);
+    let parsed_bits = spki.parsed().ok().map(|key| key.key_size()).filter(|&bits| bits > 0);
+    let bits = fixed_bits.or(curve_bits).or_else(|| parsed_bits.and_then(|bits| u32::try_from(bits).ok()));
+    PublicKey { algorithm, bits, curve: curve.map(|(name, _)| name) }
+}
+
+/// Key algorithm name and, where `x509-parser` cannot tell, the fixed key size.
+fn key_algorithm(oid: &Oid<'_>) -> (String, Option<u32>) {
+    const KNOWN: [(Oid<'static>, &str, Option<u32>); 6] = [
+        (oid_registry::OID_PKCS1_RSAENCRYPTION, "RSA", None),
+        (oid_registry::OID_PKCS1_RSASSAPSS, "RSASSA-PSS", None),
+        (oid_registry::OID_KEY_TYPE_EC_PUBLIC_KEY, "EC", None),
+        (oid_registry::OID_SIG_ED25519, "Ed25519", Some(256)),
+        (oid_registry::OID_SIG_ED448, "Ed448", Some(456)),
+        (oid_registry::OID_KEY_TYPE_DSA, "DSA", None),
+    ];
+    KNOWN
+        .iter()
+        .find(|(known, ..)| known == oid)
+        .map_or_else(|| (oid.to_id_string(), None), |(_, name, bits)| ((*name).to_owned(), *bits))
+}
+
+/// Curve name and its size in bits if known.
+fn curve_name(oid: &Oid<'_>) -> (String, Option<u32>) {
+    let (name, bits) = match oid.to_id_string().as_str() {
+        "1.2.840.10045.3.1.7" => ("secp256r1", 256),
+        "1.3.132.0.34" => ("secp384r1", 384),
+        "1.3.132.0.35" => ("secp521r1", 521),
+        "1.3.132.0.10" => ("secp256k1", 256),
+        _ => return (oid_name(oid), None),
+    };
+    (name.to_owned(), Some(bits))
+}
+
+/// Short name from the OID registry (e.g. `sha256WithRSAEncryption`), dotted OID if unknown.
+fn oid_name(oid: &Oid<'_>) -> String {
+    static REGISTRY: LazyLock<OidRegistry<'static>> =
+        LazyLock::new(|| OidRegistry::default().with_crypto().with_x962());
+    // Not in the registry's crypto set.
+    if *oid == oid_registry::OID_SIG_ED25519 {
+        return "Ed25519".to_owned();
+    }
+    if *oid == oid_registry::OID_SIG_ED448 {
+        return "Ed448".to_owned();
+    }
+    REGISTRY.get(oid).map_or_else(|| oid.to_id_string(), |entry| entry.sn().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use rcgen::{CertificateParams, DnType, KeyPair, SanType, SerialNumber, SignatureAlgorithm};
+    use tls_check_model::{AltName, Severity};
+
+    use super::*;
+
+    fn generate(alg: &'static SignatureAlgorithm, edit: impl FnOnce(&mut CertificateParams)) -> Vec<u8> {
+        let key = KeyPair::generate_for(alg).unwrap();
+        let mut params = CertificateParams::new(vec!["example.com".to_owned()]).unwrap();
+        edit(&mut params);
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    fn ec_p256() -> Vec<u8> {
+        generate(&rcgen::PKCS_ECDSA_P256_SHA256, |_| {})
+    }
+
+    #[test]
+    fn names_serial_and_validity() {
+        let der = generate(&rcgen::PKCS_ECDSA_P256_SHA256, |p| {
+            p.distinguished_name = rcgen::DistinguishedName::new();
+            p.distinguished_name.push(DnType::CommonName, "example.com");
+            p.distinguished_name.push(DnType::OrganizationName, "Example Org");
+            p.serial_number = Some(SerialNumber::from_slice(&[0x04, 0xa3, 0xff]));
+            p.not_before = rcgen::date_time_ymd(2026, 1, 1);
+            p.not_after = rcgen::date_time_ymd(2026, 4, 1);
+            p.subject_alt_names = vec![
+                SanType::DnsName("example.com".try_into().unwrap()),
+                SanType::DnsName("*.example.com".try_into().unwrap()),
+                SanType::IpAddress("192.0.2.1".parse().unwrap()),
+                SanType::IpAddress("2001:db8::1".parse().unwrap()),
+                SanType::Rfc822Name("admin@example.com".try_into().unwrap()),
+                SanType::URI("https://example.com/".try_into().unwrap()),
+            ];
+        });
+
+        let cert = parse(&der).unwrap();
+
+        assert_eq!(cert.subject, "CN=example.com, O=Example Org");
+        // self-signed: issuer = subject
+        assert_eq!(cert.issuer, cert.subject);
+        assert_eq!(cert.serial, "04:a3:ff");
+        assert_eq!(
+            cert.subject_alt_names,
+            [
+                AltName::Dns("example.com".into()),
+                AltName::Dns("*.example.com".into()),
+                AltName::Ip("192.0.2.1".parse().unwrap()),
+                AltName::Ip("2001:db8::1".parse().unwrap()),
+                AltName::Email("admin@example.com".into()),
+                AltName::Uri("https://example.com/".into()),
+            ]
+        );
+        assert_eq!(cert.validity.not_before, rcgen::date_time_ymd(2026, 1, 1));
+        assert_eq!(cert.validity.not_after, rcgen::date_time_ymd(2026, 4, 1));
+    }
+
+    #[test]
+    fn no_san_extension() {
+        let der = generate(&rcgen::PKCS_ECDSA_P256_SHA256, |p| p.subject_alt_names.clear());
+        assert_eq!(parse(&der).unwrap().subject_alt_names, []);
+    }
+
+    #[test]
+    fn ec_keys_and_signatures() {
+        let p256 = parse(&ec_p256()).unwrap();
+        assert_eq!(p256.public_key.to_string(), "EC secp256r1 (256 bit)");
+        assert_eq!(p256.signature_algorithm, "ecdsa-with-SHA256");
+
+        let p384 = parse(&generate(&rcgen::PKCS_ECDSA_P384_SHA384, |_| {})).unwrap();
+        assert_eq!(p384.public_key.to_string(), "EC secp384r1 (384 bit)");
+        assert_eq!(p384.signature_algorithm, "ecdsa-with-SHA384");
+    }
+
+    #[test]
+    fn ed25519_key() {
+        let cert = parse(&generate(&rcgen::PKCS_ED25519, |_| {})).unwrap();
+        assert_eq!(cert.public_key.to_string(), "Ed25519 (256 bit)");
+        assert_eq!(cert.signature_algorithm, "Ed25519");
+    }
+
+    #[test]
+    fn rsa_key() {
+        let cert = parse(&generate(&rcgen::PKCS_RSA_SHA256, |_| {})).unwrap();
+        assert_eq!(cert.public_key.to_string(), "RSA (2048 bit)");
+        assert_eq!(cert.signature_algorithm, "sha256WithRSAEncryption");
+    }
+
+    #[test]
+    fn fingerprints_are_colon_separated_uppercase_hex() {
+        let der = ec_p256();
+        let cert = parse(&der).unwrap();
+        assert_eq!(cert.fingerprints.sha256.len(), 32 * 3 - 1);
+        assert_eq!(cert.fingerprints.sha1.len(), 20 * 3 - 1);
+        assert!(
+            cert.fingerprints
+                .sha256
+                .chars()
+                .all(|c| c == ':' || c.is_ascii_digit() || c.is_ascii_uppercase()),
+            "{}",
+            cert.fingerprints.sha256
+        );
+        assert_ne!(parse(&ec_p256()).unwrap().fingerprints, cert.fingerprints);
+    }
+
+    #[test]
+    fn p521_key() {
+        let cert = parse(&generate(&rcgen::PKCS_ECDSA_P521_SHA512, |_| {})).unwrap();
+        assert_eq!(cert.public_key.to_string(), "EC secp521r1 (521 bit)");
+        assert_eq!(cert.signature_algorithm, "ecdsa-with-SHA512");
+    }
+
+    #[test]
+    fn key_algorithm_names() {
+        let names: Vec<_> = [
+            oid_registry::OID_PKCS1_RSASSAPSS,
+            oid_registry::OID_SIG_ED448,
+            oid_registry::OID_KEY_TYPE_DSA,
+            Oid::from(&[1, 2, 3, 4]).unwrap(),
+        ]
+        .iter()
+        .map(key_algorithm)
+        .collect();
+        assert_eq!(
+            names,
+            [
+                ("RSASSA-PSS".to_owned(), None),
+                ("Ed448".to_owned(), Some(456)),
+                ("DSA".to_owned(), None),
+                ("1.2.3.4".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn curve_and_oid_names() {
+        let secp256k1 = Oid::from(&[1, 3, 132, 0, 10]).unwrap();
+        assert_eq!(curve_name(&secp256k1), ("secp256k1".to_owned(), Some(256)));
+        let unknown = Oid::from(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(curve_name(&unknown), ("1.2.3.4".to_owned(), None));
+        assert_eq!(oid_name(&oid_registry::OID_SIG_ED448), "Ed448");
+    }
+
+    #[test]
+    fn unusual_alt_names() {
+        assert_eq!(
+            alt_name(&GeneralName::IPAddress(&[1, 2, 3])),
+            AltName::Other("IP:invalid (3 bytes)".into())
+        );
+        let registered = alt_name(&GeneralName::RegisteredID(Oid::from(&[1, 2, 3]).unwrap()));
+        assert!(matches!(&registered, AltName::Other(text) if text.contains("1.2.3")), "{registered:?}");
+    }
+
+    #[test]
+    fn hex_digest_known_answers() {
+        assert_eq!(
+            super::fingerprint(&aws_lc_rs::digest::SHA256, b"abc"),
+            "BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:96:17:7A:9C:B4:10:FF:61:F2:00:15:AD"
+        );
+        assert_eq!(
+            super::fingerprint(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, b"abc"),
+            "A9:99:3E:36:47:06:81:6A:BA:3E:25:71:78:50:C2:6C:9C:D0:D8:9D"
+        );
+    }
+
+    #[test]
+    fn garbage_and_trailing_data_are_rejected() {
+        assert!(parse(b"not a certificate").is_err());
+        let mut der = ec_p256();
+        der.push(0);
+        assert_eq!(parse(&der).unwrap_err().to_string(), "1 byte(s) of trailing data after the certificate");
+    }
+
+    #[test]
+    fn chain_keeps_order_and_reports_unparseable_entries() {
+        let leaf = generate(&rcgen::PKCS_ECDSA_P256_SHA256, |p| {
+            p.serial_number = Some(SerialNumber::from_slice(&[1]));
+        });
+        let ca = generate(&rcgen::PKCS_ECDSA_P256_SHA256, |p| {
+            p.serial_number = Some(SerialNumber::from_slice(&[2]));
+        });
+        let chain = [leaf, b"junk".to_vec(), ca];
+
+        let parsed = parse_chain(&chain);
+
+        let serials: Vec<_> = parsed.certificates.iter().map(|c| c.serial.as_str()).collect();
+        assert_eq!(serials, ["01", "02"]);
+        assert_eq!(parsed.findings.len(), 1);
+        let finding = &parsed.findings[0];
+        assert_eq!(finding.id, "cert.unparseable");
+        assert_eq!(finding.severity, Severity::Crit);
+        assert_eq!(finding.title, "Certificate #1 of the chain cannot be parsed");
+        assert!(finding.detail.is_some());
+    }
+
+    #[test]
+    fn clean_chain_has_no_findings() {
+        let parsed = parse_chain(&[ec_p256()]);
+        assert_eq!(parsed.certificates.len(), 1);
+        assert_eq!(parsed.findings, []);
+    }
+}

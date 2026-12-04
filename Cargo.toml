@@ -16,6 +16,7 @@ tls-check-model = { path = "crates/model" }
 tls-check-engine = { path = "crates/engine" }
 tls-check-net = { path = "crates/net" }
 tls-check-testkit = { path = "crates/testkit" }
+tls-check-cert = { path = "crates/cert" }
 
 # third-party
 clap = { version = "4", features = ["derive"] }
@@ -23,6 +24,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hickory-resolver = "0.26"
 tokio = "1"
+time = "0.3"
+x509-parser = "0.18"
+# digests (fingerprints); same backend as rustls
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 owo-colors = "4"
 supports-color = "3"
 # aws-lc-rs provider (needed for X25519MLKEM768), no `log` dependency

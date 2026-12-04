@@ -41,7 +41,9 @@ deny = [
 ]
 skip = [
     # hickory 0.26 (Android-only `jni` macros) still uses syn 2; the rest of the tree is on syn 3. Build-time only.
-    { crate = "syn@2", reason = "jni-macros/jni-sys-macros via hickory (Android-only) lag behind syn 3" },
+    { crate = "syn@2", reason = "jni-macros/jni-sys-macros via hickory (Android-only) and asn1-rs-derive via x509-parser lag behind syn 3" },
+    # x509-parser's asn1-rs-derive (syn 2) vs. icu's zerofrom-derive (syn 3). Build-time only.
+    { crate = "synstructure@0.13", reason = "asn1-rs-derive via x509-parser still on syn 2 / synstructure 0.13" },
     # Windows-only crates; hickory/tokio (ipconfig, mio, socket2, parking_lot) and clap (anstream) pin different generations.
     { crate = "windows-sys@0.61", reason = "tokio/mio/socket2/ipconfig vs. clap/anstream on 0.101; Windows-only" },
     { crate = "windows-link@0.2", reason = "jni/parking_lot/windows-registry vs. newer windows-sys; Windows-only" },

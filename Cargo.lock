@@ -339,6 +339,9 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "displaydoc"
@@ -1404,6 +1407,7 @@ dependencies = [
  "clap",
  "owo-colors",
  "supports-color",
+ "time",
  "tls-check-engine",
  "tls-check-model",
  "tls-check-net",
@@ -1412,12 +1416,20 @@ dependencies = [
 [[package]]
 name = "tls-check-cert"
 version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "rcgen",
+ "time",
+ "tls-check-model",
+ "x509-parser",
+]
 
 [[package]]
 name = "tls-check-engine"
 version = "0.1.0"
 dependencies = [
  "rustls",
+ "tls-check-cert",
  "tls-check-model",
  "tls-check-net",
  "tls-check-testkit",
@@ -1431,6 +1443,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "time",
 ]
 
 [[package]]

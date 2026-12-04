@@ -3,5 +3,8 @@
 pub mod report;
 pub mod target;
 
-pub use report::{Certificate, CodePoint, Connection, Finding, Grade, Handshake, Report, Severity};
+pub use report::{
+    AltName, Certificate, CodePoint, Connection, Finding, Fingerprints, Grade, Handshake, PublicKey, Report,
+    Severity, Validity,
+};
 pub use target::{DEFAULT_PORT, Host, Target, TargetError};

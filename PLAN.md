@@ -20,7 +20,7 @@ Each milestone ends in a demonstrable state; the "Demo" line describes how to sh
 
 ## Third-party dependencies
 
-`clap` (CLI), `tokio` (async I/O, parallel probing), `rustls` + `tokio-rustls` (handshake), `rustls-native-certs`, `webpki-roots`, `x509-parser` (certificate details), `hickory-resolver` (A/AAAA/CAA/TLSA), `reqwest` with rustls (OCSP/CRL/AIA/HSTS), `serde` + `serde_json`, `owo-colors` (+ `supports-color`), `thiserror`/`anyhow`. (`humantime` was dropped in M0: flagged unmaintained by RustSec (RUSTSEC-2026-0542); `--timeout` uses a small own parser.) Test: `rcgen` (test certificates), `insta` (snapshot tests).
+`clap` (CLI), `tokio` (async I/O, parallel probing), `rustls` + `tokio-rustls` (handshake), `rustls-native-certs`, `webpki-roots`, `x509-parser` (certificate details), `hickory-resolver` (A/AAAA/CAA/TLSA), `reqwest` with rustls (OCSP/CRL/AIA/HSTS), `serde` + `serde_json`, `owo-colors` (+ `supports-color`), `thiserror`/`anyhow`. (`humantime` was dropped in M0: flagged unmaintained by RustSec (RUSTSEC-2026-0542); `--timeout` uses a small own parser.) `time` (validity timestamps in `model`, already pulled in by `x509-parser`) and `aws-lc-rs` (certificate fingerprints, already pulled in by rustls) are used directly since M2. Test: `rcgen` (test certificates), `insta` (snapshot tests).
 
 ## Workspace layout
 
@@ -156,23 +156,32 @@ Demo: `tls-check example.com` shows connection and handshake details (colored on
 
 ## M2 – Certificate analysis and trust
 
-- [ ] `model`: `Certificate` is a placeholder (subject, issuer only) — extend with the fields below; `Report::chain` is still empty: the engine (`quick_with`) discards `Handshaken::chain` and `Handshaken::signature` — fill the chain from there
-- [ ] `cert`: parse chain with `x509-parser`: subject, SANs, issuer, serial, fingerprints, key type/size, signature algorithm, validity (extend the Certificate section of `cli::render::human`, which currently prints only `#<i> Subject`/`Issuer` rows per chain entry and is hidden while the chain is empty)
-- [ ] `cert`: hostname match (incl. wildcards, IP SANs), finding `CRIT` on mismatch
-- [ ] `cert`: expiry rules: expired / not yet valid → `CRIT`; < 3 days → `CRIT`; < ⅓ lifetime → `WARN`; `--warn-days`/`--crit-days` overrides (currently parsed but not passed on: add them to `engine::Options`)
-- [ ] `cert`: key and signature rules: RSA < 2048, SHA-1 on non-root, weak EC curves
-- [ ] `cert`: chain structure: order, missing intermediates, self-signed leaf, unnecessary root sent
+- [x] `model`: `Certificate` is a placeholder (subject, issuer only) — extend with the fields below; `Report::chain` is still empty: the engine (`quick_with`) discards `Handshaken::chain` and `Handshaken::signature` — fill the chain from there (`Handshaken::signature` is still discarded, see the `SignatureCheck::Failed` task below)
+- [x] `cert`: parse chain with `x509-parser`: subject, SANs, issuer, serial, fingerprints, key type/size, signature algorithm, validity (extend the Certificate section of `cli::render::human`, which currently prints only `#<i> Subject`/`Issuer` rows per chain entry and is hidden while the chain is empty)
+- [ ] `cert`: hostname match (incl. wildcards, IP SANs), finding `CRIT` on mismatch (input: `model::Certificate::subject_alt_names` (`AltName::{Dns, Ip, …}`) of `Report::chain[0]`; CN fallback would need the CN separately — `subject` is only the formatted DN string; `cert::parse` is the place to extract more from `x509-parser`)
+- [ ] `cert`: expiry rules: expired / not yet valid → `CRIT`; < 3 days → `CRIT`; < ⅓ lifetime → `WARN`; `--warn-days`/`--crit-days` overrides (currently parsed but not passed on: add them to `engine::Options`) (input: `Certificate::validity` with `time::OffsetDateTime`; inject "now" for tests instead of reading the clock inside the rule)
+- [ ] `cert`: key and signature rules: RSA < 2048, SHA-1 on non-root, weak EC curves (input: `Certificate::public_key { algorithm, bits, curve }` — EC bits come from the named curve, unknown curves have `bits: None` and the dotted OID as name — and `signature_algorithm` as OID-registry short name, e.g. `sha1WithRSAEncryption`, `ecdsa-with-SHA1`; consider comparing OIDs in `cert` rather than these strings)
+- [ ] `cert`: chain structure: order, missing intermediates, self-signed leaf, unnecessary root sent (`Certificate::{subject, issuer}` are formatted strings; compare raw DER names / key identifiers in `cert` instead, which needs the DER — `Handshaken::chain` — not the model)
 - [ ] `cert`: validation against OS store and Mozilla roots separately; report both results and disagreement; `--ca-file` replaces both (remove `--ca-file` from `Args::unimplemented_option`)
 - [ ] `cert`/`engine`: finding for `net::SignatureCheck::Failed` (server's handshake signature does not verify against the leaf key → `CRIT`; distinguish an unsupported algorithm/key size such as RSA < 2048, which the key-size rule already reports, from a genuinely bad signature via the `rustls::Error` variant)
 - [ ] `engine` + `cli`: severity aggregation → exit codes 0/1/2 (already wired in M1: `cli::run_with` maps `Report::worst_severity()` via `Exit::from_worst_severity`, tested; this task reduces to checking that the M2 findings flow through)
-- [ ] `testkit`: local rustls test server with `rcgen`-generated chains (expired, wrong host, self-signed, missing intermediate, SHA-1, small key) — `testkit` already has `self_signed`, `expired`, `with_intermediate`, `mismatched_key` and the duplex `serve`; add the missing ones (SHA-1, small RSA key, leaf without intermediate, root sent)
+- [ ] `cert`/`engine`: unparseable certificates currently yield `cert.unparseable` (`CRIT`, title names the index as sent) and are left out of `Report::chain`, so rendered `#<i>` indexes shift after such an entry; decide whether to keep a placeholder entry instead
+- [ ] `testkit`: local rustls test server with `rcgen`-generated chains (expired, wrong host, self-signed, missing intermediate, SHA-1, small key) — `testkit` already has `self_signed`, `expired`, `with_intermediate`, `mismatched_key` and the duplex `serve`; add the missing ones (SHA-1, small RSA key, leaf without intermediate, root sent) (rcgen with the aws-lc-rs backend generates RSA 2048 via `KeyPair::generate_for(&PKCS_RSA_SHA256)`; it cannot sign with SHA-1 and probably cannot generate RSA < 2048 — pre-generated DER/PEM fixtures may be needed)
+
+Notes:
+
+- Model (`crates/model/src/report.rs`): `Certificate { subject, subject_alt_names: Vec<AltName>, issuer, serial, fingerprints: Fingerprints { sha256, sha1 }, public_key: PublicKey { algorithm, bits: Option<u32>, curve: Option<String> }, signature_algorithm, validity: Validity { not_before, not_after } }`. `subject`/`issuer` as RFC 4514-style strings from `x509-parser` (`CN=example.com, O=Example`); serial colon-separated lowercase hex (openssl `-text` style), fingerprints colon-separated uppercase hex (openssl `-fingerprint` style); `AltName::{Dns, Ip, Email, Uri, Other}` serialized `{"type": "dns", "value": …}` like `Host`; `Validity` uses `time::OffsetDateTime`, serialized RFC 3339 (`time` was already in the tree via `x509-parser`; `model` now depends on it).
+- `cert::parse(der)` / `cert::parse_chain(&[impl AsRef<[u8]>]) -> ParsedChain { certificates, findings }` (`crates/cert/src/parse.rs`): trailing bytes after the DER are an error. Key algorithm names `RSA`, `RSASSA-PSS`, `EC`, `Ed25519`, `Ed448`, `DSA`, else dotted OID; EC curves `secp256r1/384r1/521r1/256k1` with sizes from the curve (x509-parser reports the point length, e.g. 528 for P-521); Ed25519/Ed448 sizes fixed (256/456). Signature algorithm via the `oid-registry` short name (`Ed25519`/`Ed448` mapped by hand, missing there), else dotted OID. Fingerprints via `aws-lc-rs` digest (same backend as rustls, no new crate).
+- Engine: `cert.*` findings come after `kx.*`; `Report::chain` = parsed chain as sent.
+- Human renderer: per certificate `Subject`, `SANs` (only if any), `Issuer`, `Serial`, `Valid` (`2026-01-01 00:00:00 UTC to …`), `Key`, `Signature`, `SHA-256`; SHA-1 fingerprint only in the model/JSON. No "days left" in the output (would make rendering depend on the clock) — the expiry findings cover it.
+- `deny.toml`: `synstructure@0.13` skip added (x509-parser's `asn1-rs-derive` still on syn 2), `syn@2` reason extended.
 
 Demo: `tls-check expired.badssl.com`, `wrong.host.badssl.com`, `self-signed.badssl.com`, `incomplete-chain.badssl.com` each produce the expected `CRIT`/`WARN` and exit code.
 
 ## M3 – JSON output
 
 - [ ] `cli`: `--json` renderer serializing the full `Report` (remove `--json` from `Args::unimplemented_option`), findings with stable string IDs (e.g. `cert.expired`, `kx.no_pq`, `dns.partial_failure`); consider a central list of finding IDs so they stay stable/documented
-- [ ] `model`: document the JSON schema (versioned field `schema_version`); `CodePoint` serializes as `{"id": <decimal u16>, "name": …}` — decide whether ids should be hex strings (`"0x1301"`, as TLS docs write them) or numbers; decide serialization of `Duration` (serde default is `{secs, nanos}`, probably milliseconds is nicer) and of `Host` (currently `{"type": "name"|"ip", "value": …}`)
+- [ ] `model`: document the JSON schema (versioned field `schema_version`); certificate fields since M2: `validity` as RFC 3339 strings, `subject_alt_names` as `{"type", "value"}`, `fingerprints.{sha256,sha1}` colon-hex, `public_key.{algorithm,bits,curve}`; `CodePoint` serializes as `{"id": <decimal u16>, "name": …}` — decide whether ids should be hex strings (`"0x1301"`, as TLS docs write them) or numbers; decide serialization of `Duration` (serde default is `{secs, nanos}`, probably milliseconds is nicer) and of `Host` (currently `{"type": "name"|"ip", "value": …}`)
 - [ ] `cli`: snapshot tests (`insta`) for human and JSON output against local fixtures (replace the hand-written expected strings in `crates/cli/src/render.rs` tests; JSON output must never contain color escapes, ignore `terminal_color` there)
 
 Demo: `tls-check --json example.com | jq .findings`.
@@ -260,4 +269,5 @@ Demo: findings against known-vulnerable containerized servers.
 
 ## Open / later
 
+- [ ] `cli`: the Certificate section is long for real chains (8 rows per certificate, e.g. 4 certificates for `example.com`); consider full details only for the leaf and subject/issuer for the rest, or a `--verbose` flag
 - [ ] `cli`: consider sorting findings by severity (worst first) in the human output, or a one-line summary (worst severity, counts) at the end; currently rendered in engine order

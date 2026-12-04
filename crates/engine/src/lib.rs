@@ -8,6 +8,7 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use tls_check_cert as cert;
 use tls_check_model::{CodePoint, Connection, Handshake, Report, Target};
 use tls_check_net::{
     self as net, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated, SystemResolver,
@@ -128,13 +129,16 @@ async fn quick_with<C: Connector>(
     let handshaken = net::handshake(connected.stream, &target.host, options.timeout).await?;
     // The connection is not used any further; dropping it closes the socket.
     let negotiated = handshaken.negotiated;
+    let chain = cert::parse_chain(&handshaken.chain);
 
     let mut report = Report::new(target.clone());
     report.findings.extend(resolution.findings());
     report.findings.extend(connection_findings);
     report.findings.extend(negotiated.findings());
+    report.findings.extend(chain.findings);
     report.connection = Some(connection);
     report.handshake = Some(handshake_summary(&negotiated));
+    report.chain = chain.certificates;
     Ok(report)
 }
 
@@ -161,7 +165,7 @@ mod tests {
 
     use rustls::NamedGroup;
     use rustls::version::{TLS12, TLS13};
-    use tls_check_model::Severity;
+    use tls_check_model::{AltName, Severity};
     use tls_check_net::{AttemptError, FailedAttempt, LookupError};
     use tls_check_testkit as testkit;
     use tokio::io::DuplexStream;
@@ -275,8 +279,42 @@ mod tests {
         assert_eq!(handshake.sct_count, None);
         assert_eq!(report.findings, []);
         assert_eq!(report.worst_severity(), None);
-        assert_eq!(report.chain, []);
+        assert_eq!(report.chain.len(), 1);
+        assert_eq!(report.chain[0].subject_alt_names, [AltName::Dns("example.com".into())]);
         assert_eq!(report.grade, None);
+    }
+
+    #[tokio::test]
+    async fn chain_is_reported_in_the_order_sent() {
+        let (client, _server) =
+            testkit::serve(testkit::server_config(testkit::with_intermediate(&["example.com"]), &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options())
+                .await
+                .unwrap();
+
+        let issuers: Vec<_> = report.chain.iter().map(|c| c.issuer.as_str()).collect();
+        assert_eq!(issuers, ["CN=Test Intermediate", "CN=Test Root"]);
+        assert_eq!(report.chain[1].subject, "CN=Test Intermediate");
+    }
+
+    #[tokio::test]
+    async fn unparseable_certificate_is_a_finding() {
+        let mut identity = testkit::self_signed(&["example.com"]);
+        identity.chain.push(rustls::pki_types::CertificateDer::from(b"junk".to_vec()));
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options())
+                .await
+                .unwrap();
+
+        assert_eq!(report.chain.len(), 1);
+        assert_eq!(ids(&report), ["cert.unparseable"]);
+        assert_eq!(report.worst_severity(), Some(Severity::Crit));
     }
 
     #[tokio::test]
@@ -295,6 +333,7 @@ mod tests {
         let report = quick_with(&dns, &connector, &target, &options()).await.unwrap();
 
         assert_eq!(ids(&report), ["dns.partial_failure", "tcp.unreachable_address", "kx.no_pq"]);
+        assert_eq!(report.chain.len(), 1);
         assert_eq!(report.worst_severity(), Some(Severity::Warn));
         assert_eq!(connector.asked().1, 8443);
         let connection = report.connection.as_ref().unwrap();

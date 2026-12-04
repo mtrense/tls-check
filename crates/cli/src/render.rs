@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use owo_colors::{OwoColorize, Style};
+use time::{OffsetDateTime, UtcOffset};
 use tls_check_model::{Report, Severity};
 
 /// Width of the label column (after the two-space indent).
@@ -44,8 +45,23 @@ pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::R
         p.heading(out, "Certificate")?;
         for (i, cert) in report.chain.iter().enumerate() {
             let index = format!("#{i}");
+            let indent = " ".repeat(index.len());
             row(out, format_args!("{index} Subject"), &cert.subject)?;
-            row(out, format_args!("{:width$} Issuer", "", width = index.len()), &cert.issuer)?;
+            if !cert.subject_alt_names.is_empty() {
+                let names: Vec<_> = cert.subject_alt_names.iter().map(ToString::to_string).collect();
+                row(out, format_args!("{indent} SANs"), names.join(", "))?;
+            }
+            row(out, format_args!("{indent} Issuer"), &cert.issuer)?;
+            row(out, format_args!("{indent} Serial"), &cert.serial)?;
+            let validity = &cert.validity;
+            row(
+                out,
+                format_args!("{indent} Valid"),
+                format_args!("{} to {}", utc(validity.not_before), utc(validity.not_after)),
+            )?;
+            row(out, format_args!("{indent} Key"), &cert.public_key)?;
+            row(out, format_args!("{indent} Signature"), &cert.signature_algorithm)?;
+            row(out, format_args!("{indent} SHA-256"), &cert.fingerprints.sha256)?;
         }
     }
 
@@ -100,6 +116,20 @@ fn row(out: &mut impl Write, label: impl Display, value: impl Display) -> io::Re
     writeln!(out, "  {:<LABEL_WIDTH$} {value}", label.to_string())
 }
 
+/// `2026-01-01 00:00:00 UTC`
+fn utc(t: OffsetDateTime) -> String {
+    let t = t.to_offset(UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
 fn millis(d: Duration) -> String {
     format!("{} ms", d.as_millis())
 }
@@ -108,7 +138,11 @@ fn millis(d: Duration) -> String {
 mod tests {
     use std::time::Duration;
 
-    use tls_check_model::{Certificate, CodePoint, Connection, Finding, Handshake, Severity};
+    use time::OffsetDateTime;
+    use tls_check_model::{
+        AltName, Certificate, CodePoint, Connection, Finding, Fingerprints, Handshake, PublicKey, Severity,
+        Validity,
+    };
 
     use super::*;
 
@@ -130,6 +164,27 @@ mod tests {
         }
     }
 
+    fn certificate(subject: &str, issuer: &str, dns_names: &[&str]) -> Certificate {
+        Certificate {
+            subject: subject.into(),
+            subject_alt_names: dns_names.iter().map(|n| AltName::Dns((*n).into())).collect(),
+            issuer: issuer.into(),
+            serial: "04:a3".into(),
+            fingerprints: Fingerprints { sha256: "AB:CD:EF".into(), sha1: "01:23".into() },
+            public_key: PublicKey {
+                algorithm: "EC".into(),
+                bits: Some(256),
+                curve: Some("secp256r1".into()),
+            },
+            signature_algorithm: "ecdsa-with-SHA256".into(),
+            validity: Validity {
+                // 2026-01-01T00:00:00Z, 2026-04-01T12:30:05Z
+                not_before: OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap(),
+                not_after: OffsetDateTime::from_unix_timestamp(1_775_046_605).unwrap(),
+            },
+        }
+    }
+
     fn full_report() -> Report {
         let mut report = Report::new("example.com".parse().unwrap());
         report.connection = Some(Connection {
@@ -139,8 +194,8 @@ mod tests {
         });
         report.handshake = Some(handshake());
         report.chain = vec![
-            Certificate { subject: "CN=example.com".into(), issuer: "CN=Example CA".into() },
-            Certificate { subject: "CN=Example CA".into(), issuer: "CN=Example Root".into() },
+            certificate("CN=example.com", "CN=Example CA", &["example.com", "www.example.com"]),
+            certificate("CN=Example CA", "CN=Example Root", &[]),
         ];
         report.findings = vec![
             Finding::new("kx.no_pq", Severity::Warn, "No post-quantum key exchange")
@@ -170,9 +225,20 @@ Handshake
 
 Certificate
   #0 Subject   CN=example.com
+     SANs      example.com, www.example.com
      Issuer    CN=Example CA
+     Serial    04:a3
+     Valid     2026-01-01 00:00:00 UTC to 2026-04-01 12:30:05 UTC
+     Key       EC secp256r1 (256 bit)
+     Signature ecdsa-with-SHA256
+     SHA-256   AB:CD:EF
   #1 Subject   CN=Example CA
      Issuer    CN=Example Root
+     Serial    04:a3
+     Valid     2026-01-01 00:00:00 UTC to 2026-04-01 12:30:05 UTC
+     Key       EC secp256r1 (256 bit)
+     Signature ecdsa-with-SHA256
+     SHA-256   AB:CD:EF
 
 Findings
   WARN  No post-quantum key exchange (kx.no_pq)

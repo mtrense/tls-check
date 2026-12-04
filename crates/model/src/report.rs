@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::target::Target;
 
@@ -126,11 +127,84 @@ pub struct Handshake {
     pub handshake_time: Duration,
 }
 
-/// One certificate of the presented chain (extended in M2).
+/// One certificate of the presented chain, as parsed (not judged).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Certificate {
+    /// Distinguished name, RFC 4514 style (e.g. `CN=example.com, O=Example`).
     pub subject: String,
+    pub subject_alt_names: Vec<AltName>,
     pub issuer: String,
+    /// Serial number as colon-separated lowercase hex bytes (`04:a3:…`).
+    pub serial: String,
+    pub fingerprints: Fingerprints,
+    pub public_key: PublicKey,
+    /// Signature algorithm name (e.g. `sha256WithRSAEncryption`, `ecdsa-with-SHA256`), dotted OID if unknown.
+    pub signature_algorithm: String,
+    pub validity: Validity,
+}
+
+/// A subject alternative name entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "lowercase")]
+pub enum AltName {
+    Dns(String),
+    Ip(IpAddr),
+    Email(String),
+    Uri(String),
+    /// Any other kind (directory name, other name, …), described as text.
+    Other(String),
+}
+
+impl fmt::Display for AltName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AltName::Dns(name) => f.write_str(name),
+            AltName::Ip(ip) => ip.fmt(f),
+            AltName::Email(email) => write!(f, "email:{email}"),
+            AltName::Uri(uri) => write!(f, "URI:{uri}"),
+            AltName::Other(other) => f.write_str(other),
+        }
+    }
+}
+
+/// Digests of the DER encoding, colon-separated uppercase hex (`AB:CD:…`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fingerprints {
+    pub sha256: String,
+    pub sha1: String,
+}
+
+/// Subject public key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicKey {
+    /// `RSA`, `RSASSA-PSS`, `EC`, `Ed25519`, `Ed448`, `DSA`, or the dotted OID if unknown.
+    pub algorithm: String,
+    /// Key size in bits, `None` if unknown.
+    pub bits: Option<u32>,
+    /// Named curve for EC keys (e.g. `secp256r1`, dotted OID if unknown).
+    pub curve: Option<String>,
+}
+
+impl fmt::Display for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.algorithm)?;
+        if let Some(curve) = &self.curve {
+            write!(f, " {curve}")?;
+        }
+        if let Some(bits) = self.bits {
+            write!(f, " ({bits} bit)")?;
+        }
+        Ok(())
+    }
+}
+
+/// Validity period (UTC), serialized as RFC 3339.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Validity {
+    #[serde(with = "time::serde::rfc3339")]
+    pub not_before: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub not_after: OffsetDateTime,
 }
 
 /// Complete result of a check run.
@@ -231,6 +305,74 @@ mod tests {
         assert_eq!(serde_json::to_string(&group).unwrap(), r#"{"id":4588,"name":"X25519MLKEM768"}"#);
     }
 
+    fn certificate() -> Certificate {
+        Certificate {
+            subject: "CN=example.com".into(),
+            subject_alt_names: vec![
+                AltName::Dns("example.com".into()),
+                AltName::Ip("192.0.2.1".parse().unwrap()),
+            ],
+            issuer: "CN=CA".into(),
+            serial: "01:02".into(),
+            fingerprints: Fingerprints { sha256: "AB:CD".into(), sha1: "EF:01".into() },
+            public_key: PublicKey {
+                algorithm: "EC".into(),
+                bits: Some(256),
+                curve: Some("secp256r1".into()),
+            },
+            signature_algorithm: "ecdsa-with-SHA256".into(),
+            validity: Validity {
+                not_before: OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap(),
+                not_after: OffsetDateTime::from_unix_timestamp(1_775_001_600).unwrap(),
+            },
+        }
+    }
+
+    #[test]
+    fn alt_name_display_and_json() {
+        let names = [
+            AltName::Dns("*.example.com".into()),
+            AltName::Ip("2001:db8::1".parse().unwrap()),
+            AltName::Email("a@example.com".into()),
+            AltName::Uri("https://example.com/".into()),
+            AltName::Other("DirName:CN=x".into()),
+        ];
+        let shown: Vec<_> = names.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            shown,
+            [
+                "*.example.com",
+                "2001:db8::1",
+                "email:a@example.com",
+                "URI:https://example.com/",
+                "DirName:CN=x"
+            ]
+        );
+        assert_eq!(
+            serde_json::to_string(&names[..2]).unwrap(),
+            r#"[{"type":"dns","value":"*.example.com"},{"type":"ip","value":"2001:db8::1"}]"#
+        );
+    }
+
+    #[test]
+    fn public_key_display() {
+        let ec = PublicKey { algorithm: "EC".into(), bits: Some(256), curve: Some("secp256r1".into()) };
+        assert_eq!(ec.to_string(), "EC secp256r1 (256 bit)");
+        let rsa = PublicKey { algorithm: "RSA".into(), bits: Some(2048), curve: None };
+        assert_eq!(rsa.to_string(), "RSA (2048 bit)");
+        let unknown = PublicKey { algorithm: "1.2.3.4".into(), bits: None, curve: None };
+        assert_eq!(unknown.to_string(), "1.2.3.4");
+    }
+
+    #[test]
+    fn validity_serializes_as_rfc3339() {
+        let json = serde_json::to_value(certificate().validity).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"not_before": "2026-01-01T00:00:00Z", "not_after": "2026-04-01T00:00:00Z"})
+        );
+    }
+
     #[test]
     fn report_serde_round_trip() {
         let mut report = report_with(&[Severity::Warn]);
@@ -248,7 +390,7 @@ mod tests {
             sct_count: Some(2),
             handshake_time: Duration::from_millis(30),
         });
-        report.chain.push(Certificate { subject: "CN=example.com".into(), issuer: "CN=CA".into() });
+        report.chain.push(certificate());
         report.grade = Some(Grade::AMinus);
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(serde_json::from_str::<Report>(&json).unwrap(), report);

@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 tls-check-model.workspace = true
 tls-check-net.workspace = true
+tls-check-cert.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
 
 [dev-dependencies]
