@@ -137,6 +137,7 @@ async fn quick_with<C: Connector>(
     let chain = cert::parse_chain(&handshaken.chain);
     let hostname_finding = chain.leaf().and_then(|leaf| cert::check_hostname(&target.host, leaf));
     let expiry_finding = chain.leaf().and_then(|leaf| cert::check_expiry(leaf, options.expiry, now));
+    let strength_findings = cert::check_strength(&chain);
 
     let mut report = Report::new(target.clone());
     report.findings.extend(resolution.findings());
@@ -145,6 +146,7 @@ async fn quick_with<C: Connector>(
     report.findings.extend(chain.findings);
     report.findings.extend(hostname_finding);
     report.findings.extend(expiry_finding);
+    report.findings.extend(strength_findings);
     report.connection = Some(connection);
     report.handshake = Some(handshake_summary(&negotiated));
     report.chain = chain.certificates;
@@ -342,6 +344,22 @@ mod tests {
 
         assert_eq!(ids(&report), ["cert.expired"]);
         assert_eq!(report.worst_severity(), Some(Severity::Crit));
+    }
+
+    #[tokio::test]
+    async fn weak_key_is_critical_and_follows_the_expiry_findings() {
+        let (client, _server) =
+            testkit::serve(testkit::server_config(testkit::small_rsa_key(&["other.example"]), &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
+                .await
+                .unwrap();
+
+        assert_eq!(ids(&report), ["cert.hostname_mismatch", "cert.weak_key"]);
+        assert_eq!(report.findings[1].title, "Leaf certificate has a weak RSA key (1024 bit)");
+        assert_eq!(report.chain[0].public_key.to_string(), "RSA (1024 bit)");
     }
 
     #[tokio::test]

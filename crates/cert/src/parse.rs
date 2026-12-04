@@ -174,21 +174,32 @@ fn curve_name(oid: &Oid<'_>) -> (String, Option<u32>) {
         "1.3.132.0.34" => ("secp384r1", 384),
         "1.3.132.0.35" => ("secp521r1", 521),
         "1.3.132.0.10" => ("secp256k1", 256),
+        "1.2.840.10045.3.1.1" => ("secp192r1", 192),
+        "1.3.132.0.33" => ("secp224r1", 224),
+        "1.3.36.3.3.2.8.1.1.7" => ("brainpoolP256r1", 256),
+        "1.3.36.3.3.2.8.1.1.11" => ("brainpoolP384r1", 384),
+        "1.3.36.3.3.2.8.1.1.13" => ("brainpoolP512r1", 512),
         _ => return (oid_name(oid), None),
     };
     (name.to_owned(), Some(bits))
 }
 
+/// `ecdsa-with-SHA1` (RFC 5758), missing in the OID registry.
+pub(crate) const OID_SIG_ECDSA_WITH_SHA1: Oid<'static> = x509_parser::der_parser::oid!(1.2.840.10045.4.1);
+
 /// Short name from the OID registry (e.g. `sha256WithRSAEncryption`), dotted OID if unknown.
-fn oid_name(oid: &Oid<'_>) -> String {
+pub(crate) fn oid_name(oid: &Oid<'_>) -> String {
     static REGISTRY: LazyLock<OidRegistry<'static>> =
-        LazyLock::new(|| OidRegistry::default().with_crypto().with_x962());
+        LazyLock::new(|| OidRegistry::default().with_crypto().with_x962().with_x509());
     // Not in the registry's crypto set.
     if *oid == oid_registry::OID_SIG_ED25519 {
         return "Ed25519".to_owned();
     }
     if *oid == oid_registry::OID_SIG_ED448 {
         return "Ed448".to_owned();
+    }
+    if *oid == OID_SIG_ECDSA_WITH_SHA1 {
+        return "ecdsa-with-SHA1".to_owned();
     }
     REGISTRY.get(oid).map_or_else(|| oid.to_id_string(), |entry| entry.sn().to_owned())
 }
@@ -332,6 +343,16 @@ mod tests {
     fn curve_and_oid_names() {
         let secp256k1 = Oid::from(&[1, 3, 132, 0, 10]).unwrap();
         assert_eq!(curve_name(&secp256k1), ("secp256k1".to_owned(), Some(256)));
+        let small_and_brainpool = [
+            (Oid::from(&[1, 2, 840, 10045, 3, 1, 1]).unwrap(), "secp192r1", 192),
+            (Oid::from(&[1, 3, 132, 0, 33]).unwrap(), "secp224r1", 224),
+            (Oid::from(&[1, 3, 36, 3, 3, 2, 8, 1, 1, 7]).unwrap(), "brainpoolP256r1", 256),
+            (Oid::from(&[1, 3, 36, 3, 3, 2, 8, 1, 1, 11]).unwrap(), "brainpoolP384r1", 384),
+            (Oid::from(&[1, 3, 36, 3, 3, 2, 8, 1, 1, 13]).unwrap(), "brainpoolP512r1", 512),
+        ];
+        for (oid, name, bits) in small_and_brainpool {
+            assert_eq!(curve_name(&oid), (name.to_owned(), Some(bits)));
+        }
         let unknown = Oid::from(&[1, 2, 3, 4]).unwrap();
         assert_eq!(curve_name(&unknown), ("1.2.3.4".to_owned(), None));
         assert_eq!(oid_name(&oid_registry::OID_SIG_ED448), "Ed448");

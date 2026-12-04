@@ -91,6 +91,44 @@ pub fn mismatched_key(names: &[&str]) -> Identity {
     Identity { chain, key: pkcs8(&other), ocsp: None }
 }
 
+/// Self-signed leaf for `names` with a 1024-bit RSA key; the server signs the handshake with an unrelated
+/// ECDSA key (aws-lc-rs cannot sign with RSA keys below 2048 bits, so the certificate carries a fake key
+/// and a meaningless signature).
+pub fn small_rsa_key(names: &[&str]) -> Identity {
+    let cert = leaf_params(names).self_signed(&FakeRsa1024::new()).unwrap();
+    let other = KeyPair::generate().unwrap();
+    Identity { chain: vec![cert.der().clone()], key: pkcs8(&other), ocsp: None }
+}
+
+/// RSA public key with a 1024-bit modulus that "signs" with zero bytes.
+struct FakeRsa1024(Vec<u8>);
+
+impl FakeRsa1024 {
+    fn new() -> Self {
+        // RSAPublicKey ::= SEQUENCE { modulus INTEGER (129 bytes incl. leading zero), exponent 65537 }
+        let mut der = vec![0x30, 0x81, 0x89, 0x02, 0x81, 0x81, 0x00];
+        der.extend([0xc0; 128]);
+        der.extend([0x02, 0x03, 0x01, 0x00, 0x01]);
+        Self(der)
+    }
+}
+
+impl rcgen::PublicKeyData for FakeRsa1024 {
+    fn der_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_RSA_SHA256
+    }
+}
+
+impl rcgen::SigningKey for FakeRsa1024 {
+    fn sign(&self, _msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        Ok(vec![0; 128])
+    }
+}
+
 /// Serves `identity` without checking that key and certificate belong together.
 #[derive(Debug)]
 struct Unchecked(Arc<CertifiedKey>);
