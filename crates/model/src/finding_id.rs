@@ -1,0 +1,173 @@
+//! Stable identifiers of all findings.
+//!
+//! The dotted string form (`cert.expired`) is part of the JSON output and must never change for an
+//! existing finding; new findings get a new variant. Severities given in the docs are the ones the rule
+//! currently assigns.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+macro_rules! finding_ids {
+    ($($(#[doc = $doc:literal])* $variant:ident = $id:literal,)*) => {
+        /// Stable machine-readable identifier of a [`Finding`](crate::Finding), serialized as its
+        /// dotted string (e.g. `cert.expired`).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum FindingId {
+            $($(#[doc = $doc])* $variant,)*
+        }
+
+        impl FindingId {
+            /// Every finding id, in declaration order.
+            pub const ALL: &[FindingId] = &[$(FindingId::$variant,)*];
+
+            /// The dotted string form, e.g. `cert.expired`.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(FindingId::$variant => $id,)*
+                }
+            }
+        }
+    };
+}
+
+finding_ids! {
+    /// `INFO`: one address family's DNS query failed while the other returned addresses.
+    DnsPartialFailure = "dns.partial_failure",
+    /// `INFO`: some addresses could not be connected to before one succeeded.
+    TcpUnreachableAddress = "tcp.unreachable_address",
+    /// `WARN`: no post-quantum (ML-KEM based) key exchange group negotiated.
+    KxNoPq = "kx.no_pq",
+    /// `CRIT`: the server's handshake signature does not verify against the leaf certificate's key.
+    TlsBadSignature = "tls.bad_signature",
+    /// `CRIT`: a certificate of the presented chain could not be parsed.
+    CertUnparseable = "cert.unparseable",
+    /// `CRIT`: the leaf certificate's SANs do not cover the target host.
+    CertHostnameMismatch = "cert.hostname_mismatch",
+    /// `CRIT`: the leaf certificate has expired.
+    CertExpired = "cert.expired",
+    /// `CRIT`: the leaf certificate is not valid yet.
+    CertNotYetValid = "cert.not_yet_valid",
+    /// `WARN` or `CRIT` (depending on the threshold crossed): the leaf certificate expires soon.
+    CertExpiresSoon = "cert.expires_soon",
+    /// `CRIT`: RSA/DSA key below 2048 bit or EC key below 256 bit.
+    CertWeakKey = "cert.weak_key",
+    /// `WARN`: EC key on a curve other than P-256, P-384 or P-521.
+    CertUncommonCurve = "cert.uncommon_curve",
+    /// `CRIT`: certificate signed with SHA-1, MD5 or MD2.
+    CertWeakSignature = "cert.weak_signature",
+    /// `CRIT` (`INFO` when the leaf is installed as a trust anchor): the leaf certificate is self-signed.
+    CertSelfSigned = "cert.self_signed",
+    /// `WARN`: the chain is not sent in issuing order.
+    CertChainOrder = "cert.chain_order",
+    /// `WARN`: a certificate sent does not belong to the chain.
+    CertChainExtra = "cert.chain_extra",
+    /// `INFO`: a certificate is sent more than once.
+    CertChainDuplicate = "cert.chain_duplicate",
+    /// `INFO`: the root certificate is sent (unnecessary).
+    CertRootSent = "cert.root_sent",
+    /// `CRIT`: an intermediate or root certificate sent has expired.
+    CertIntermediateExpired = "cert.intermediate_expired",
+    /// `CRIT`: an intermediate or root certificate sent is not valid yet.
+    CertIntermediateNotYetValid = "cert.intermediate_not_yet_valid",
+    /// `INFO`: the system trust store could not be loaded; only the Mozilla roots were used.
+    CertSystemStoreUnavailable = "cert.system_store_unavailable",
+    /// `WARN`: some trust stores trust the chain, others do not.
+    CertTrustMismatch = "cert.trust_mismatch",
+    /// `CRIT`: the issuer of the topmost certificate sent is missing (no path to a trusted root).
+    CertChainIncomplete = "cert.chain_incomplete",
+    /// `CRIT`: the chain is not trusted by any trust store used.
+    CertUntrusted = "cert.untrusted",
+}
+
+impl fmt::Display for FindingId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+/// Error for a string that is no known finding id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownFindingId(pub String);
+
+impl fmt::Display for UnknownFindingId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown finding id '{}'", self.0)
+    }
+}
+
+impl std::error::Error for UnknownFindingId {}
+
+impl FromStr for FindingId {
+    type Err = UnknownFindingId;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        FindingId::ALL.iter().copied().find(|id| id.as_str() == s).ok_or_else(|| UnknownFindingId(s.into()))
+    }
+}
+
+impl PartialEq<str> for FindingId {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for FindingId {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl Serialize for FindingId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for FindingId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn ids_are_unique_and_well_formed() {
+        let strings: HashSet<_> = FindingId::ALL.iter().map(|id| id.as_str()).collect();
+        assert_eq!(strings.len(), FindingId::ALL.len());
+        for id in FindingId::ALL {
+            let (prefix, name) = id.as_str().split_once('.').unwrap();
+            assert!(["dns", "tcp", "kx", "tls", "cert"].contains(&prefix), "{id}");
+            assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{id}");
+        }
+    }
+
+    #[test]
+    fn display_parse_and_compare_with_str() {
+        assert_eq!(FindingId::CertExpired.to_string(), "cert.expired");
+        assert_eq!(format!("[{:<8}]", FindingId::KxNoPq), "[kx.no_pq]");
+        assert_eq!("kx.no_pq".parse(), Ok(FindingId::KxNoPq));
+        assert_eq!("cert.nope".parse::<FindingId>(), Err(UnknownFindingId("cert.nope".into())));
+        assert_eq!(UnknownFindingId("x".into()).to_string(), "unknown finding id 'x'");
+        assert_eq!(FindingId::CertUntrusted, "cert.untrusted");
+        assert!(FindingId::CertUntrusted != *"cert.expired");
+    }
+
+    #[test]
+    fn json_is_the_dotted_string() {
+        for &id in FindingId::ALL {
+            let json = serde_json::to_string(&id).unwrap();
+            assert_eq!(json, format!("\"{id}\""));
+            assert_eq!(serde_json::from_str::<FindingId>(&json).unwrap(), id);
+        }
+        let err = serde_json::from_str::<FindingId>(r#""cert.nope""#).unwrap_err();
+        assert!(err.to_string().contains("unknown finding id 'cert.nope'"), "{err}");
+    }
+}

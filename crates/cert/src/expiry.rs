@@ -1,7 +1,7 @@
 //! Validity period rules: leaf expired, not yet valid, expiring soon; other certificates sent out of validity.
 
 use time::{Duration, OffsetDateTime, UtcOffset};
-use tls_check_model::{Certificate, Finding, Severity};
+use tls_check_model::{Certificate, Finding, FindingId, Severity};
 
 use crate::ParsedChain;
 
@@ -36,7 +36,7 @@ pub fn check_expiry(
     if now > validity.not_after {
         let ago = span(now - validity.not_after);
         return Some(
-            Finding::new("cert.expired", Severity::Crit, format!("Certificate expired {ago} ago"))
+            Finding::new(FindingId::CertExpired, Severity::Crit, format!("Certificate expired {ago} ago"))
                 .with_detail(period),
         );
     }
@@ -44,7 +44,7 @@ pub fn check_expiry(
         let until = span(validity.not_before - now);
         return Some(
             Finding::new(
-                "cert.not_yet_valid",
+                FindingId::CertNotYetValid,
                 Severity::Crit,
                 format!("Certificate is not yet valid, starts in {until}"),
             )
@@ -73,8 +73,12 @@ pub fn check_expiry(
         return None;
     };
     Some(
-        Finding::new("cert.expires_soon", severity, format!("Certificate expires in {}", span(remaining)))
-            .with_detail(format!("Expires {}, {reason}", utc(validity.not_after))),
+        Finding::new(
+            FindingId::CertExpiresSoon,
+            severity,
+            format!("Certificate expires in {}", span(remaining)),
+        )
+        .with_detail(format!("Expires {}, {reason}", utc(validity.not_after))),
     )
 }
 
@@ -90,12 +94,12 @@ pub fn check_chain_validity(chain: &ParsedChain, now: OffsetDateTime) -> Vec<Fin
         let validity = cert.validity;
         let (id, title) = if now > validity.not_after {
             (
-                "cert.intermediate_expired",
+                FindingId::CertIntermediateExpired,
                 format!("{role} certificate expired {} ago", span(now - validity.not_after)),
             )
         } else if now < validity.not_before {
             (
-                "cert.intermediate_not_yet_valid",
+                FindingId::CertIntermediateNotYetValid,
                 format!("{role} certificate is not yet valid, starts in {}", span(validity.not_before - now)),
             )
         } else {

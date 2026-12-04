@@ -74,11 +74,18 @@ where
     };
     match check(&args.target, &options) {
         Ok(report) => {
-            let _ = render::human(&report, terminal_color && !args.no_color, out);
+            let _ = if args.json {
+                render::json(&report, out)
+            } else {
+                render::human(&report, terminal_color && !args.no_color, out)
+            };
             Exit::from_worst_severity(report.worst_severity())
         }
         Err(e) => {
             let _ = writeln!(err, "error: {e}");
+            if args.json {
+                let _ = render::json_error(&args.target, &e, out);
+            }
             Exit::CheckFailed
         }
     }
@@ -89,7 +96,7 @@ mod tests {
     use std::time::Duration;
 
     use tls_check_engine::TrustStoreError;
-    use tls_check_model::{Finding, Severity};
+    use tls_check_model::{Finding, FindingId, Severity};
     use tls_check_net::DnsError;
 
     use super::*;
@@ -144,10 +151,10 @@ mod tests {
 
     #[test]
     fn unimplemented_options_exit_3() {
-        let (exit, out, err) = run_capture(&["--json", "example.com"]);
+        let (exit, out, err) = run_capture(&["--full", "example.com"]);
         assert_eq!(exit, Exit::CheckFailed);
         assert_eq!(out, "");
-        assert_eq!(err.trim(), "error: --json is not yet implemented");
+        assert_eq!(err.trim(), "error: --full is not yet implemented");
     }
 
     fn check_capture(
@@ -184,7 +191,8 @@ mod tests {
 
     fn report_with(severities: &[Severity]) -> Report {
         let mut report = Report::new("example.com".parse().unwrap());
-        report.findings = severities.iter().map(|&s| Finding::new("test.id", s, "Test finding")).collect();
+        report.findings =
+            severities.iter().map(|&s| Finding::new(FindingId::KxNoPq, s, "Test finding")).collect();
         report
     }
 
@@ -240,7 +248,7 @@ mod tests {
         ] {
             let (exit, out, _) = check_capture(&["example.com"], |_, _| Ok(report_with(severities)));
             assert_eq!(exit, expected, "{severities:?}");
-            assert!(out.contains("Test finding (test.id)"), "{out}");
+            assert!(out.contains("Test finding (kx.no_pq)"), "{out}");
         }
     }
 
@@ -254,9 +262,53 @@ mod tests {
         assert_eq!(err, "error: DNS: 'nope.example' does not exist (NXDOMAIN)\n");
     }
 
+    fn json(text: &str) -> serde_json::Value {
+        assert!(text.ends_with("}\n"), "{text:?}");
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn json_output_is_the_serialized_report() {
+        let report = report_with(&[Severity::Warn]);
+        let (exit, out, err) =
+            check_capture_with_terminal(&["--json", "example.com"], true, |_, _| Ok(report.clone()));
+        assert_eq!(exit, Exit::Warn);
+        assert_eq!(err, "");
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(out.starts_with("{\n  \""), "pretty-printed: {out:?}");
+        assert_eq!(json(&out), serde_json::to_value(&report).unwrap());
+        assert_eq!(json(&out)["findings"][0]["id"], "kx.no_pq");
+    }
+
+    #[test]
+    fn json_check_error_is_an_object_on_stdout() {
+        let (exit, out, err) = check_capture(&["--json", "nope.example:8443"], |_, _| {
+            Err(CheckError::Dns(DnsError::NxDomain { name: "nope.example".into() }))
+        });
+        assert_eq!(exit, Exit::CheckFailed);
+        assert_eq!(err, "error: DNS: 'nope.example' does not exist (NXDOMAIN)\n");
+        assert_eq!(
+            json(&out),
+            serde_json::json!({
+                "target": {"host": {"type": "name", "value": "nope.example"}, "port": 8443},
+                "error": "DNS: 'nope.example' does not exist (NXDOMAIN)"
+            })
+        );
+    }
+
+    #[test]
+    fn json_usage_errors_stay_on_stderr() {
+        let (exit, out, _) = run_capture(&["--json", "foo:bar"]);
+        assert_eq!(exit, Exit::Usage);
+        assert_eq!(out, "");
+        let (exit, out, _) = run_capture(&["--json", "--full", "x"]);
+        assert_eq!(exit, Exit::CheckFailed);
+        assert_eq!(out, "");
+    }
+
     #[test]
     fn usage_errors_do_not_run_the_check() {
-        let (exit, _, _) = check_capture(&["--json", "x"], |_, _| panic!("must not run"));
+        let (exit, _, _) = check_capture(&["--full", "x"], |_, _| panic!("must not run"));
         assert_eq!(exit, Exit::CheckFailed);
         let (exit, _, _) = check_capture(&["--warn-days", "1", "x"], |_, _| panic!("must not run"));
         assert_eq!(exit, Exit::Usage);

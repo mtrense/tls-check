@@ -1,6 +1,6 @@
 //! Hostname verification of the leaf certificate (RFC 6125 / CA/Browser Forum rules, like browsers and webpki).
 
-use tls_check_model::{AltName, Certificate, Finding, Host, Severity};
+use tls_check_model::{AltName, Certificate, Finding, FindingId, Host, Severity};
 
 /// `cert.hostname_mismatch` (`CRIT`) if `leaf` is not valid for `host`.
 ///
@@ -34,7 +34,7 @@ pub fn check_hostname(host: &Host, leaf: &Certificate) -> Option<Finding> {
     };
     Some(
         Finding::new(
-            "cert.hostname_mismatch",
+            FindingId::CertHostnameMismatch,
             Severity::Crit,
             format!("Certificate is not valid for {host}"),
         )

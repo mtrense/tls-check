@@ -44,10 +44,22 @@ fn unimplemented_option_exits_3() {
 
 /// Runs a quick check of a loopback server serving `config`, trusting `root` via `--ca-file`.
 fn check_loopback(config: std::sync::Arc<rustls::ServerConfig>, root: &[u8], name: &str) -> Output {
+    check_loopback_with(&["--no-color"], config, root, name)
+}
+
+/// [`check_loopback`] with `extra` arguments instead of `--no-color`.
+fn check_loopback_with(
+    extra: &[&str],
+    config: std::sync::Arc<rustls::ServerConfig>,
+    root: &[u8],
+    name: &str,
+) -> Output {
     let ca_file = testkit::temp_file(name, testkit::pem(root).as_bytes());
     let port = testkit::serve_loopback(config);
     let target = format!("127.0.0.1:{port}");
-    tls_check(&["--no-color", "--ca-file", ca_file.to_str().expect("UTF-8 temp path"), &target])
+    let mut args = extra.to_vec();
+    args.extend(["--ca-file", ca_file.to_str().expect("UTF-8 temp path"), &target]);
+    tls_check(&args)
 }
 
 fn stdout(out: &Output) -> String {
@@ -63,6 +75,34 @@ fn clean_server_exits_0() {
 
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(stdout(&out).ends_with("Findings\n  No findings\n"), "{}", stdout(&out));
+}
+
+#[test]
+fn json_report_on_stdout() {
+    let pki = testkit::Pki::new(&["127.0.0.1"]);
+    let identity = pki.identity(&[&pki.leaf, &pki.intermediate, &pki.root]);
+
+    let out =
+        check_loopback_with(&["--json"], testkit::server_config(identity, &[&TLS13]), &pki.root, "json.pem");
+
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(out.stderr, b"");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
+    assert_eq!(report["target"]["host"]["value"], "127.0.0.1");
+    assert_eq!(report["handshake"]["version"]["name"], "TLSv1.3");
+    assert_eq!(report["chain"].as_array().map(Vec::len), Some(3));
+    assert_eq!(report["trust"][0]["store"], "custom");
+    assert_eq!(report["findings"][0]["id"], "cert.root_sent");
+    assert_eq!(report["findings"][0]["severity"], "info");
+}
+
+#[test]
+fn json_check_error_exits_3_with_error_object() {
+    let out = tls_check(&["--json", "--timeout", "2s", "127.0.0.1:1"]);
+    assert_eq!(out.status.code(), Some(3));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
+    assert!(value["error"].as_str().is_some_and(|e| e.starts_with("connect: 127.0.0.1:1: ")), "{value}");
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: connect: "));
 }
 
 #[test]

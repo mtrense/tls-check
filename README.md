@@ -154,6 +154,12 @@ Examples of findings:
 | No HSTS header or `max-age` below 6 months (full mode, HTTP only) | `WARN` |
 | No stapled OCSP response, no SCTs | `INFO` |
 
+Each finding carries a stable machine-readable ID (e.g. `cert.expired`, `kx.no_pq`) shown in the human output and in the `id` field of the JSON output; the complete list with descriptions is `FindingId` in `crates/model/src/finding_id.rs`.
+
+### JSON output
+
+`--json` prints the complete report as one pretty-printed JSON document on stdout (never colored); the exit code is the same as without `--json`. If the check cannot be performed (exit code `3`), stdout carries `{"target": …, "error": "<message>"}` instead and the message is also printed to stderr. Usage errors (exit code `4`) print nothing on stdout.
+
 ## Grade (full mode only)
 
 The grade starts at `A` and is capped by the worst finding:

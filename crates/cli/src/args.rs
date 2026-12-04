@@ -145,7 +145,6 @@ impl Args {
     pub fn unimplemented_option(&self) -> Option<&'static str> {
         let given = [
             (self.full, "--full"),
-            (self.json, "--json"),
             (self.all_ips, "--all-ips"),
             (self.ipv4, "-4"),
             (self.ipv6, "-6"),
@@ -316,12 +315,12 @@ mod tests {
             &["x"][..],
             &["--quick", "--online", "--timeout", "1s", "--warn-days", "30", "--no-color", "x"],
             &["--offline", "x"],
+            &["--json", "x"],
         ] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), None, "{args:?}");
         }
         for (args, name) in [
             (&["--full", "x"][..], "--full"),
-            (&["--json", "x"], "--json"),
             (&["--all-ips", "x"], "--all-ips"),
             (&["-4", "x"], "-4"),
             (&["-6", "x"], "-6"),

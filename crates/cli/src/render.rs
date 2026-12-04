@@ -1,4 +1,5 @@
-//! Human-readable rendering of a [`Report`]: sections, aligned `label value` lines, optional colors.
+//! Rendering of a [`Report`]: human-readable (sections, aligned `label value` lines, optional colors)
+//! or JSON.
 
 use std::fmt::Display;
 use std::io::{self, Write};
@@ -6,7 +7,21 @@ use std::time::Duration;
 
 use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
-use tls_check_model::{ChainEntry, Report, Severity};
+use tls_check_model::{ChainEntry, Report, Severity, Target};
+
+/// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
+pub(crate) fn json(report: &Report, out: &mut impl Write) -> io::Result<()> {
+    serde_json::to_writer_pretty(&mut *out, report)?;
+    writeln!(out)
+}
+
+/// Writes a failed check as pretty-printed JSON `{"target": …, "error": "<message>"}` plus a newline, so
+/// `--json` consumers get a parseable document on stdout even when the check could not be performed.
+pub(crate) fn json_error(target: &Target, error: &impl Display, out: &mut impl Write) -> io::Result<()> {
+    let value = serde_json::json!({ "target": target, "error": error.to_string() });
+    serde_json::to_writer_pretty(&mut *out, &value)?;
+    writeln!(out)
+}
 
 /// Width of the label column (after the two-space indent).
 const LABEL_WIDTH: usize = 12;
@@ -158,8 +173,8 @@ mod tests {
 
     use time::OffsetDateTime;
     use tls_check_model::{
-        AltName, Certificate, ChainEntry, CodePoint, Connection, Finding, Fingerprints, Handshake, PublicKey,
-        Severity, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
+        AltName, Certificate, ChainEntry, CodePoint, Connection, Finding, FindingId, Fingerprints, Handshake,
+        PublicKey, Severity, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
     };
 
     use super::*;
@@ -235,9 +250,9 @@ mod tests {
             },
         ];
         report.findings = vec![
-            Finding::new("kx.no_pq", Severity::Warn, "No post-quantum key exchange")
+            Finding::new(FindingId::KxNoPq, Severity::Warn, "No post-quantum key exchange")
                 .with_detail("Negotiated X25519 with TLSv1.2"),
-            Finding::new("tcp.unreachable_address", Severity::Info, "1 of 2 addresses unreachable"),
+            Finding::new(FindingId::TcpUnreachableAddress, Severity::Info, "1 of 2 addresses unreachable"),
         ];
         report
     }
@@ -358,7 +373,7 @@ Findings
         let mut report = full_report();
         report.findings = [Severity::Ok, Severity::Info, Severity::Warn, Severity::Crit]
             .into_iter()
-            .map(|s| Finding::new("test.id", s, "Title"))
+            .map(|s| Finding::new(FindingId::KxNoPq, s, "Title"))
             .collect();
         let out = render(&report, true);
         // bold headings
@@ -370,7 +385,7 @@ Findings
         assert!(out.contains("  \x1b[33mWARN\x1b[0m  Title"), "{out:?}");
         assert!(out.contains("  \x1b[31;1mCRIT\x1b[0m  Title"), "{out:?}");
         // ids are dimmed
-        assert!(out.contains("Title \x1b[2m(test.id)\x1b[0m\n"), "{out:?}");
+        assert!(out.contains("Title \x1b[2m(kx.no_pq)\x1b[0m\n"), "{out:?}");
         // values themselves are not styled
         assert!(out.contains("  Version      TLSv1.2\n"), "{out:?}");
     }

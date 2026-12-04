@@ -6,7 +6,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use tls_check_model::{Finding, Severity};
+use tls_check_model::{Finding, FindingId, Severity};
 use tokio::net::TcpStream;
 use tokio::time::{self, Instant};
 
@@ -86,7 +86,7 @@ impl<S> Connected<S> {
         let detail = Attempts(&self.failed_attempts);
         vec![
             Finding::new(
-                "tcp.unreachable_address",
+                FindingId::TcpUnreachableAddress,
                 Severity::Info,
                 format!("{failed} of {} addresses unreachable", failed + 1),
             )
@@ -227,7 +227,7 @@ mod tests {
         );
         assert_eq!(
             c.findings(),
-            [Finding::new("tcp.unreachable_address", Severity::Info, "2 of 3 addresses unreachable")
+            [Finding::new(FindingId::TcpUnreachableAddress, Severity::Info, "2 of 3 addresses unreachable")
                 .with_detail(
                     "Connected to [2001:db8::2]:8443 after failing on [2001:db8::1]:8443: timed out after 5s; \
                      192.0.2.1:8443: Connection refused"

@@ -207,7 +207,9 @@ mod tests {
     use rustls::NamedGroup;
     use rustls::version::{TLS12, TLS13};
     use tls_check_cert::TrustStore;
-    use tls_check_model::{AltName, Certificate, ChainEntry, Finding, Severity, TrustResult, TrustStoreKind};
+    use tls_check_model::{
+        AltName, Certificate, ChainEntry, Finding, FindingId, Severity, TrustResult, TrustStoreKind,
+    };
     use tls_check_net::{AttemptError, FailedAttempt, LookupError};
     use tls_check_testkit as testkit;
     use tokio::io::DuplexStream;
@@ -714,7 +716,7 @@ mod tests {
     async fn store_findings_and_trust_findings_follow_the_structure_findings() {
         let pki = testkit::Pki::new(&["example.com"]);
         let identity = pki.identity(&[&pki.leaf, &pki.root, &pki.intermediate]);
-        let unavailable = Finding::new("cert.system_store_unavailable", Severity::Info, "unavailable");
+        let unavailable = Finding::new(FindingId::CertSystemStoreUnavailable, Severity::Info, "unavailable");
         let stores = TrustStores {
             stores: vec![
                 TrustStore::new(TrustStoreKind::System, &[]).unwrap(),

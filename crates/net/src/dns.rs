@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::rr::RData;
-use tls_check_model::{Finding, Host, Severity};
+use tls_check_model::{Finding, FindingId, Host, Severity};
 
 /// Failure of a single A or AAAA query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +174,7 @@ impl Resolution {
             .map(|PartialFailure { family, reason }| {
                 let record = family.record_type();
                 Finding::new(
-                    "dns.partial_failure",
+                    FindingId::DnsPartialFailure,
                     Severity::Info,
                     format!("{record} lookup failed, only {} addresses checked", family.other()),
                 )
@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(
             resolution.findings(),
             [Finding::new(
-                "dns.partial_failure",
+                FindingId::DnsPartialFailure,
                 Severity::Info,
                 "AAAA lookup failed, only IPv4 addresses checked"
             )
@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(
             resolution.findings(),
             [Finding::new(
-                "dns.partial_failure",
+                FindingId::DnsPartialFailure,
                 Severity::Info,
                 "A lookup failed, only IPv6 addresses checked"
             )

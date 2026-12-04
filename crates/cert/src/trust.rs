@@ -8,7 +8,7 @@ use std::time::Duration;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, TrustAnchor, UnixTime};
 use time::OffsetDateTime;
-use tls_check_model::{Finding, Severity, TrustResult, TrustStoreKind};
+use tls_check_model::{Finding, FindingId, Severity, TrustResult, TrustStoreKind};
 use webpki::{EndEntityCert, KeyUsage};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
@@ -172,7 +172,7 @@ impl TrustStores {
                 stores: vec![TrustStore::mozilla()],
                 findings: vec![
                     Finding::new(
-                        "cert.system_store_unavailable",
+                        FindingId::CertSystemStoreUnavailable,
                         Severity::Info,
                         "System trust store unavailable, only the Mozilla roots were used",
                     )
@@ -283,7 +283,7 @@ pub fn check_trust<C: AsRef<[u8]>>(chain: &[C], stores: &[TrustStore], now: Offs
     match top {
         Some(top) if unknown_issuer && !top.self_signed && !is_anchor_subject(&top.issuer_der, stores) => {
             check.findings.push(
-                Finding::new("cert.chain_incomplete", Severity::Crit, "Issuer certificate missing from the chain")
+                Finding::new(FindingId::CertChainIncomplete, Severity::Crit, "Issuer certificate missing from the chain")
                     .with_detail(format!(
                         "{} is issued by {}, which is neither sent by the server nor a trusted root; the server \
                          probably does not send an intermediate certificate (clients that do not fetch it via \
@@ -299,7 +299,7 @@ pub fn check_trust<C: AsRef<[u8]>>(chain: &[C], stores: &[TrustStore], now: Offs
             }
             detail.push_str(&reasons.join("; "));
             check.findings.push(
-                Finding::new("cert.untrusted", Severity::Crit, "Certificate chain is not trusted")
+                Finding::new(FindingId::CertUntrusted, Severity::Crit, "Certificate chain is not trusted")
                     .with_detail(detail),
             );
         }
@@ -320,7 +320,7 @@ fn mismatch(results: &[TrustResult]) -> Finding {
         .map(|r| format!("{}: {}", r.store, r.error.as_deref().unwrap_or("-")))
         .collect();
     Finding::new(
-        "cert.trust_mismatch",
+        FindingId::CertTrustMismatch,
         Severity::Warn,
         format!("Trusted by {} but not by {}", list(true), list(false)),
     )

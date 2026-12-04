@@ -1457,6 +1457,7 @@ dependencies = [
  "clap",
  "owo-colors",
  "rustls",
+ "serde_json",
  "supports-color",
  "time",
  "tls-check-engine",

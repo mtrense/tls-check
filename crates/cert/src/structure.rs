@@ -1,7 +1,7 @@
 //! Structure of the chain as sent: issuer links, order, self-signed leaf, sent roots, extra and duplicate
 //! certificates. Trust (which root completes the chain, missing intermediates) is not judged here.
 
-use tls_check_model::{Finding, Severity};
+use tls_check_model::{Finding, FindingId, Severity};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::FromDer;
@@ -47,7 +47,7 @@ pub fn check_structure<C: AsRef<[u8]>>(chain: &[C]) -> Vec<Finding> {
         match nodes.iter().find(|n| n.der == node.der) {
             Some(first) => duplicates.push(
                 Finding::new(
-                    "cert.chain_duplicate",
+                    FindingId::CertChainDuplicate,
                     Severity::Info,
                     format!("Certificate #{i} is sent twice (same as #{})", first.index),
                 )
@@ -61,12 +61,11 @@ pub fn check_structure<C: AsRef<[u8]>>(chain: &[C]) -> Vec<Finding> {
     let leaf = &nodes[0];
     if leaf.self_signed {
         findings.push(
-            Finding::new("cert.self_signed", Severity::Crit, "Leaf certificate is self-signed").with_detail(
-                format!(
+            Finding::new(FindingId::CertSelfSigned, Severity::Crit, "Leaf certificate is self-signed")
+                .with_detail(format!(
                     "Subject: {}; clients only accept it if it is installed as a trust anchor",
                     leaf.subject_text
-                ),
-            ),
+                )),
         );
     }
 
@@ -90,7 +89,7 @@ pub fn check_structure<C: AsRef<[u8]>>(chain: &[C]) -> Vec<Finding> {
     if out_of_order {
         let sent: Vec<String> = nodes.iter().map(|n| format!("#{} {}", n.index, n.subject_text)).collect();
         findings.push(
-            Finding::new("cert.chain_order", Severity::Warn, "Certificate chain is not in order")
+            Finding::new(FindingId::CertChainOrder, Severity::Warn, "Certificate chain is not in order")
                 .with_detail(format!(
                     "Sent: {}; each certificate must be followed by its issuer (TLS 1.2), some clients \
                      cannot build the chain otherwise",
@@ -102,7 +101,7 @@ pub fn check_structure<C: AsRef<[u8]>>(chain: &[C]) -> Vec<Finding> {
     for (node, _) in nodes.iter().zip(&connected).filter(|(_, connected)| !**connected) {
         findings.push(
             Finding::new(
-                "cert.chain_extra",
+                FindingId::CertChainExtra,
                 Severity::Warn,
                 format!("Certificate #{} is not part of the chain", node.index),
             )
@@ -118,7 +117,7 @@ pub fn check_structure<C: AsRef<[u8]>>(chain: &[C]) -> Vec<Finding> {
     {
         findings.push(
             Finding::new(
-                "cert.root_sent",
+                FindingId::CertRootSent,
                 Severity::Info,
                 format!("Root certificate #{} is sent", node.index),
             )

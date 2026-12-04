@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use tls_check_model::{Certificate, Finding, PublicKey, Severity};
+use tls_check_model::{Certificate, Finding, FindingId, PublicKey, Severity};
 use x509_parser::der_parser::oid::Oid;
 use x509_parser::oid_registry;
 
@@ -73,7 +73,7 @@ fn check_key(cert: &Certificate, role: &str) -> Option<Finding> {
                 Some(curve) => format!("{role} certificate uses the uncommon curve {curve}"),
                 None => format!("{role} certificate uses an EC key without a named curve"),
             };
-            Some(Finding::new("cert.uncommon_curve", Severity::Warn, title).with_detail(format!(
+            Some(Finding::new(FindingId::CertUncommonCurve, Severity::Warn, title).with_detail(format!(
                 "Subject: {subject}; most TLS clients only accept P-256, P-384 and P-521"
             )))
         }
@@ -82,7 +82,7 @@ fn check_key(cert: &Certificate, role: &str) -> Option<Finding> {
 }
 
 fn weak_key(title: String, detail: String) -> Finding {
-    Finding::new("cert.weak_key", Severity::Crit, title).with_detail(detail)
+    Finding::new(FindingId::CertWeakKey, Severity::Crit, title).with_detail(detail)
 }
 
 fn check_signature(cert: &Certificate, role: &str) -> Option<Finding> {
@@ -103,7 +103,7 @@ fn check_signature(cert: &Certificate, role: &str) -> Option<Finding> {
     let (_, hash) = WEAK.iter().find(|(name, _)| name == algorithm)?;
     Some(
         Finding::new(
-            "cert.weak_signature",
+            FindingId::CertWeakSignature,
             Severity::Crit,
             format!("{role} certificate is signed with {hash} ({algorithm})"),
         )

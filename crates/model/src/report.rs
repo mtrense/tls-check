@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::finding_id::FindingId;
 use crate::target::Target;
 
 /// Severity of a [`Finding`], ordered from harmless to critical.
@@ -59,8 +60,8 @@ impl fmt::Display for Grade {
 /// A single check result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
-    /// Stable machine-readable identifier, e.g. `cert.expired`.
-    pub id: String,
+    /// Stable machine-readable identifier, serialized as e.g. `cert.expired`.
+    pub id: FindingId,
     pub severity: Severity,
     /// One-line human-readable summary.
     pub title: String,
@@ -69,8 +70,8 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub fn new(id: impl Into<String>, severity: Severity, title: impl Into<String>) -> Self {
-        Finding { id: id.into(), severity, title: title.into(), detail: None }
+    pub fn new(id: FindingId, severity: Severity, title: impl Into<String>) -> Self {
+        Finding { id, severity, title: title.into(), detail: None }
     }
 
     #[must_use]
@@ -321,7 +322,7 @@ mod tests {
 
     fn report_with(severities: &[Severity]) -> Report {
         let mut report = Report::new("example.com".parse().unwrap());
-        report.findings = severities.iter().map(|&s| Finding::new("test.id", s, "title")).collect();
+        report.findings = severities.iter().map(|&s| Finding::new(FindingId::KxNoPq, s, "title")).collect();
         report
     }
 
@@ -375,7 +376,7 @@ mod tests {
 
     #[test]
     fn finding_builder() {
-        let f = Finding::new("kx.no_pq", Severity::Warn, "No post-quantum key exchange")
+        let f = Finding::new(FindingId::KxNoPq, Severity::Warn, "No post-quantum key exchange")
             .with_detail("offer X25519MLKEM768");
         assert_eq!(f.id, "kx.no_pq");
         assert_eq!(f.severity, Severity::Warn);

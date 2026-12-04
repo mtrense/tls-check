@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 use aws_lc_rs::digest;
 use time::OffsetDateTime;
 use tls_check_model::{
-    AltName, Certificate, ChainEntry, Finding, Fingerprints, PublicKey, Severity, UnparseableCertificate,
-    Validity,
+    AltName, Certificate, ChainEntry, Finding, FindingId, Fingerprints, PublicKey, Severity,
+    UnparseableCertificate, Validity,
 };
 use x509_parser::certificate::X509Certificate;
 use x509_parser::der_parser::oid::Oid;
@@ -95,7 +95,7 @@ pub fn parse_chain<C: AsRef<[u8]>>(chain: &[C]) -> ParsedChain {
             Err(e) => {
                 parsed.findings.push(
                     Finding::new(
-                        "cert.unparseable",
+                        FindingId::CertUnparseable,
                         Severity::Crit,
                         format!("Certificate #{i} of the chain cannot be parsed"),
                     )

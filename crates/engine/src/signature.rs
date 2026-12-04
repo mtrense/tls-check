@@ -5,7 +5,7 @@
 
 use rustls::{CertificateError, Error};
 use tls_check_cert::{ParsedChain, is_weak_key};
-use tls_check_model::{Finding, Severity};
+use tls_check_model::{Finding, FindingId, Severity};
 use tls_check_net::SignatureCheck;
 
 /// `tls.bad_signature` (`CRIT`) if the server's handshake signature (TLS 1.3 `CertificateVerify` / TLS 1.2
@@ -43,7 +43,7 @@ pub(crate) fn check(signature: &SignatureCheck, chain: &ParsedChain) -> Option<F
         ),
         other => ("Handshake signature check failed", format!("Leaf key {key}: {other}")),
     };
-    Some(Finding::new("tls.bad_signature", Severity::Crit, title).with_detail(detail))
+    Some(Finding::new(FindingId::TlsBadSignature, Severity::Crit, title).with_detail(detail))
 }
 
 #[cfg(test)]

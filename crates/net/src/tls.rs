@@ -14,7 +14,7 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 pub use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
-use tls_check_model::{Finding, Host, Severity};
+use tls_check_model::{Finding, FindingId, Host, Severity};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
@@ -125,7 +125,7 @@ impl Negotiated {
             "post-quantum groups require TLS 1.3 and a hybrid group such as X25519MLKEM768"
         };
         vec![
-            Finding::new("kx.no_pq", Severity::Warn, "No post-quantum key exchange")
+            Finding::new(FindingId::KxNoPq, Severity::Warn, "No post-quantum key exchange")
                 .with_detail(format!("Negotiated {kx} over {version}; {advice}")),
         ]
     }
@@ -440,7 +440,7 @@ mod tests {
         assert_eq!(done.negotiated.group, Some(NamedGroup::X25519));
         assert_eq!(
             done.negotiated.findings(),
-            [Finding::new("kx.no_pq", Severity::Warn, "No post-quantum key exchange").with_detail(
+            [Finding::new(FindingId::KxNoPq, Severity::Warn, "No post-quantum key exchange").with_detail(
                 "Negotiated X25519 over TLSv1.3; enable a hybrid post-quantum group such as X25519MLKEM768"
             )]
         );
