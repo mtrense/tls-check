@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::rr::RData;
-use tls_check_model::Host;
+use tls_check_model::{Finding, Host, Severity};
 
 /// Failure of a single A or AAAA query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,18 +115,90 @@ impl fmt::Display for DnsError {
 
 impl std::error::Error for DnsError {}
 
+/// IP address family, identified by its DNS record type (A or AAAA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Family {
+    Ipv4,
+    Ipv6,
+}
+
+impl Family {
+    /// DNS record type holding addresses of this family.
+    pub fn record_type(self) -> &'static str {
+        match self {
+            Family::Ipv4 => "A",
+            Family::Ipv6 => "AAAA",
+        }
+    }
+
+    fn other(self) -> Family {
+        match self {
+            Family::Ipv4 => Family::Ipv6,
+            Family::Ipv6 => Family::Ipv4,
+        }
+    }
+}
+
+impl fmt::Display for Family {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Family::Ipv4 => "IPv4",
+            Family::Ipv6 => "IPv6",
+        })
+    }
+}
+
+/// The query for one family failed while the other family returned addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialFailure {
+    /// Family whose query failed.
+    pub family: Family,
+    pub reason: String,
+}
+
+/// Successful resolution of the target host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    /// Deduplicated addresses, interleaved IPv6-first.
+    pub addresses: Vec<IpAddr>,
+    /// Set if one family's query failed (only NXDOMAIN/NODATA answers are not failures); the addresses of
+    /// that family may be missing from [`Resolution::addresses`].
+    pub partial_failure: Option<PartialFailure>,
+}
+
+impl Resolution {
+    /// Findings about the resolution: `dns.partial_failure` (`INFO`) if one family's query failed.
+    pub fn findings(&self) -> Vec<Finding> {
+        self.partial_failure
+            .iter()
+            .map(|PartialFailure { family, reason }| {
+                let record = family.record_type();
+                Finding::new(
+                    "dns.partial_failure",
+                    Severity::Info,
+                    format!("{record} lookup failed, only {} addresses checked", family.other()),
+                )
+                .with_detail(format!("The {record} query failed: {reason}"))
+            })
+            .collect()
+    }
+}
+
 /// Resolves `host` to all its addresses.
 ///
 /// IP literals are returned as-is without any query. Names are queried for A and AAAA concurrently; the
 /// result is deduplicated and interleaved IPv6-first (RFC 8305 §4), so a "first reachable address"
-/// strategy alternates between families. Resolution succeeds if either family yields an address.
+/// strategy alternates between families. Resolution succeeds if either family yields an address; a
+/// failed query of the other family is recorded in [`Resolution::partial_failure`].
 ///
 /// # Errors
 ///
 /// [`DnsError`] if no address was found.
-pub async fn resolve(lookup: &impl Lookup, host: &Host) -> Result<Vec<IpAddr>, DnsError> {
+pub async fn resolve(lookup: &impl Lookup, host: &Host) -> Result<Resolution, DnsError> {
     let name = match host {
-        Host::Ip(ip) => return Ok(vec![*ip]),
+        Host::Ip(ip) => {
+            return Ok(Resolution { addresses: vec![*ip], partial_failure: None });
+        }
         Host::Name(name) => name,
     };
     let (v4_result, v6_result) = tokio::join!(lookup.ipv4(name), lookup.ipv6(name));
@@ -144,7 +216,12 @@ pub async fn resolve(lookup: &impl Lookup, host: &Host) -> Result<Vec<IpAddr>, D
         addresses.extend(b.map(IpAddr::V4));
     }
     if !addresses.is_empty() {
-        return Ok(addresses);
+        let partial_failure = match (v4_result, v6_result) {
+            (Err(LookupError::Failed(reason)), _) => Some(PartialFailure { family: Family::Ipv4, reason }),
+            (_, Err(LookupError::Failed(reason))) => Some(PartialFailure { family: Family::Ipv6, reason }),
+            _ => None,
+        };
+        return Ok(Resolution { addresses, partial_failure });
     }
 
     let errors = [v4_result.err(), v6_result.err()];
@@ -227,14 +304,20 @@ mod tests {
     }
 
     async fn run(fake: Fake) -> Result<Vec<IpAddr>, DnsError> {
-        resolve(&fake, &name()).await
+        resolve(&fake, &name()).await.map(|r| r.addresses)
+    }
+
+    async fn run_full(fake: Fake) -> Resolution {
+        resolve(&fake, &name()).await.unwrap()
     }
 
     #[tokio::test]
     async fn ip_literal_is_returned_without_query() {
         for ip in ["192.0.2.1", "2001:db8::1"] {
             let host = Host::Ip(ip.parse().unwrap());
-            assert_eq!(resolve(&NoQueries, &host).await, Ok(ips(&[ip])));
+            let resolution = resolve(&NoQueries, &host).await.unwrap();
+            assert_eq!(resolution, Resolution { addresses: ips(&[ip]), partial_failure: None });
+            assert_eq!(resolution.findings(), Vec::<Finding>::new());
         }
     }
 
@@ -276,6 +359,65 @@ mod tests {
         let only_v6 = ["2001:db8::1"];
         let fake = Fake { v4: Err(LookupError::Failed("SERVFAIL".into())), v6: v6(&only_v6) };
         assert_eq!(run(fake).await, Ok(ips(&only_v6)));
+    }
+
+    #[tokio::test]
+    async fn no_partial_failure_when_both_families_answer() {
+        for aaaa in
+            [v6(&["2001:db8::1"]), Ok(vec![]), Err(LookupError::NoRecords), Err(LookupError::NxDomain)]
+        {
+            let resolution = run_full(Fake { v4: v4(&["192.0.2.1"]), v6: aaaa }).await;
+            assert_eq!(resolution.partial_failure, None);
+            assert_eq!(resolution.findings(), Vec::<Finding>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_aaaa_query_is_reported_as_partial_failure() {
+        let resolution =
+            run_full(Fake { v4: v4(&["192.0.2.1"]), v6: Err(LookupError::Failed("timed out".into())) }).await;
+        assert_eq!(resolution.addresses, ips(&["192.0.2.1"]));
+        assert_eq!(
+            resolution.partial_failure,
+            Some(PartialFailure { family: Family::Ipv6, reason: "timed out".into() })
+        );
+        assert_eq!(
+            resolution.findings(),
+            [Finding::new(
+                "dns.partial_failure",
+                Severity::Info,
+                "AAAA lookup failed, only IPv4 addresses checked"
+            )
+            .with_detail("The AAAA query failed: timed out")]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_a_query_is_reported_as_partial_failure() {
+        let resolution =
+            run_full(Fake { v4: Err(LookupError::Failed("SERVFAIL".into())), v6: v6(&["2001:db8::1"]) })
+                .await;
+        assert_eq!(
+            resolution.partial_failure,
+            Some(PartialFailure { family: Family::Ipv4, reason: "SERVFAIL".into() })
+        );
+        assert_eq!(
+            resolution.findings(),
+            [Finding::new(
+                "dns.partial_failure",
+                Severity::Info,
+                "A lookup failed, only IPv6 addresses checked"
+            )
+            .with_detail("The A query failed: SERVFAIL")]
+        );
+    }
+
+    #[test]
+    fn family_display() {
+        assert_eq!(Family::Ipv4.to_string(), "IPv4");
+        assert_eq!(Family::Ipv6.to_string(), "IPv6");
+        assert_eq!(Family::Ipv4.record_type(), "A");
+        assert_eq!(Family::Ipv6.record_type(), "AAAA");
     }
 
     #[tokio::test]
@@ -355,7 +497,7 @@ mod tests {
         #[tokio::test]
         async fn localhost_from_hosts_file() {
             let resolver = SystemResolver::new().unwrap();
-            let addrs = resolve(&resolver, &Host::Name("localhost".into())).await.unwrap();
+            let addrs = resolve(&resolver, &Host::Name("localhost".into())).await.unwrap().addresses;
             assert!(addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)), "{addrs:?}");
             assert!(format!("{resolver:?}").starts_with("SystemResolver"));
         }
@@ -364,7 +506,7 @@ mod tests {
         #[ignore = "needs live DNS"]
         async fn live_example_com() {
             let resolver = SystemResolver::new().unwrap();
-            let addrs = resolve(&resolver, &Host::Name("example.com".into())).await.unwrap();
+            let addrs = resolve(&resolver, &Host::Name("example.com".into())).await.unwrap().addresses;
             assert!(addrs.iter().any(IpAddr::is_ipv4), "{addrs:?}");
             assert!(addrs.iter().any(IpAddr::is_ipv6), "{addrs:?}");
         }
@@ -374,7 +516,7 @@ mod tests {
         async fn live_nxdomain() {
             let resolver = SystemResolver::new().unwrap();
             let name = "does-not-exist.example.com";
-            let result = resolve(&resolver, &Host::Name(name.into())).await;
+            let result = resolve(&resolver, &Host::Name(name.into())).await.map(|r| r.addresses);
             assert_eq!(result, Err(DnsError::NxDomain { name: name.into() }));
         }
     }

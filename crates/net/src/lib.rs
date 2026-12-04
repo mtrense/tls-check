@@ -2,4 +2,4 @@
 
 pub mod dns;
 
-pub use dns::{DnsError, Lookup, LookupError, SystemResolver, resolve};
+pub use dns::{DnsError, Family, Lookup, LookupError, PartialFailure, Resolution, SystemResolver, resolve};

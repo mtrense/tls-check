@@ -108,12 +108,12 @@ Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `jus
 ## M1 – Quick handshake
 
 - [x] `net`: DNS resolution (A + AAAA) via `hickory-resolver`, list all addresses
-- [ ] `net`/`engine`: surface a partial DNS failure (one family's query failed while the other returned addresses) as an `INFO` finding; `resolve()` currently drops it silently
+- [x] `net`/`engine`: surface a partial DNS failure (one family's query failed while the other returned addresses) as an `INFO` finding; `resolve()` currently drops it silently
 - [ ] `net`: TCP connect with timeout to the first reachable address, measure connect time (`net::resolve` already returns addresses deduplicated and interleaved IPv6-first per RFC 8305, so trying them in order alternates families)
 - [ ] `net`: rustls handshake with a permissive "capture everything" verifier (validation is done separately in M2 so broken certs are still reported)
 - [ ] `net`: record negotiated version, cipher suite, key exchange group, ALPN, stapled OCSP presence, SCT presence, handshake time
 - [ ] `net`: offer `X25519MLKEM768` first; finding `WARN` when not negotiated
-- [ ] `engine`: quick-run pipeline (resolve → connect → handshake → report); replace the "not yet implemented" branch in `cli::run` (`crates/cli/src/lib.rs`) with the engine call and map `Report::worst_severity()` via `Exit::from_worst_severity`
+- [ ] `engine`: quick-run pipeline (resolve → connect → handshake → report); replace the "not yet implemented" branch in `cli::run` (`crates/cli/src/lib.rs`) with the engine call and map `Report::worst_severity()` via `Exit::from_worst_severity`; append `Resolution::findings()` (`dns.partial_failure`) to `Report::findings` and use `Resolution::addresses` for `Connection::addresses`
 - [ ] Wire the internal crate dependencies (`cli → engine → net/…`) and add them to `[workspace.dependencies]` as they are first used
 - [ ] `cargo deny`: rustls/aws-lc-rs/hickory/tokio likely introduce duplicate crate versions; add targeted `[bans] skip` entries with a reason rather than relaxing `multiple-versions`
 - [ ] `model`: `Handshake` fields are plain strings for now (version, cipher suite, group); switch to registry types once M7 adds them, or keep strings and add IDs
@@ -123,6 +123,7 @@ Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `jus
 Notes:
 
 - DNS (`crates/net/src/dns.rs`): `Lookup` trait (A/AAAA queries) with `SystemResolver` (hickory, OS config + hosts file) and test fakes; `resolve(&lookup, &host)` returns IP literals unqueried, queries A and AAAA concurrently, succeeds if either family yields addresses. Error precedence when nothing was found: any query failure → `Failed`, else NXDOMAIN → `NxDomain`, else `NoAddresses`.
+- `resolve()` returns `Resolution { addresses, partial_failure }`; `Resolution::findings()` yields `dns.partial_failure` (`INFO`, title e.g. "AAAA lookup failed, only IPv4 addresses checked", detail with the resolver error). Only `LookupError::Failed` counts as partial failure; NXDOMAIN/NODATA on one family while the other answers is not reported. Following "domain crates return their own findings", the rule lives in `net`; the engine only collects it.
 - Names are not made fully qualified: single-label names go through the system search list (hickory `ndots` handling), same as other tools on the host.
 - hickory pulled in duplicate `syn`/`windows-sys`/`windows-link` versions (Android/Windows-only subtrees); targeted `[bans] skip` entries with reasons added to `deny.toml`.
 - `SystemResolver::new()` fails inside the Claude Code macOS sandbox ("failed to access System Configuration dynamic store"); `net` tests (`localhost_from_hosts_file`) and `just check` must run unsandboxed there. Not an issue for CI or normal use.
@@ -145,7 +146,7 @@ Demo: `tls-check expired.badssl.com`, `wrong.host.badssl.com`, `self-signed.bads
 
 ## M3 – JSON output
 
-- [ ] `cli`: `--json` renderer serializing the full `Report`, findings with stable string IDs (e.g. `cert.expired`, `kx.no_pq`)
+- [ ] `cli`: `--json` renderer serializing the full `Report`, findings with stable string IDs (e.g. `cert.expired`, `kx.no_pq`, `dns.partial_failure`); consider a central list of finding IDs so they stay stable/documented
 - [ ] `model`: document the JSON schema (versioned field `schema_version`); decide serialization of `Duration` (serde default is `{secs, nanos}`, probably milliseconds is nicer) and of `Host` (currently `{"type": "name"|"ip", "value": …}`)
 - [ ] `cli`: snapshot tests (`insta`) for human and JSON output against local fixtures
 
@@ -155,7 +156,7 @@ Demo: `tls-check --json example.com | jq .findings`.
 
 - [ ] `net`: `--sni <name>` and `--no-sni`
 - [ ] `engine`: `--ip <addr>` (hostname still used for SNI and validation)
-- [ ] `net`: `-4` / `-6` address family filters (best done in `net::resolve` by skipping the other family's query, so a broken AAAA setup does not slow down `-4`)
+- [ ] `net`: `-4` / `-6` address family filters (best done in `net::resolve` by skipping the other family's query, so a broken AAAA setup does not slow down `-4`); a skipped query must not produce `Resolution::partial_failure` / `dns.partial_failure`
 - [ ] `engine`: `--all-ips`: check every address, report per-IP results and inconsistencies (different leaf certificate, version, cipher)
 - [ ] `net`: `--alpn <list>`, default `h2,http/1.1` for HTTPS ports, none otherwise
 - [ ] `net`: `--client-cert` / `--client-key` for mTLS; report whether the server requested a client certificate and which CAs it accepts
