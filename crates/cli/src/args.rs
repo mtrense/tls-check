@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{ArgAction, Parser, ValueEnum};
-use tls_check_model::Target;
+use tls_check_engine::Family;
+use tls_check_model::{Host, Target};
 
 use crate::duration::parse_duration;
 
@@ -146,7 +147,24 @@ impl Args {
         {
             return Err(format!("--warn-days ({warn}) must be greater than --crit-days ({crit_days})"));
         }
+        // An IP-literal target is not resolved, so a filter excluding its family would leave nothing.
+        if let (Some(family), Host::Ip(ip)) = (self.family(), &self.target.host) {
+            let target_family = if ip.is_ipv4() { Family::Ipv4 } else { Family::Ipv6 };
+            if family != target_family {
+                let flag = if family == Family::Ipv4 { "-4" } else { "-6" };
+                return Err(format!("{flag} cannot be used with the {target_family} target {ip}"));
+            }
+        }
         Ok(())
+    }
+
+    /// `-4` / `-6`: the only address family to use.
+    pub fn family(&self) -> Option<Family> {
+        match (self.ipv4, self.ipv6) {
+            (true, _) => Some(Family::Ipv4),
+            (_, true) => Some(Family::Ipv6),
+            _ => None,
+        }
     }
 
     /// The first given option that is accepted by the parser but not implemented yet.
@@ -154,8 +172,6 @@ impl Args {
         let given = [
             (self.full, "--full"),
             (self.all_ips, "--all-ips"),
-            (self.ipv4, "-4"),
-            (self.ipv6, "-6"),
             (self.starttls.is_some(), "--starttls"),
             (self.no_starttls, "--no-starttls"),
             (self.alpn.is_some(), "--alpn"),
@@ -204,7 +220,7 @@ mod tests {
             "--full",
             "--offline",
             "--json",
-            "-4",
+            "-6",
             "--sni",
             "internal.example.com",
             "--starttls",
@@ -227,7 +243,7 @@ mod tests {
             "[2001:db8::1]:8443",
         ])
         .unwrap();
-        assert!(a.full && a.offline && a.json && a.ipv4 && a.no_color);
+        assert!(a.full && a.offline && a.json && a.ipv6 && a.no_color);
         assert_eq!(a.sni.as_deref(), Some("internal.example.com"));
         assert_eq!(a.starttls, Some(StartTls::Smtp));
         assert_eq!(a.alpn, Some(vec!["h2".to_owned(), "http/1.1".to_owned()]));
@@ -242,8 +258,8 @@ mod tests {
 
     #[test]
     fn remaining_flags() {
-        let a = parse(&["--quick", "--online", "--all-ips", "-6", "--no-sni", "--no-starttls", "x"]).unwrap();
-        assert!(a.quick && a.online && a.all_ips && a.ipv6 && a.no_sni && a.no_starttls);
+        let a = parse(&["--quick", "--online", "--all-ips", "-4", "--no-sni", "--no-starttls", "x"]).unwrap();
+        assert!(a.quick && a.online && a.all_ips && a.ipv4 && a.no_sni && a.no_starttls);
         let a = parse(&["--ip", "192.0.2.10", "example.com"]).unwrap();
         assert_eq!(a.ip, Some("192.0.2.10".parse().unwrap()));
     }
@@ -330,6 +346,33 @@ mod tests {
     }
 
     #[test]
+    fn family_filter_must_match_an_ip_literal_target() {
+        for args in [
+            &["-4", "example.com"][..],
+            &["-6", "example.com"],
+            &["-4", "192.0.2.1"],
+            &["-6", "[2001:db8::1]:8443"],
+        ] {
+            assert_eq!(parse(args).unwrap().validate(), Ok(()), "{args:?}");
+        }
+        assert_eq!(
+            parse(&["-4", "2001:db8::1"]).unwrap().validate().unwrap_err(),
+            "-4 cannot be used with the IPv6 target 2001:db8::1"
+        );
+        assert_eq!(
+            parse(&["-6", "192.0.2.1:8443"]).unwrap().validate().unwrap_err(),
+            "-6 cannot be used with the IPv4 target 192.0.2.1"
+        );
+    }
+
+    #[test]
+    fn family() {
+        assert_eq!(parse(&["x"]).unwrap().family(), None);
+        assert_eq!(parse(&["-4", "x"]).unwrap().family(), Some(Family::Ipv4));
+        assert_eq!(parse(&["--ipv6", "x"]).unwrap().family(), Some(Family::Ipv6));
+    }
+
+    #[test]
     fn unimplemented_options() {
         for args in [
             &["x"][..],
@@ -339,14 +382,14 @@ mod tests {
             &["--sni", "a", "x"],
             &["--no-sni", "x"],
             &["--ip", "192.0.2.1", "x"],
+            &["-4", "x"],
+            &["-6", "x"],
         ] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), None, "{args:?}");
         }
         for (args, name) in [
             (&["--full", "x"][..], "--full"),
             (&["--all-ips", "x"], "--all-ips"),
-            (&["-4", "x"], "-4"),
-            (&["-6", "x"], "-6"),
             (&["--starttls", "smtp", "x"], "--starttls"),
             (&["--no-starttls", "x"], "--no-starttls"),
             (&["--alpn", "h2", "x"], "--alpn"),

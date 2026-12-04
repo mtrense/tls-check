@@ -102,6 +102,37 @@ fn pinned_ip_connects_without_resolving_and_verifies_the_hostname() {
 }
 
 #[test]
+fn ipv4_only_resolves_localhost_to_the_ipv4_loopback() {
+    // `localhost` usually also resolves to `::1`, where nothing listens; with -4 it is never tried.
+    let identity = testkit::with_intermediate(&["localhost"]);
+    let ca_file = testkit::temp_file("ipv4.pem", testkit::pem(identity.root.as_ref().unwrap()).as_bytes());
+    let port = testkit::serve_loopback(testkit::server_config(identity, &[&TLS13]));
+
+    let out = tls_check(&[
+        "-4",
+        "--json",
+        "--ca-file",
+        ca_file.to_str().expect("UTF-8 temp path"),
+        &format!("localhost:{port}"),
+    ]);
+
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON report");
+    assert_eq!(report["connection"]["addresses"], serde_json::json!(["127.0.0.1"]));
+    assert_eq!(report["findings"], serde_json::json!([]));
+}
+
+#[test]
+fn family_filter_contradicting_an_ip_target_is_a_usage_error() {
+    let out = tls_check(&["-6", "127.0.0.1"]);
+    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "error: -6 cannot be used with the IPv4 target 127.0.0.1"
+    );
+}
+
+#[test]
 fn json_report_on_stdout() {
     let pki = testkit::Pki::new(&["127.0.0.1"]);
     let identity = pki.identity(&[&pki.leaf, &pki.intermediate, &pki.root]);

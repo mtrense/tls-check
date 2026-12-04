@@ -77,6 +77,7 @@ where
             (None, false) => Sni::Target,
         },
         ip: args.ip,
+        family: args.family(),
     };
     match check(&args.target, &options) {
         Ok(report) => {
@@ -101,7 +102,7 @@ where
 mod tests {
     use std::time::Duration;
 
-    use tls_check_engine::TrustStoreError;
+    use tls_check_engine::{Family, TrustStoreError};
     use tls_check_model::{Finding, FindingId, Severity};
     use tls_check_net::DnsError;
 
@@ -265,6 +266,28 @@ mod tests {
             });
             assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "{args:?}");
         }
+    }
+
+    #[test]
+    fn passes_family_to_the_check() {
+        for (args, expected) in [
+            (&["example.com"][..], None),
+            (&["-4", "example.com"], Some(Family::Ipv4)),
+            (&["-6", "example.com"], Some(Family::Ipv6)),
+        ] {
+            let (exit, _, err) = check_capture(args, |_, options| {
+                assert_eq!(options.family, expected);
+                Ok(report_with(&[]))
+            });
+            assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn family_filter_against_an_ip_literal_of_the_other_family_exits_4() {
+        let (exit, _, err) = check_capture(&["-6", "192.0.2.1"], |_, _| panic!("must not run"));
+        assert_eq!(exit, Exit::Usage);
+        assert_eq!(err.trim(), "error: -6 cannot be used with the IPv4 target 192.0.2.1");
     }
 
     #[test]

@@ -17,6 +17,7 @@ use tls_check_cert as cert;
 use tls_check_cert::TrustStores;
 pub use tls_check_cert::{ExpiryThresholds, TrustStoreError};
 use tls_check_model::{CodePoint, Connection, ErrorKind, Handshake, Host, Report, Target};
+pub use tls_check_net::Family;
 use tls_check_net::{
     self as net, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated, Resolution,
     SystemResolver,
@@ -38,6 +39,9 @@ pub struct Options {
     /// `--ip`: connect to this address instead of resolving the target; the target's hostname (or `--sni`)
     /// is still used for SNI and verification.
     pub ip: Option<IpAddr>,
+    /// `-4` / `-6`: resolve (and so connect to) addresses of this family only. Not applied to IP-literal
+    /// targets or `--ip`; the CLI rejects a literal target of the other family.
+    pub family: Option<Family>,
 }
 
 /// Server name indication sent in the handshake.
@@ -177,7 +181,7 @@ async fn quick_with<C: Connector, L: Lookup>(
 ) -> Result<Report, CheckError> {
     let resolution = match (options.ip, &target.host) {
         (Some(ip), _) | (None, &Host::Ip(ip)) => Resolution { addresses: vec![ip], partial_failure: None },
-        (None, host @ Host::Name(_)) => net::resolve(&make_lookup()?, host).await?,
+        (None, host @ Host::Name(_)) => net::resolve(&make_lookup()?, host, options.family).await?,
     };
     let connected = connector.connect(&resolution.addresses, target.port, options.timeout).await?;
     let connection_findings = connected.findings();
@@ -271,6 +275,7 @@ mod tests {
             ca_file: None,
             sni: Sni::Target,
             ip: None,
+            family: None,
         }
     }
 
@@ -707,6 +712,51 @@ mod tests {
         assert_eq!(handshake.version, CodePoint::new(0x0303, "TLSv1.2"));
         assert_eq!(handshake.key_exchange_group, Some(CodePoint::new(0x001d, "X25519")));
         assert!(handshake.ocsp_stapled);
+    }
+
+    #[tokio::test]
+    async fn family_filter_resolves_and_connects_only_that_family() {
+        let identity = testkit::with_intermediate(&["example.com"]);
+        let stores = trusting(&identity);
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        // The AAAA query would fail; with -4 it is not sent, so there is no dns.partial_failure.
+        let dns = FakeDns {
+            v4: Ok(vec!["192.0.2.1".parse().unwrap()]),
+            v6: Err(LookupError::Failed("SERVFAIL".into())),
+        };
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        let options = Options { family: Some(Family::Ipv4), ..options() };
+
+        let report =
+            quick_with(|| Ok(dns), &connector, &"example.com".parse().unwrap(), &options, &stores, now())
+                .await
+                .unwrap();
+
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(connector.asked().0, [v4]);
+        assert_eq!(report.connection.unwrap().addresses, [v4]);
+        assert_eq!(report.findings, []);
+    }
+
+    #[tokio::test]
+    async fn family_filter_without_addresses_of_that_family_aborts() {
+        let dns = FakeDns { v4: Ok(vec!["192.0.2.1".parse().unwrap()]), v6: Err(LookupError::NoRecords) };
+        let connector = FakeConnector::new(Err(ConnectError::NoAddresses));
+        let options = Options { family: Some(Family::Ipv6), ..options() };
+
+        let err = quick_with(
+            || Ok(dns),
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options,
+            &no_stores(),
+            now(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "DNS: 'example.com' has no AAAA records");
+        assert!(connector.asked.lock().unwrap().is_none());
     }
 
     #[tokio::test]

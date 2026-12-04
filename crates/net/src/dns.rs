@@ -92,8 +92,8 @@ fn classify(error: &NetError) -> LookupError {
 pub enum DnsError {
     /// The name does not exist.
     NxDomain { name: String },
-    /// The name exists but has neither A nor AAAA records.
-    NoAddresses { name: String },
+    /// The name exists but has no address records (of the requested `family`, or of either family).
+    NoAddresses { name: String, family: Option<Family> },
     /// No address was found and at least one query failed.
     Failed { name: String, reason: String },
     /// The system resolver configuration could not be loaded.
@@ -104,7 +104,12 @@ impl fmt::Display for DnsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DnsError::NxDomain { name } => write!(f, "DNS: '{name}' does not exist (NXDOMAIN)"),
-            DnsError::NoAddresses { name } => write!(f, "DNS: '{name}' has no A or AAAA records"),
+            DnsError::NoAddresses { name, family: None } => {
+                write!(f, "DNS: '{name}' has no A or AAAA records")
+            }
+            DnsError::NoAddresses { name, family: Some(family) } => {
+                write!(f, "DNS: '{name}' has no {} records", family.record_type())
+            }
             DnsError::Failed { name, reason } => write!(f, "DNS: resolving '{name}' failed: {reason}"),
             DnsError::Config(reason) => {
                 write!(f, "DNS: cannot load the system resolver configuration: {reason}")
@@ -191,17 +196,29 @@ impl Resolution {
 /// strategy alternates between families. Resolution succeeds if either family yields an address; a
 /// failed query of the other family is recorded in [`Resolution::partial_failure`].
 ///
+/// With `only` set (`-4` / `-6`), the other family is not queried at all, so a broken resolver for that
+/// family costs no time and is not reported. IP literals are returned unfiltered; rejecting a literal of
+/// the wrong family is up to the caller.
+///
 /// # Errors
 ///
 /// [`DnsError`] if no address was found.
-pub async fn resolve(lookup: &impl Lookup, host: &Host) -> Result<Resolution, DnsError> {
+pub async fn resolve(
+    lookup: &impl Lookup,
+    host: &Host,
+    only: Option<Family>,
+) -> Result<Resolution, DnsError> {
     let name = match host {
         Host::Ip(ip) => {
             return Ok(Resolution { addresses: vec![*ip], partial_failure: None });
         }
         Host::Name(name) => name,
     };
-    let (v4_result, v6_result) = tokio::join!(lookup.ipv4(name), lookup.ipv6(name));
+    // A skipped query counts as an empty answer: never a failure, never NXDOMAIN.
+    let (v4_result, v6_result) = tokio::join!(
+        async { if only == Some(Family::Ipv6) { Ok(Vec::new()) } else { lookup.ipv4(name).await } },
+        async { if only == Some(Family::Ipv4) { Ok(Vec::new()) } else { lookup.ipv6(name).await } },
+    );
     let v4 = dedup(v4_result.as_deref().unwrap_or_default());
     let v6 = dedup(v6_result.as_deref().unwrap_or_default());
 
@@ -238,7 +255,7 @@ pub async fn resolve(lookup: &impl Lookup, host: &Host) -> Result<Resolution, Dn
     } else if errors.contains(&Some(LookupError::NxDomain)) {
         Err(DnsError::NxDomain { name })
     } else {
-        Err(DnsError::NoAddresses { name })
+        Err(DnsError::NoAddresses { name, family: only })
     }
 }
 
@@ -304,18 +321,18 @@ mod tests {
     }
 
     async fn run(fake: Fake) -> Result<Vec<IpAddr>, DnsError> {
-        resolve(&fake, &name()).await.map(|r| r.addresses)
+        resolve(&fake, &name(), None).await.map(|r| r.addresses)
     }
 
     async fn run_full(fake: Fake) -> Resolution {
-        resolve(&fake, &name()).await.unwrap()
+        resolve(&fake, &name(), None).await.unwrap()
     }
 
     #[tokio::test]
     async fn ip_literal_is_returned_without_query() {
         for ip in ["192.0.2.1", "2001:db8::1"] {
             let host = Host::Ip(ip.parse().unwrap());
-            let resolution = resolve(&NoQueries, &host).await.unwrap();
+            let resolution = resolve(&NoQueries, &host, None).await.unwrap();
             assert_eq!(resolution, Resolution { addresses: ips(&[ip]), partial_failure: None });
             assert_eq!(resolution.findings(), Vec::<Finding>::new());
         }
@@ -412,6 +429,67 @@ mod tests {
         );
     }
 
+    /// Answers only the given family's query; panics if the other one is sent.
+    struct OnlyFamily {
+        v4: Option<Result<Vec<Ipv4Addr>, LookupError>>,
+        v6: Option<Result<Vec<Ipv6Addr>, LookupError>>,
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "fakes answer immediately")]
+    impl Lookup for OnlyFamily {
+        async fn ipv4(&self, name: &str) -> Result<Vec<Ipv4Addr>, LookupError> {
+            self.v4.clone().unwrap_or_else(|| panic!("unexpected A query for {name}"))
+        }
+        async fn ipv6(&self, name: &str) -> Result<Vec<Ipv6Addr>, LookupError> {
+            self.v6.clone().unwrap_or_else(|| panic!("unexpected AAAA query for {name}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv4_only_skips_the_aaaa_query() {
+        let fake = OnlyFamily { v4: Some(v4(&["192.0.2.1", "192.0.2.2"])), v6: None };
+        let resolution = resolve(&fake, &name(), Some(Family::Ipv4)).await.unwrap();
+        assert_eq!(
+            resolution,
+            Resolution { addresses: ips(&["192.0.2.1", "192.0.2.2"]), partial_failure: None }
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_only_skips_the_a_query() {
+        let fake = OnlyFamily { v4: None, v6: Some(v6(&["2001:db8::1"])) };
+        let resolution = resolve(&fake, &name(), Some(Family::Ipv6)).await.unwrap();
+        assert_eq!(resolution, Resolution { addresses: ips(&["2001:db8::1"]), partial_failure: None });
+        assert_eq!(resolution.findings(), Vec::<Finding>::new());
+    }
+
+    #[tokio::test]
+    async fn family_filter_without_records_names_the_record_type() {
+        for answer in [Ok(vec![]), Err(LookupError::NoRecords)] {
+            let fake = OnlyFamily { v4: Some(answer), v6: None };
+            let err = resolve(&fake, &name(), Some(Family::Ipv4)).await.unwrap_err();
+            assert_eq!(err, DnsError::NoAddresses { name: "example.com".into(), family: Some(Family::Ipv4) });
+            assert_eq!(err.to_string(), "DNS: 'example.com' has no A records");
+        }
+        let fake = OnlyFamily { v4: None, v6: Some(Ok(vec![])) };
+        let err = resolve(&fake, &name(), Some(Family::Ipv6)).await.unwrap_err();
+        assert_eq!(err.to_string(), "DNS: 'example.com' has no AAAA records");
+    }
+
+    #[tokio::test]
+    async fn family_filter_failures_and_nxdomain() {
+        let fake = OnlyFamily { v4: None, v6: Some(Err(LookupError::Failed("timed out".into()))) };
+        assert_eq!(
+            resolve(&fake, &name(), Some(Family::Ipv6)).await,
+            Err(DnsError::Failed { name: "example.com".into(), reason: "timed out".into() })
+        );
+        let fake = OnlyFamily { v4: Some(Err(LookupError::NxDomain)), v6: None };
+        assert_eq!(
+            resolve(&fake, &name(), Some(Family::Ipv4)).await,
+            Err(DnsError::NxDomain { name: "example.com".into() })
+        );
+    }
+
     #[test]
     fn family_display() {
         assert_eq!(Family::Ipv4.to_string(), "IPv4");
@@ -437,7 +515,10 @@ mod tests {
             (Ok(vec![]), Err(LookupError::NoRecords)),
         ] {
             let fake = Fake { v4: a, v6: aaaa };
-            assert_eq!(run(fake).await, Err(DnsError::NoAddresses { name: "example.com".into() }));
+            assert_eq!(
+                run(fake).await,
+                Err(DnsError::NoAddresses { name: "example.com".into(), family: None })
+            );
         }
     }
 
@@ -497,7 +578,7 @@ mod tests {
         #[tokio::test]
         async fn localhost_from_hosts_file() {
             let resolver = SystemResolver::new().unwrap();
-            let addrs = resolve(&resolver, &Host::Name("localhost".into())).await.unwrap().addresses;
+            let addrs = resolve(&resolver, &Host::Name("localhost".into()), None).await.unwrap().addresses;
             assert!(addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)), "{addrs:?}");
             assert!(format!("{resolver:?}").starts_with("SystemResolver"));
         }
@@ -506,7 +587,7 @@ mod tests {
         #[ignore = "needs live DNS"]
         async fn live_example_com() {
             let resolver = SystemResolver::new().unwrap();
-            let addrs = resolve(&resolver, &Host::Name("example.com".into())).await.unwrap().addresses;
+            let addrs = resolve(&resolver, &Host::Name("example.com".into()), None).await.unwrap().addresses;
             assert!(addrs.iter().any(IpAddr::is_ipv4), "{addrs:?}");
             assert!(addrs.iter().any(IpAddr::is_ipv6), "{addrs:?}");
         }
@@ -516,7 +597,7 @@ mod tests {
         async fn live_nxdomain() {
             let resolver = SystemResolver::new().unwrap();
             let name = "does-not-exist.example.com";
-            let result = resolve(&resolver, &Host::Name(name.into())).await.map(|r| r.addresses);
+            let result = resolve(&resolver, &Host::Name(name.into()), None).await.map(|r| r.addresses);
             assert_eq!(result, Err(DnsError::NxDomain { name: name.into() }));
         }
     }
@@ -529,7 +610,7 @@ mod tests {
             "DNS: 'example.com' does not exist (NXDOMAIN)"
         );
         assert_eq!(
-            DnsError::NoAddresses { name: n() }.to_string(),
+            DnsError::NoAddresses { name: n(), family: None }.to_string(),
             "DNS: 'example.com' has no A or AAAA records"
         );
         assert_eq!(
