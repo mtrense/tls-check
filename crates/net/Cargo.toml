@@ -11,8 +11,11 @@ publish.workspace = true
 tls-check-model.workspace = true
 hickory-resolver.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "time"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
 
 [dev-dependencies]
+tls-check-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]

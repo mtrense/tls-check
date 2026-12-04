@@ -1,3 +1,146 @@
-//! Dev-only test support: certificate fixtures, in-process TLS servers, fake STARTTLS servers and canned `ServerHello` replays.
+//! Dev-only test fixtures: `rcgen` certificate chains and in-process rustls servers on in-memory streams.
 //!
-//! Stub — implemented in later milestones (see `PLAN.md`).
+//! Panics freely: this crate is only used from tests.
+#![allow(clippy::missing_panics_doc, clippy::unwrap_used, clippy::expect_used)]
+
+use std::fmt;
+use std::sync::Arc;
+
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rustls::ServerConfig;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use tokio::io::{AsyncWriteExt, DuplexStream};
+use tokio::task::JoinHandle;
+
+pub use rustls::ProtocolVersion;
+pub use rustls::version::{TLS12, TLS13};
+
+/// Buffer size of the in-memory streams; large enough for any handshake flight.
+const BUFFER: usize = 64 * 1024;
+
+/// A certificate chain (as sent by the server, leaf first) and the key the server signs with.
+pub struct Identity {
+    pub chain: Vec<CertificateDer<'static>>,
+    pub key: PrivateKeyDer<'static>,
+}
+
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Identity").field("chain_len", &self.chain.len()).finish_non_exhaustive()
+    }
+}
+
+fn pkcs8(key: &KeyPair) -> PrivateKeyDer<'static> {
+    PrivatePkcs8KeyDer::from(key.serialize_der()).into()
+}
+
+fn leaf_params(names: &[&str]) -> CertificateParams {
+    CertificateParams::new(names.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap()
+}
+
+fn ca_params(name: &str) -> CertificateParams {
+    let mut params = CertificateParams::new(Vec::new()).unwrap();
+    params.distinguished_name.push(rcgen::DnType::CommonName, name);
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params
+}
+
+/// Self-signed leaf for `names` (DNS names or IP literals).
+pub fn self_signed(names: &[&str]) -> Identity {
+    let key = KeyPair::generate().unwrap();
+    let cert = leaf_params(names).self_signed(&key).unwrap();
+    Identity { chain: vec![cert.der().clone()], key: pkcs8(&key) }
+}
+
+/// Self-signed leaf for `names` that expired on 2001-01-01.
+pub fn expired(names: &[&str]) -> Identity {
+    let key = KeyPair::generate().unwrap();
+    let mut params = leaf_params(names);
+    params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    let cert = params.self_signed(&key).unwrap();
+    Identity { chain: vec![cert.der().clone()], key: pkcs8(&key) }
+}
+
+/// Leaf for `names` issued by an intermediate issued by a root; the chain is `[leaf, intermediate]`.
+pub fn with_intermediate(names: &[&str]) -> Identity {
+    let root_key = KeyPair::generate().unwrap();
+    let root = Issuer::new(ca_params("Test Root"), root_key);
+    let intermediate_key = KeyPair::generate().unwrap();
+    let intermediate_params = ca_params("Test Intermediate");
+    let intermediate = intermediate_params.signed_by(&intermediate_key, &root).unwrap();
+    let intermediate_issuer = Issuer::new(intermediate_params, intermediate_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = leaf_params(names).signed_by(&leaf_key, &intermediate_issuer).unwrap();
+    Identity { chain: vec![leaf.der().clone(), intermediate.der().clone()], key: pkcs8(&leaf_key) }
+}
+
+/// Self-signed leaf for `names`, but the server signs the handshake with an unrelated key.
+pub fn mismatched_key(names: &[&str]) -> Identity {
+    let Identity { chain, .. } = self_signed(names);
+    let other = KeyPair::generate().unwrap();
+    Identity { chain, key: pkcs8(&other) }
+}
+
+/// Serves `identity` without checking that key and certificate belong together.
+#[derive(Debug)]
+struct Unchecked(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for Unchecked {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// Server configuration presenting `identity`, restricted to `versions`.
+pub fn server_config(
+    identity: Identity,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<ServerConfig> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let signing_key = provider.key_provider.load_private_key(identity.key).unwrap();
+    let certified = CertifiedKey::new(identity.chain, signing_key);
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Unchecked(Arc::new(certified))));
+    Arc::new(config)
+}
+
+/// What the server observed during a successful handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Served {
+    /// SNI sent by the client.
+    pub sni: Option<String>,
+    pub version: ProtocolVersion,
+}
+
+/// Starts a rustls server on an in-memory stream; returns the client end and the server task.
+///
+/// The server task completes the handshake and then closes the connection.
+pub fn serve(config: Arc<ServerConfig>) -> (DuplexStream, JoinHandle<std::io::Result<Served>>) {
+    let (client, server) = tokio::io::duplex(BUFFER);
+    let task = tokio::spawn(async move {
+        let tls = tokio_rustls::TlsAcceptor::from(config).accept(server).await?;
+        let (_, conn) = tls.get_ref();
+        let observed = Served {
+            sni: conn.server_name().map(ToString::to_string),
+            version: conn.protocol_version().unwrap(),
+        };
+        Ok(observed)
+    });
+    (client, task)
+}
+
+/// A non-TLS server that writes `bytes` and closes the connection; returns the client end.
+pub fn serve_bytes(bytes: &'static [u8]) -> DuplexStream {
+    let (client, mut server) = tokio::io::duplex(BUFFER);
+    tokio::spawn(async move {
+        let _ = server.write_all(bytes).await;
+    });
+    client
+}

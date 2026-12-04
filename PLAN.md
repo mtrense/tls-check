@@ -111,15 +111,15 @@ Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `jus
 - [x] `net`/`engine`: surface a partial DNS failure (one family's query failed while the other returned addresses) as an `INFO` finding; `resolve()` currently drops it silently
 - [x] `net`: TCP connect with timeout to the first reachable address, measure connect time (`net::resolve` already returns addresses deduplicated and interleaved IPv6-first per RFC 8305, so trying them in order alternates families)
 - [ ] `net`: optional Happy Eyeballs (RFC 8305: start the next address after ~250 ms instead of waiting for the full timeout) if the sequential fallback in `net::connect` turns out too slow with broken IPv6
-- [ ] `net`: rustls handshake with a permissive "capture everything" verifier (validation is done separately in M2 so broken certs are still reported)
-- [ ] `net`: record negotiated version, cipher suite, key exchange group, ALPN, stapled OCSP presence, SCT presence, handshake time
-- [ ] `net`: offer `X25519MLKEM768` first; finding `WARN` when not negotiated
-- [ ] `engine`: quick-run pipeline (resolve → connect → handshake → report); replace the "not yet implemented" branch in `cli::run` (`crates/cli/src/lib.rs`) with the engine call and map `Report::worst_severity()` via `Exit::from_worst_severity`; append `Resolution::findings()` (`dns.partial_failure`) to `Report::findings` and use `Resolution::addresses` for `Connection::addresses`; call `net::connect(&addresses, port, timeout)` with `--timeout`, use `Connected::{peer, connect_time}` for `Connection` and append `Connected::findings()` (`tcp.unreachable_address`); hand `Connected::stream` to the handshake
+- [x] `net`: rustls handshake with a permissive "capture everything" verifier (validation is done separately in M2 so broken certs are still reported)
+- [ ] `net`: record negotiated version, cipher suite, key exchange group, ALPN, stapled OCSP presence, SCT presence, handshake time (version/suite/group/ALPN via `Handshaken::stream.get_ref().1` (`ClientConnection`); stapled OCSP arrives as `ocsp_response` in `CaptureVerifier::verify_server_cert` — capture it there like the signature check; check whether rustls 0.23 exposes SCTs from the TLS extension at all, otherwise only embedded SCTs (cert extension, M6); measure handshake time inside `net::handshake` with `tokio::time::Instant` so paused-time tests work)
+- [ ] `net`: offer `X25519MLKEM768` first; finding `WARN` when not negotiated (the aws-lc-rs default provider with rustls feature `prefer-post-quantum`, which is enabled, already lists it first — add a test asserting it rather than reordering; the testkit server uses the same provider, so a test for the non-PQ case needs a server config with `kx_groups` restricted)
+- [ ] `engine`: quick-run pipeline (resolve → connect → handshake → report); replace the "not yet implemented" branch in `cli::run` (`crates/cli/src/lib.rs`) with the engine call and map `Report::worst_severity()` via `Exit::from_worst_severity`; append `Resolution::findings()` (`dns.partial_failure`) to `Report::findings` and use `Resolution::addresses` for `Connection::addresses`; call `net::connect(&addresses, port, timeout)` with `--timeout`, use `Connected::{peer, connect_time}` for `Connection` and append `Connected::findings()` (`tcp.unreachable_address`); hand `Connected::stream` to `net::handshake(stream, &target.host, timeout)`
 - [ ] Wire the internal crate dependencies (`cli → engine → net/…`) and add them to `[workspace.dependencies]` as they are first used
 - [ ] `cargo deny`: rustls/aws-lc-rs/hickory/tokio likely introduce duplicate crate versions; add targeted `[bans] skip` entries with a reason rather than relaxing `multiple-versions`
 - [ ] `model`: `Handshake` fields are plain strings for now (version, cipher suite, group); switch to registry types once M7 adds them, or keep strings and add IDs
 - [ ] `cli`: human renderer: sectioned output (Connection / Handshake / Certificate / Findings), colors, TTY detection, `NO_COLOR`, `--no-color`
-- [ ] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages (`net::DnsError` already has `Display` messages prefixed `DNS:`; NXDOMAIN, no A/AAAA, query failure and resolver config errors are distinct variants; `net::ConnectError` has messages prefixed `connect:` listing every failed address with its reason)
+- [ ] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages (`net::DnsError` already has `Display` messages prefixed `DNS:`; NXDOMAIN, no A/AAAA, query failure and resolver config errors are distinct variants; `net::ConnectError` has messages prefixed `connect:` listing every failed address with its reason; `net::HandshakeError` messages are prefixed `TLS handshake:`)
 
 Notes:
 
@@ -128,6 +128,10 @@ Notes:
 - TCP (`crates/net/src/tcp.rs`): `connect(&[IpAddr], port, timeout)` tries addresses sequentially in the given order, each attempt with its own `timeout` (worst case `n × timeout`); `connect_time` measures only the successful attempt (`tokio::time::Instant`, so tests use paused time). Failed attempts before the successful one are kept in `Connected::failed_attempts` and yield one `tcp.unreachable_address` `INFO` finding ("2 of 3 addresses unreachable", detail lists address + reason). All failing → `ConnectError::AllFailed` (attempts in order), empty list → `ConnectError::NoAddresses`. Internally generic over the dialer (`connect_with`) so timeouts/refusals are tested with fakes; two loopback tests use real sockets.
 - No Happy Eyeballs racing (RFC 8305 connection attempt delay) — sequential fallback is simpler and deterministic; a broken IPv6 path costs one full timeout. Revisit if that proves annoying (see open tasks).
 - Loopback tests bind local ports, which the Claude Code sandbox forbids (EPERM) — another reason `just check` runs unsandboxed there.
+- TLS (`crates/net/src/tls.rs`): `handshake(stream, &Host, timeout)` is generic over `AsyncRead + AsyncWrite`, so tests run over `tokio::io::duplex` (no port binding, works sandboxed). Fresh `ClientConfig` per handshake (aws-lc-rs provider, TLS 1.3 + 1.2, resumption disabled, no ALPN yet). `Host::Name` is sent as SNI, `Host::Ip` sends none. Returns `Handshaken { stream, chain, signature }`: `chain` = `peer_certificates()` as sent (leaf first, unvalidated).
+- Permissive verifier (`CaptureVerifier`): accepts every certificate, but still *checks* the handshake signature (TLS 1.3 `CertificateVerify` / TLS 1.2 `ServerKeyExchange`) and records the result as `SignatureCheck::{NotPresent, Verified, Failed(rustls::Error)}` instead of aborting. Reason: webpki's algorithms reject e.g. RSA < 2048 bit, which would otherwise make such servers unreportable. No finding for `Failed` yet (see M2).
+- `HandshakeError::{InvalidServerName, Timeout, Tls(rustls::Error), Io}`; tokio-rustls' `io::Error` wrapping a `rustls::Error` is unwrapped into `Tls`. Only `PartialEq` (no `Eq`), as `rustls::Error` is not `Eq`.
+- `testkit`: `self_signed`, `expired`, `with_intermediate` (`[leaf, intermediate]`), `mismatched_key` identities via `rcgen` (aws-lc-rs backend, ECDSA P-256); `server_config(identity, versions)` serves the identity without rustls' key/cert match check; `serve(config)` runs a rustls server on a duplex stream and reports SNI + version; `serve_bytes` fakes a non-TLS server. No `cargo deny` skips were needed for rustls/aws-lc-rs/rcgen.
 - Names are not made fully qualified: single-label names go through the system search list (hickory `ndots` handling), same as other tools on the host.
 - hickory pulled in duplicate `syn`/`windows-sys`/`windows-link` versions (Android/Windows-only subtrees); targeted `[bans] skip` entries with reasons added to `deny.toml`.
 - `SystemResolver::new()` fails inside the Claude Code macOS sandbox ("failed to access System Configuration dynamic store"); `net` tests (`localhost_from_hosts_file`) and `just check` must run unsandboxed there. Not an issue for CI or normal use.
@@ -143,8 +147,9 @@ Demo: `tls-check example.com` shows connection and handshake details; `tls-check
 - [ ] `cert`: key and signature rules: RSA < 2048, SHA-1 on non-root, weak EC curves
 - [ ] `cert`: chain structure: order, missing intermediates, self-signed leaf, unnecessary root sent
 - [ ] `cert`: validation against OS store and Mozilla roots separately; report both results and disagreement; `--ca-file` replaces both
+- [ ] `cert`/`engine`: finding for `net::SignatureCheck::Failed` (server's handshake signature does not verify against the leaf key → `CRIT`; distinguish an unsupported algorithm/key size such as RSA < 2048, which the key-size rule already reports, from a genuinely bad signature via the `rustls::Error` variant)
 - [ ] `engine` + `cli`: severity aggregation → exit codes 0/1/2
-- [ ] `testkit`: local rustls test server with `rcgen`-generated chains (expired, wrong host, self-signed, missing intermediate, SHA-1, small key)
+- [ ] `testkit`: local rustls test server with `rcgen`-generated chains (expired, wrong host, self-signed, missing intermediate, SHA-1, small key) — `testkit` already has `self_signed`, `expired`, `with_intermediate`, `mismatched_key` and the duplex `serve`; add the missing ones (SHA-1, small RSA key, leaf without intermediate, root sent)
 
 Demo: `tls-check expired.badssl.com`, `wrong.host.badssl.com`, `self-signed.badssl.com`, `incomplete-chain.badssl.com` each produce the expected `CRIT`/`WARN` and exit code.
 
@@ -158,13 +163,13 @@ Demo: `tls-check --json example.com | jq .findings`.
 
 ## M4 – Connection options
 
-- [ ] `net`: `--sni <name>` and `--no-sni`
+- [ ] `net`: `--sni <name>` and `--no-sni` (`net::handshake` currently derives the `ServerName` from the `Host`; split into SNI and verification name — with `--no-sni` rustls still needs a `ServerName`, use `ServerName::IpAddress` of the peer or disable `enable_sni`)
 - [ ] `engine`: `--ip <addr>` (hostname still used for SNI and validation)
 - [ ] `net`: `-4` / `-6` address family filters (best done in `net::resolve` by skipping the other family's query, so a broken AAAA setup does not slow down `-4`); a skipped query must not produce `Resolution::partial_failure` / `dns.partial_failure`
 - [ ] `engine`: `--all-ips`: check every address, report per-IP results and inconsistencies (different leaf certificate, version, cipher); call `net::connect(&[ip], …)` once per address (an unreachable address is then a per-IP result, not a `tcp.unreachable_address` fallback)
-- [ ] `net`: `--alpn <list>`, default `h2,http/1.1` for HTTPS ports, none otherwise
+- [ ] `net`: `--alpn <list>`, default `h2,http/1.1` for HTTPS ports, none otherwise (set `ClientConfig::alpn_protocols` in `net::handshake`)
 - [ ] `net`: `--client-cert` / `--client-key` for mTLS; report whether the server requested a client certificate and which CAs it accepts
-- [ ] `net`: `--timeout <dur>` applied to DNS, connect and handshake (`net::connect` already takes it, per address attempt; parser in `crates/cli/src/duration.rs` accepts integer `ms`/`s`/`m` only); `SystemResolver::new()` takes no options yet — set hickory `ResolverOpts::timeout`/`attempts` or wrap `resolve()` in `tokio::time::timeout`
+- [ ] `net`: `--timeout <dur>` applied to DNS, connect and handshake (`net::connect` already takes it, per address attempt, `net::handshake` for the whole handshake; parser in `crates/cli/src/duration.rs` accepts integer `ms`/`s`/`m` only); `SystemResolver::new()` takes no options yet — set hickory `ResolverOpts::timeout`/`attempts` or wrap `resolve()` in `tokio::time::timeout`
 - [ ] `model`: internationalized hostnames: convert U-labels to punycode (e.g. `idna` crate) instead of rejecting them
 
 Demo: `tls-check --all-ips` on a multi-IP host; `tls-check --no-sni <ip>` shows the default certificate; `client.badssl.com` with and without a client certificate.
