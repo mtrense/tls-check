@@ -146,6 +146,7 @@ Examples of findings:
 | TLS 1.3 not supported | `WARN` |
 | No post-quantum hybrid key exchange (`X25519MLKEM768`) | `WARN` |
 | RSA key < 2048 bit, SHA-1 signature on a non-root certificate | `CRIT` |
+| Handshake signature does not verify against the leaf certificate's key (server uses a key that does not belong to its certificate) | `CRIT` |
 | Missing intermediate certificate that could be fetched via AIA (online mode), wrong chain order | `WARN` |
 | Trusted by the system store but not by Mozilla (or vice versa) | `WARN` |
 | CAA record does not permit the actual issuer | `WARN` |

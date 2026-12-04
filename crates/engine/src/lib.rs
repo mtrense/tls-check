@@ -3,6 +3,8 @@
 //! Currently only the quick run (trust stores → resolve → connect → handshake → report) exists, see
 //! [`quick`].
 
+mod signature;
+
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -152,6 +154,7 @@ async fn quick_with<C: Connector>(
     // The connection is not used any further; dropping it closes the socket.
     let negotiated = handshaken.negotiated;
     let chain = cert::parse_chain(&handshaken.chain);
+    let signature_finding = signature::check(&handshaken.signature, &chain);
     let hostname_finding = chain.leaf().and_then(|leaf| cert::check_hostname(&target.host, leaf));
     let expiry_finding = chain.leaf().and_then(|leaf| cert::check_expiry(leaf, options.expiry, now));
     let strength_findings = cert::check_strength(&chain);
@@ -164,6 +167,7 @@ async fn quick_with<C: Connector>(
     report.findings.extend(resolution.findings());
     report.findings.extend(connection_findings);
     report.findings.extend(negotiated.findings());
+    report.findings.extend(signature_finding);
     report.findings.extend(chain.findings);
     report.findings.extend(hostname_finding);
     report.findings.extend(expiry_finding);
@@ -559,6 +563,22 @@ mod tests {
         assert_eq!(handshake.version, CodePoint::new(0x0303, "TLSv1.2"));
         assert_eq!(handshake.key_exchange_group, Some(CodePoint::new(0x001d, "X25519")));
         assert!(handshake.ocsp_stapled);
+    }
+
+    #[tokio::test]
+    async fn bad_handshake_signature_follows_the_key_exchange_findings() {
+        let identity = testkit::mismatched_key(&["example.com"]);
+        let stores = trusting(&identity);
+        let config = testkit::server_config_with_groups(identity, &[&TLS12], &[NamedGroup::X25519]);
+        let (client, _server) = testkit::serve(config);
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        let target = "example.com".parse().unwrap();
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &target, &options(), &stores, now()).await.unwrap();
+
+        assert_eq!(ids(&report), ["kx.no_pq", "tls.bad_signature", "cert.self_signed"]);
+        assert_eq!(report.findings[1].severity, Severity::Crit);
     }
 
     #[tokio::test]

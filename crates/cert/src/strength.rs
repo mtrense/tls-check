@@ -42,17 +42,27 @@ pub fn check_strength(chain: &ParsedChain) -> Vec<Finding> {
     findings
 }
 
+/// Whether `key` is below the minimum size (RSA, RSASSA-PSS, DSA < 2048 bit, EC < 256 bit), the size rule
+/// behind `cert.weak_key` in [`check_strength`]. Unknown sizes and algorithms are not weak.
+pub fn is_weak_key(key: &PublicKey) -> bool {
+    match (key.algorithm.as_str(), key.bits) {
+        ("RSA" | "RSASSA-PSS" | "DSA", Some(bits)) => bits < MIN_RSA_BITS,
+        ("EC", Some(bits)) => bits < MIN_EC_BITS,
+        _ => false,
+    }
+}
+
 fn check_key(cert: &Certificate, role: &str) -> Option<Finding> {
     let PublicKey { algorithm, bits, curve } = &cert.public_key;
     let subject = &cert.subject;
     match (algorithm.as_str(), *bits, curve.as_deref()) {
-        ("RSA" | "RSASSA-PSS" | "DSA", Some(bits), _) if bits < MIN_RSA_BITS => Some(weak_key(
+        ("RSA" | "RSASSA-PSS" | "DSA", Some(bits), _) if is_weak_key(&cert.public_key) => Some(weak_key(
             format!("{role} certificate has a weak {algorithm} key ({bits} bit)"),
             format!(
                 "Subject: {subject}; {algorithm} keys need at least {MIN_RSA_BITS} bits, browsers reject smaller ones"
             ),
         )),
-        ("EC", Some(bits), Some(curve)) if bits < MIN_EC_BITS => Some(weak_key(
+        ("EC", Some(bits), Some(curve)) if is_weak_key(&cert.public_key) => Some(weak_key(
             format!("{role} certificate has a weak EC key ({curve}, {bits} bit)"),
             format!(
                 "Subject: {subject}; EC keys need at least {MIN_EC_BITS} bits, browsers reject smaller ones"
@@ -140,6 +150,19 @@ mod tests {
     fn with_key(mut cert: Certificate, key: PublicKey) -> Certificate {
         cert.public_key = key;
         cert
+    }
+
+    #[test]
+    fn weak_key_sizes() {
+        assert!(is_weak_key(&key("RSA", Some(1024), None)));
+        assert!(is_weak_key(&key("RSASSA-PSS", Some(2047), None)));
+        assert!(is_weak_key(&key("DSA", Some(1024), None)));
+        assert!(is_weak_key(&key("EC", Some(224), Some("secp224r1"))));
+        assert!(!is_weak_key(&key("RSA", Some(2048), None)));
+        assert!(!is_weak_key(&key("EC", Some(256), Some("secp256k1"))));
+        assert!(!is_weak_key(&key("RSA", None, None)));
+        assert!(!is_weak_key(&key("Ed25519", Some(256), None)));
+        assert!(!is_weak_key(&key("1.2.3.4", Some(512), None)));
     }
 
     fn with_signature(mut cert: Certificate, algorithm: &str) -> Certificate {
