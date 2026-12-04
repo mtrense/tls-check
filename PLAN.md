@@ -18,117 +18,178 @@ Each milestone ends in a demonstrable state; the "Demo" line describes how to sh
 - **HSTS**: evaluated in `--full` for HTTP targets.
 - **Active vulnerability probes** (Heartbleed, ROBOT, …): deferred to a later milestone; v1 derives risks from configuration only.
 
-## Proposed crates
+## Third-party dependencies
 
 `clap` (CLI), `tokio` (async I/O, parallel probing), `rustls` + `tokio-rustls` (handshake), `rustls-native-certs`, `webpki-roots`, `x509-parser` (certificate details), `hickory-resolver` (A/AAAA/CAA/TLSA), `reqwest` with rustls (OCSP/CRL/AIA/HSTS), `serde` + `serde_json`, `owo-colors` (+ `supports-color`), `humantime` (durations), `thiserror`/`anyhow`. Test: `rcgen` (test certificates), `insta` (snapshot tests).
 
+## Workspace layout
+
+Cargo workspace with a virtual root manifest; all crates live in `crates/`, share `version`/`edition`/`rust-version`/`license` via `[workspace.package]`, dependency versions via `[workspace.dependencies]` and lint settings via `[workspace.lints]`. Only `tls-check` produces a binary; all library crates are `publish = false`. The result is still a single binary.
+
+| Crate | Path | Responsibility | Key deps |
+|---|---|---|---|
+| `tls-check` | `crates/cli` | Binary: CLI parsing, option validation, human and JSON rendering, exit codes | `clap`, `owo-colors`, `supports-color`, `serde_json` |
+| `tls-check-engine` | `crates/engine` | Orchestration of quick/full/online runs, multi-IP handling, cross-cutting findings (per-IP consistency, config-derived risks), grading | `tokio` |
+| `tls-check-model` | `crates/model` | Shared data types: `Target`, `Report`, `Finding`, `Severity`, `Grade`, cipher suite/group/version registry; serde derives, no I/O | `serde` |
+| `tls-check-net` | `crates/net` | Target host I/O: DNS (A/AAAA), TCP connect, timeouts, STARTTLS dialogs, rustls handshake capture, HSTS `HEAD` request; the network policy gate enforcing `--offline` | `tokio`, `tokio-rustls`, `rustls`, `hickory-resolver` |
+| `tls-check-cert` | `crates/cert` | Pure certificate analysis: parsing, hostname match, expiry/key/signature rules, chain structure, validation against OS/Mozilla/custom roots | `x509-parser`, `rustls-webpki`, `webpki-roots`, `rustls-native-certs` |
+| `tls-check-probe` | `crates/probe` | Raw wire protocol: ClientHello builder, ServerHello/HRR/alert parser, version/cipher/group/sigalg enumeration | `tokio` |
+| `tls-check-online` | `crates/online` | Third-party lookups: OCSP, CRL, AIA, CT log list, CAA, DANE/TLSA; every connection obtained through the `net` gate | `reqwest`, `hickory-resolver` |
+| `tls-check-testkit` | `crates/testkit` | Dev-only: `rcgen` certificate fixtures, in-process rustls test servers, fake STARTTLS servers, raw-socket servers replaying canned ServerHellos | `rcgen`, `tokio-rustls` |
+
+Rationale:
+
+- `model` has no I/O and no heavy deps, so every crate can share types without pulling in `tokio` or `rustls`.
+- `cert` and the parser half of `probe` are pure and deterministic — easy to unit-test to high coverage, independent of the network.
+- `online` is isolated so `--offline` is structurally enforceable: it only gets sockets/HTTP clients via the `net` gate, and the engine does not call it at all when offline.
+- Domain crates return facts plus their own findings (rules live next to the data they judge); `engine` only adds cross-cutting findings and the grade.
+- `cli` contains no TLS logic, so rendering is snapshot-testable against hand-built `Report`s.
+
+```mermaid
+graph TD
+  cli[tls-check] --> engine[tls-check-engine]
+  cli --> model[tls-check-model]
+  engine --> net[tls-check-net]
+  engine --> cert[tls-check-cert]
+  engine --> probe[tls-check-probe]
+  engine --> online[tls-check-online]
+  engine --> model
+  net --> model
+  cert --> model
+  probe --> model
+  online --> net
+  online --> cert
+  online --> model
+  testkit[tls-check-testkit] -.dev-dependency.-> net
+  testkit -.dev-dependency.-> engine
+  testkit -.dev-dependency.-> probe
+```
+
+## Tooling
+
+- [`just`](https://github.com/casey/just) as the single entry point for all developer and CI tasks (see M0)
+- `cargo deny` for license, advisory, ban and source checks
+- `cargo tarpaulin` for coverage, enforced at ≥ 90 %
+
 ## M0 – Project skeleton
 
-- [ ] `cargo new tls-check`, edition 2024, MSRV pinned in `Cargo.toml`
-- [ ] CLI definition with `clap` covering every option from the README (unimplemented ones return "not yet implemented")
-- [ ] Target parsing: `host`, `host:port`, `[v6]:port`, bare IPv4/IPv6 literals, default port 443
-- [ ] Exit code handling (0–4), usage errors mapped to 4
-- [ ] Core data model: `Report` (connection, handshake, chain, findings) and `Finding { id, severity, title, detail }`
-- [ ] CI: `cargo fmt --check`, `clippy -D warnings`, `cargo test` on macOS and Linux
+- [ ] Workspace: virtual root `Cargo.toml` with `[workspace.package]` (edition 2024, pinned MSRV, license), `[workspace.dependencies]`, `[workspace.lints]` (e.g. `unsafe_code = "forbid"`, clippy pedantic selection); all crates from the layout above created as stubs
+- [ ] `cli`: CLI definition with `clap` covering every option from the README (unimplemented ones return "not yet implemented")
+- [ ] `model`: target parsing: `host`, `host:port`, `[v6]:port`, bare IPv4/IPv6 literals, default port 443
+- [ ] `cli`: exit code handling (0–4), usage errors mapped to 4
+- [ ] `model`: `Report` (connection, handshake, chain, findings), `Finding { id, severity, title, detail }`, `Severity`, `Grade`
+- [ ] `cargo deny` setup: workspace-wide `deny.toml` with license allow-list, advisories (RustSec), banned/duplicate crates, allowed sources (crates.io only)
+- [ ] `cargo tarpaulin` setup: `tarpaulin.toml` (LLVM engine so it works on macOS and Linux), HTML + Lcov reports to `target/coverage/`, `--workspace`, `testkit` excluded from coverage, tests that need live hosts excluded from the coverage run
+- [ ] `Justfile` with the common commands:
+  - [ ] `just build` – `cargo build --workspace`
+  - [ ] `just build-release` – `cargo build --release -p tls-check`
+  - [ ] `just fmt` – `cargo fmt --all` (plus `just fmt-check` for `cargo fmt --all --check`, used by `check` and CI)
+  - [ ] `just lint` – `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  - [ ] `just deny` – `cargo deny check`
+  - [ ] `just test` – `cargo test --workspace`
+  - [ ] `just coverage` – `cargo tarpaulin --workspace --fail-under 90`
+  - [ ] `just check` – `fmt-check`, `lint`, `deny`, `test`, `coverage` in that order, stopping at the first failure
+- [ ] CI (GitHub Actions) on macOS and Linux calling only `just` recipes (`just check`), installing `just`, `cargo-deny` and `cargo-tarpaulin` via pinned versions; no build logic duplicated in workflow YAML
 
-Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message.
+Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `just check` passes locally and in CI.
 
 ## M1 – Quick handshake
 
-- [ ] DNS resolution (A + AAAA) via `hickory-resolver`, list all addresses
-- [ ] TCP connect with timeout to the first reachable address, measure connect time
-- [ ] rustls handshake with a permissive "capture everything" verifier (validation is done separately in M2 so broken certs are still reported)
-- [ ] Record negotiated version, cipher suite, key exchange group, ALPN, stapled OCSP presence, SCT presence, handshake time
-- [ ] Offer `X25519MLKEM768` first; finding `WARN` when not negotiated
-- [ ] Human renderer: sectioned output (Connection / Handshake / Certificate / Findings), colors, TTY detection, `NO_COLOR`, `--no-color`
-- [ ] Map connect/DNS/handshake errors to exit code 3 with readable messages
+- [ ] `net`: DNS resolution (A + AAAA) via `hickory-resolver`, list all addresses
+- [ ] `net`: TCP connect with timeout to the first reachable address, measure connect time
+- [ ] `net`: rustls handshake with a permissive "capture everything" verifier (validation is done separately in M2 so broken certs are still reported)
+- [ ] `net`: record negotiated version, cipher suite, key exchange group, ALPN, stapled OCSP presence, SCT presence, handshake time
+- [ ] `net`: offer `X25519MLKEM768` first; finding `WARN` when not negotiated
+- [ ] `engine`: quick-run pipeline (resolve → connect → handshake → report)
+- [ ] `cli`: human renderer: sectioned output (Connection / Handshake / Certificate / Findings), colors, TTY detection, `NO_COLOR`, `--no-color`
+- [ ] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages
 
 Demo: `tls-check example.com` shows connection and handshake details; `tls-check 127.0.0.1:1` exits 3.
 
 ## M2 – Certificate analysis and trust
 
-- [ ] Parse chain with `x509-parser`: subject, SANs, issuer, serial, fingerprints, key type/size, signature algorithm, validity
-- [ ] Hostname match (incl. wildcards, IP SANs), finding `CRIT` on mismatch
-- [ ] Expiry rules: expired / not yet valid → `CRIT`; < 3 days → `CRIT`; < ⅓ lifetime → `WARN`; `--warn-days`/`--crit-days` overrides
-- [ ] Key and signature rules: RSA < 2048, SHA-1 on non-root, weak EC curves
-- [ ] Chain structure: order, missing intermediates, self-signed leaf, unnecessary root sent
-- [ ] Validation against OS store and Mozilla roots separately; report both results and disagreement; `--ca-file` replaces both
-- [ ] Severity aggregation → exit codes 0/1/2
-- [ ] Test fixtures: local rustls test server with `rcgen`-generated chains (expired, wrong host, self-signed, missing intermediate, SHA-1, small key)
+- [ ] `cert`: parse chain with `x509-parser`: subject, SANs, issuer, serial, fingerprints, key type/size, signature algorithm, validity
+- [ ] `cert`: hostname match (incl. wildcards, IP SANs), finding `CRIT` on mismatch
+- [ ] `cert`: expiry rules: expired / not yet valid → `CRIT`; < 3 days → `CRIT`; < ⅓ lifetime → `WARN`; `--warn-days`/`--crit-days` overrides
+- [ ] `cert`: key and signature rules: RSA < 2048, SHA-1 on non-root, weak EC curves
+- [ ] `cert`: chain structure: order, missing intermediates, self-signed leaf, unnecessary root sent
+- [ ] `cert`: validation against OS store and Mozilla roots separately; report both results and disagreement; `--ca-file` replaces both
+- [ ] `engine` + `cli`: severity aggregation → exit codes 0/1/2
+- [ ] `testkit`: local rustls test server with `rcgen`-generated chains (expired, wrong host, self-signed, missing intermediate, SHA-1, small key)
 
 Demo: `tls-check expired.badssl.com`, `wrong.host.badssl.com`, `self-signed.badssl.com`, `incomplete-chain.badssl.com` each produce the expected `CRIT`/`WARN` and exit code.
 
 ## M3 – JSON output
 
-- [ ] `--json` renderer serializing the full `Report`, findings with stable string IDs (e.g. `cert.expired`, `kx.no_pq`)
-- [ ] Document the JSON schema (versioned field `schema_version`)
-- [ ] Snapshot tests (`insta`) for human and JSON output against local fixtures
+- [ ] `cli`: `--json` renderer serializing the full `Report`, findings with stable string IDs (e.g. `cert.expired`, `kx.no_pq`)
+- [ ] `model`: document the JSON schema (versioned field `schema_version`)
+- [ ] `cli`: snapshot tests (`insta`) for human and JSON output against local fixtures
 
 Demo: `tls-check --json example.com | jq .findings`.
 
 ## M4 – Connection options
 
-- [ ] `--sni <name>` and `--no-sni`
-- [ ] `--ip <addr>` (hostname still used for SNI and validation)
-- [ ] `-4` / `-6` address family filters
-- [ ] `--all-ips`: check every address, report per-IP results and inconsistencies (different leaf certificate, version, cipher)
-- [ ] `--alpn <list>`, default `h2,http/1.1` for HTTPS ports, none otherwise
-- [ ] `--client-cert` / `--client-key` for mTLS; report whether the server requested a client certificate and which CAs it accepts
-- [ ] `--timeout <dur>` applied to DNS, connect and handshake
+- [ ] `net`: `--sni <name>` and `--no-sni`
+- [ ] `engine`: `--ip <addr>` (hostname still used for SNI and validation)
+- [ ] `net`: `-4` / `-6` address family filters
+- [ ] `engine`: `--all-ips`: check every address, report per-IP results and inconsistencies (different leaf certificate, version, cipher)
+- [ ] `net`: `--alpn <list>`, default `h2,http/1.1` for HTTPS ports, none otherwise
+- [ ] `net`: `--client-cert` / `--client-key` for mTLS; report whether the server requested a client certificate and which CAs it accepts
+- [ ] `net`: `--timeout <dur>` applied to DNS, connect and handshake
 
 Demo: `tls-check --all-ips` on a multi-IP host; `tls-check --no-sni <ip>` shows the default certificate; `client.badssl.com` with and without a client certificate.
 
 ## M5 – STARTTLS
 
-- [ ] STARTTLS abstraction: plaintext pre-handshake dialog returning the upgraded stream
-- [ ] Protocols: SMTP (EHLO/STARTTLS), IMAP, POP3 (STLS), FTP (AUTH TLS), XMPP, LDAP (StartTLS extended op), PostgreSQL (SSLRequest)
-- [ ] Auto-selection by well-known port, `--starttls` / `--no-starttls` override
-- [ ] Finding when the server does not offer STARTTLS (`CRIT`)
-- [ ] Integration tests against containerized servers (e.g. Postfix, Dovecot, PostgreSQL)
+- [ ] `net`: STARTTLS abstraction: plaintext pre-handshake dialog returning the upgraded stream
+- [ ] `net`: protocols SMTP (EHLO/STARTTLS), IMAP, POP3 (STLS), FTP (AUTH TLS), XMPP, LDAP (StartTLS extended op), PostgreSQL (SSLRequest)
+- [ ] `engine`: auto-selection by well-known port, `--starttls` / `--no-starttls` override
+- [ ] `net`: finding when the server does not offer STARTTLS (`CRIT`)
+- [ ] `testkit` fake STARTTLS servers for unit tests; integration tests against containerized servers (e.g. Postfix, Dovecot, PostgreSQL)
 
 Demo: `tls-check smtp.gmail.com:587`, `tls-check imap.gmail.com:143`.
 
 ## M6 – Online checks
 
-- [ ] Enforce `--offline`: a single network gate so no non-target connection can happen when offline (tested)
-- [ ] OCSP: evaluate stapled response (offline + online); query the responder when online and nothing is stapled
-- [ ] CRL: download and check when OCSP is unavailable (many CAs dropped OCSP)
-- [ ] AIA: fetch missing intermediates via `caIssuers`, re-validate, report "chain completed via AIA" as `WARN`
-- [ ] CT: count SCTs (embedded, stapled, TLS extension); online: check log IDs against the known log list
-- [ ] CAA: look up records (walking up the tree), check whether the issuer is permitted
-- [ ] DANE/TLSA: look up `_<port>._tcp.<host>`, match against the chain (DNSSEC status reported)
+- [ ] `net`: enforce `--offline` with a single network gate so no non-target connection can happen when offline (tested)
+- [ ] `online` (+ `cert` for stapled response parsing): OCSP: evaluate stapled response (offline + online); query the responder when online and nothing is stapled
+- [ ] `online`: CRL: download and check when OCSP is unavailable (many CAs dropped OCSP)
+- [ ] `online`: AIA: fetch missing intermediates via `caIssuers`, re-validate, report "chain completed via AIA" as `WARN`
+- [ ] `cert` (counting) + `online` (log list): CT: count SCTs (embedded, stapled, TLS extension); online: check log IDs against the known log list
+- [ ] `online`: CAA: look up records (walking up the tree), check whether the issuer is permitted
+- [ ] `online`: DANE/TLSA: look up `_<port>._tcp.<host>`, match against the chain (DNSSEC status reported)
 
 Demo: `tls-check revoked.badssl.com` → `CRIT` online, `INFO` (unknown) with `--offline`; CAA output for a well-known domain.
 
 ## M7 – Full scan: raw prober
 
-- [ ] ClientHello builder: arbitrary record/handshake version, cipher list, extensions (SNI, supported_groups, signature_algorithms, supported_versions, key_share, ec_point_formats, renegotiation_info, compression)
-- [ ] ServerHello / HelloRetryRequest / alert parser (incl. SSLv3)
-- [ ] Cipher suite registry (IANA IDs, names, kx/auth/enc/mac properties, weakness classification)
-- [ ] Protocol version enumeration: SSLv3, TLS 1.0, 1.1, 1.2, 1.3
-- [ ] Cipher suite enumeration per version (iterative removal of the accepted suite), server preference detection
-- [ ] Supported groups enumeration (incl. `X25519MLKEM768`, finite-field DHE groups and DH parameter size)
-- [ ] Signature algorithm enumeration
-- [ ] Secure renegotiation and TLS compression detection
-- [ ] Bounded parallelism and per-probe timeout so a full scan stays fast and polite
-- [ ] Test against local legacy servers (OpenSSL with legacy config in a container)
+- [ ] `probe`: ClientHello builder: arbitrary record/handshake version, cipher list, extensions (SNI, supported_groups, signature_algorithms, supported_versions, key_share, ec_point_formats, renegotiation_info, compression)
+- [ ] `probe`: ServerHello / HelloRetryRequest / alert parser (incl. SSLv3)
+- [ ] `model`: cipher suite registry (IANA IDs, names, kx/auth/enc/mac properties, weakness classification)
+- [ ] `probe`: protocol version enumeration: SSLv3, TLS 1.0, 1.1, 1.2, 1.3
+- [ ] `probe`: cipher suite enumeration per version (iterative removal of the accepted suite), server preference detection
+- [ ] `probe`: supported groups enumeration (incl. `X25519MLKEM768`, finite-field DHE groups and DH parameter size)
+- [ ] `probe`: signature algorithm enumeration
+- [ ] `probe`: secure renegotiation and TLS compression detection
+- [ ] `engine`: bounded parallelism and per-probe timeout so a full scan stays fast and polite
+- [ ] `testkit` raw-socket servers replaying canned ServerHellos for unit tests; test against local legacy servers (OpenSSL with legacy config in a container)
 
 Demo: `tls-check --full tls-v1-0.badssl.com:1010`, `rc4.badssl.com`, `3des.badssl.com` list the expected versions/ciphers.
 
 ## M8 – Full mode: assessment and grade
 
-- [ ] Config-derived risk findings: POODLE, BEAST, SWEET32, FREAK, Logjam, CRIME, insecure renegotiation, no forward secrecy, no TLS 1.3
-- [ ] `--full` implies `--all-ips`; per-IP consistency findings
-- [ ] HSTS: single `HEAD /` for HTTP targets (ALPN or HTTPS port), parse `max-age`, `includeSubDomains`, `preload`
-- [ ] Grade calculation as documented in the README, with the reason for the cap shown
-- [ ] Grade in human and JSON output (full mode only)
+- [ ] `engine`: config-derived risk findings: POODLE, BEAST, SWEET32, FREAK, Logjam, CRIME, insecure renegotiation, no forward secrecy, no TLS 1.3
+- [ ] `engine`: `--full` implies `--all-ips`; per-IP consistency findings
+- [ ] `net` (request) + `engine` (finding): HSTS: single `HEAD /` for HTTP targets (ALPN or HTTPS port), parse `max-age`, `includeSubDomains`, `preload`
+- [ ] `engine`: grade calculation as documented in the README, with the reason for the cap shown
+- [ ] `cli`: grade in human and JSON output (full mode only)
 
 Demo: `tls-check --full example.com` shows a grade with explanation; a legacy fixture shows `C`/`F`.
 
 ## M9 – Release
 
 - [ ] Static builds: Linux musl x86_64/arm64 (aws-lc-rs cross-compilation verified), macOS arm64/x86_64
-- [ ] GitHub Actions release workflow on tag, checksums attached
+- [ ] GitHub Actions release workflow on tag, checksums attached; build steps via `just` recipes (e.g. `just build-release`, plus a `just dist <target>` recipe for cross targets)
 - [ ] Binary size and startup check; `--version` with commit hash
 - [ ] README review against actual behavior
 
@@ -136,10 +197,10 @@ Demo: download a release binary on a clean Linux box and run `tls-check --full e
 
 ## M10 – Later: active vulnerability probes
 
-- [ ] SSLv2 detection (SSLv2-format ClientHello) → DROWN risk
-- [ ] TLS_FALLBACK_SCSV support
-- [ ] Heartbleed (non-destructive heartbeat probe)
-- [ ] ROBOT (Bleichenbacher oracle check)
-- [ ] Ticketbleed, CCS injection
+- [ ] `probe`: SSLv2 detection (SSLv2-format ClientHello) → DROWN risk
+- [ ] `probe`: TLS_FALLBACK_SCSV support
+- [ ] `probe`: Heartbleed (non-destructive heartbeat probe)
+- [ ] `probe`: ROBOT (Bleichenbacher oracle check)
+- [ ] `probe`: Ticketbleed, CCS injection
 
 Demo: findings against known-vulnerable containerized servers.

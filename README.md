@@ -180,5 +180,20 @@ The grade starts at `A` and is capped by the worst finding:
 Pre-built static binaries for macOS (arm64, x86_64) and Linux (x86_64, arm64, musl) are available on the releases page. Or build from source:
 
 ```sh
-cargo install --path .
+cargo install --path crates/cli
 ```
+
+## Development
+
+All tasks run through [`just`](https://github.com/casey/just); CI uses the same recipes. Requires `cargo-deny` and `cargo-tarpaulin`.
+
+| Command | Description |
+|---|---|
+| `just build` | Debug build |
+| `just build-release` | Release build |
+| `just fmt` | Format code |
+| `just lint` | Clippy, warnings as errors |
+| `just deny` | License, advisory, ban and source checks |
+| `just test` | Run tests |
+| `just coverage` | Coverage via tarpaulin, fails below 90 % |
+| `just check` | Format check, lint, deny, test and coverage — run before pushing |
