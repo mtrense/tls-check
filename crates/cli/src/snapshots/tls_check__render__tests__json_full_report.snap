@@ -1,0 +1,124 @@
+---
+source: crates/cli/src/render.rs
+expression: render_json(&full_report())
+---
+{
+  "schema_version": 1,
+  "target": {
+    "host": {
+      "type": "name",
+      "value": "example.com"
+    },
+    "port": 443
+  },
+  "connection": {
+    "addresses": [
+      "2001:db8::1",
+      "192.0.2.1"
+    ],
+    "peer": "192.0.2.1:443",
+    "connect_time_ms": 12.4
+  },
+  "handshake": {
+    "version": {
+      "id": 771,
+      "name": "TLSv1.2"
+    },
+    "cipher_suite": {
+      "id": 49195,
+      "name": "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+    },
+    "key_exchange_group": {
+      "id": 29,
+      "name": "X25519"
+    },
+    "alpn": null,
+    "ocsp_stapled": true,
+    "sct_count": null,
+    "handshake_time_ms": 31.0
+  },
+  "chain": [
+    {
+      "status": "parsed",
+      "subject": "CN=example.com",
+      "subject_alt_names": [
+        {
+          "type": "dns",
+          "value": "example.com"
+        },
+        {
+          "type": "dns",
+          "value": "www.example.com"
+        }
+      ],
+      "issuer": "CN=Example CA",
+      "self_signed": false,
+      "serial": "04:a3",
+      "fingerprints": {
+        "sha256": "AB:CD:EF",
+        "sha1": "01:23"
+      },
+      "public_key": {
+        "algorithm": "EC",
+        "bits": 256,
+        "curve": "secp256r1"
+      },
+      "signature_algorithm": "ecdsa-with-SHA256",
+      "validity": {
+        "not_before": "2026-01-01T00:00:00Z",
+        "not_after": "2026-04-01T12:30:05Z"
+      }
+    },
+    {
+      "status": "parsed",
+      "subject": "CN=Example CA",
+      "subject_alt_names": [],
+      "issuer": "CN=Example Root",
+      "self_signed": false,
+      "serial": "04:a3",
+      "fingerprints": {
+        "sha256": "AB:CD:EF",
+        "sha1": "01:23"
+      },
+      "public_key": {
+        "algorithm": "EC",
+        "bits": 256,
+        "curve": "secp256r1"
+      },
+      "signature_algorithm": "ecdsa-with-SHA256",
+      "validity": {
+        "not_before": "2026-01-01T00:00:00Z",
+        "not_after": "2026-04-01T12:30:05Z"
+      }
+    }
+  ],
+  "trust": [
+    {
+      "store": "system",
+      "trusted": false,
+      "anchor": null,
+      "error": "no path to a trusted root"
+    },
+    {
+      "store": "mozilla",
+      "trusted": true,
+      "anchor": "CN=Example Root",
+      "error": null
+    }
+  ],
+  "findings": [
+    {
+      "id": "kx.no_pq",
+      "severity": "warn",
+      "title": "No post-quantum key exchange",
+      "detail": "Negotiated X25519 with TLSv1.2"
+    },
+    {
+      "id": "tcp.unreachable_address",
+      "severity": "info",
+      "title": "1 of 2 addresses unreachable",
+      "detail": null
+    }
+  ],
+  "grade": null
+}

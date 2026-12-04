@@ -1,0 +1,73 @@
+---
+source: crates/cli/src/render.rs
+expression: render_json(&report_with_unparseable())
+---
+{
+  "schema_version": 1,
+  "target": {
+    "host": {
+      "type": "name",
+      "value": "example.com"
+    },
+    "port": 443
+  },
+  "connection": null,
+  "handshake": null,
+  "chain": [
+    {
+      "status": "parsed",
+      "subject": "CN=example.com",
+      "subject_alt_names": [],
+      "issuer": "CN=Example CA",
+      "self_signed": false,
+      "serial": "04:a3",
+      "fingerprints": {
+        "sha256": "AB:CD:EF",
+        "sha1": "01:23"
+      },
+      "public_key": {
+        "algorithm": "EC",
+        "bits": 256,
+        "curve": "secp256r1"
+      },
+      "signature_algorithm": "ecdsa-with-SHA256",
+      "validity": {
+        "not_before": "2026-01-01T00:00:00Z",
+        "not_after": "2026-04-01T12:30:05Z"
+      }
+    },
+    {
+      "status": "unparseable",
+      "error": "Parsing Error: junk",
+      "fingerprints": {
+        "sha256": "12:34",
+        "sha1": "56"
+      }
+    },
+    {
+      "status": "parsed",
+      "subject": "CN=Example Root",
+      "subject_alt_names": [],
+      "issuer": "CN=Example Root",
+      "self_signed": true,
+      "serial": "04:a3",
+      "fingerprints": {
+        "sha256": "AB:CD:EF",
+        "sha1": "01:23"
+      },
+      "public_key": {
+        "algorithm": "EC",
+        "bits": 256,
+        "curve": "secp256r1"
+      },
+      "signature_algorithm": "ecdsa-with-SHA256",
+      "validity": {
+        "not_before": "2026-01-01T00:00:00Z",
+        "not_after": "2026-04-01T12:30:05Z"
+      }
+    }
+  ],
+  "trust": [],
+  "findings": [],
+  "grade": null
+}

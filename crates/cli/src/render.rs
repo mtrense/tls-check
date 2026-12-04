@@ -178,6 +178,7 @@ mod tests {
         AltName, Certificate, ChainEntry, CodePoint, Connection, Finding, FindingId, Fingerprints, Handshake,
         PublicKey, Severity, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
     };
+    use tls_check_net::DnsError;
 
     use super::*;
 
@@ -259,53 +260,13 @@ mod tests {
         report
     }
 
-    #[test]
-    fn sections_without_color() {
-        assert_eq!(
-            render(&full_report(), false),
-            "\
-Connection
-  Target       example.com:443
-  Addresses    2001:db8::1, 192.0.2.1
-  Connected    192.0.2.1:443 (12 ms)
-
-Handshake
-  Version      TLSv1.2
-  Cipher       TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-  Group        X25519
-  ALPN         -
-  OCSP         stapled
-  Time         31 ms
-
-Certificate
-  #0 Subject   CN=example.com
-     SANs      example.com, www.example.com
-     Issuer    CN=Example CA
-     Serial    04:a3
-     Valid     2026-01-01 00:00:00 UTC to 2026-04-01 12:30:05 UTC
-     Key       EC secp256r1 (256 bit)
-     Signature ecdsa-with-SHA256
-     SHA-256   AB:CD:EF
-  #1 Subject   CN=Example CA
-     Issuer    CN=Example Root
-     Serial    04:a3
-     Valid     2026-01-01 00:00:00 UTC to 2026-04-01 12:30:05 UTC
-     Key       EC secp256r1 (256 bit)
-     Signature ecdsa-with-SHA256
-     SHA-256   AB:CD:EF
-  Trust        system store: not trusted (no path to a trusted root)
-               Mozilla roots: trusted (CN=Example Root)
-
-Findings
-  WARN  No post-quantum key exchange (kx.no_pq)
-        Negotiated X25519 with TLSv1.2
-  INFO  1 of 2 addresses unreachable (tcp.unreachable_address)
-"
-        );
+    fn render_json(report: &Report) -> String {
+        let mut out = Vec::new();
+        json(report, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
     }
 
-    #[test]
-    fn minimal_report_omits_empty_sections() {
+    fn minimal_report() -> Report {
         let mut report = Report::new("192.0.2.1:8443".parse().unwrap());
         report.handshake = Some(Handshake {
             version: CodePoint::new(0x0304, "TLSv1.3"),
@@ -316,24 +277,65 @@ Findings
             sct_count: None,
             handshake_time: Duration::ZERO,
         });
-        assert_eq!(
-            render(&report, false),
-            "\
-Connection
-  Target       192.0.2.1:8443
+        report
+    }
 
-Handshake
-  Version      TLSv1.3
-  Cipher       TLS_AES_256_GCM_SHA384
-  Group        -
-  ALPN         h2
-  OCSP         not stapled
-  Time         0 ms
+    fn report_with_unparseable() -> Report {
+        let mut report = Report::new("example.com".parse().unwrap());
+        report.chain = vec![
+            ChainEntry::Parsed(certificate("CN=example.com", "CN=Example CA", &[])),
+            ChainEntry::Unparseable(UnparseableCertificate {
+                error: "Parsing Error: junk".into(),
+                fingerprints: Fingerprints { sha256: "12:34".into(), sha1: "56".into() },
+            }),
+            ChainEntry::Parsed(certificate("CN=Example Root", "CN=Example Root", &[])),
+        ];
+        report
+    }
 
-Findings
-  No findings
-"
-        );
+    #[test]
+    fn human_full_report() {
+        insta::assert_snapshot!(render(&full_report(), false));
+    }
+
+    #[test]
+    fn human_minimal_report_omits_empty_sections() {
+        insta::assert_snapshot!(render(&minimal_report(), false));
+    }
+
+    #[test]
+    fn human_unparseable_certificate_keeps_its_index() {
+        insta::assert_snapshot!(render(&report_with_unparseable(), false));
+    }
+
+    #[test]
+    fn json_full_report() {
+        insta::assert_snapshot!(render_json(&full_report()));
+    }
+
+    #[test]
+    fn json_minimal_report() {
+        insta::assert_snapshot!(render_json(&minimal_report()));
+    }
+
+    #[test]
+    fn json_unparseable_certificate() {
+        insta::assert_snapshot!(render_json(&report_with_unparseable()));
+    }
+
+    #[test]
+    fn json_output_ignores_color_and_ends_with_newline() {
+        let out = render_json(&full_report());
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(out.ends_with("}\n"), "{out:?}");
+    }
+
+    #[test]
+    fn json_check_error() {
+        let mut out = Vec::new();
+        let error = CheckError::Dns(DnsError::NxDomain { name: "nope.example".into() });
+        json_error(&"nope.example:8443".parse().unwrap(), &error, &mut out).unwrap();
+        insta::assert_snapshot!(String::from_utf8(out).unwrap());
     }
 
     #[test]
@@ -345,29 +347,11 @@ Findings
     }
 
     #[test]
-    fn unparseable_certificate_keeps_its_index() {
-        let mut report = Report::new("example.com".parse().unwrap());
-        report.chain = vec![
-            ChainEntry::Parsed(certificate("CN=example.com", "CN=Example CA", &[])),
-            ChainEntry::Unparseable(UnparseableCertificate {
-                error: "Parsing Error: junk".into(),
-                fingerprints: Fingerprints { sha256: "12:34".into(), sha1: "56".into() },
-            }),
-            ChainEntry::Parsed(certificate("CN=Example Root", "CN=Example Root", &[])),
-        ];
-        let out = render(&report, false);
-        assert!(
-            out.contains(
-                "     SHA-256   AB:CD:EF\n  #1           (unparseable: Parsing Error: junk)\n     SHA-256   12:34\n  \
-                 #2 Subject   CN=Example Root\n"
-            ),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn plain_output_has_no_escapes() {
-        assert!(!render(&full_report(), false).contains('\x1b'));
+    fn plain_output_has_no_escapes_and_ends_with_newline() {
+        let out = render(&full_report(), false);
+        assert!(!out.contains('\x1b'), "{out:?}");
+        // snapshots ignore trailing newlines
+        assert!(out.ends_with("(tcp.unreachable_address)\n"), "{out:?}");
     }
 
     #[test]

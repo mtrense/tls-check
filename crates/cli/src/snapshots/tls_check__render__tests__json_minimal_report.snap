@@ -1,0 +1,34 @@
+---
+source: crates/cli/src/render.rs
+expression: render_json(&minimal_report())
+---
+{
+  "schema_version": 1,
+  "target": {
+    "host": {
+      "type": "ip",
+      "value": "192.0.2.1"
+    },
+    "port": 8443
+  },
+  "connection": null,
+  "handshake": {
+    "version": {
+      "id": 772,
+      "name": "TLSv1.3"
+    },
+    "cipher_suite": {
+      "id": 4866,
+      "name": "TLS_AES_256_GCM_SHA384"
+    },
+    "key_exchange_group": null,
+    "alpn": "h2",
+    "ocsp_stapled": false,
+    "sct_count": null,
+    "handshake_time_ms": 0.0
+  },
+  "chain": [],
+  "trust": [],
+  "findings": [],
+  "grade": null
+}

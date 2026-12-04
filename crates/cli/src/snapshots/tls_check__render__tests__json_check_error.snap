@@ -1,0 +1,18 @@
+---
+source: crates/cli/src/render.rs
+expression: "String::from_utf8(out).unwrap()"
+---
+{
+  "schema_version": 1,
+  "target": {
+    "host": {
+      "type": "name",
+      "value": "nope.example"
+    },
+    "port": 8443
+  },
+  "error": {
+    "kind": "dns",
+    "message": "DNS: 'nope.example' does not exist (NXDOMAIN)"
+  }
+}

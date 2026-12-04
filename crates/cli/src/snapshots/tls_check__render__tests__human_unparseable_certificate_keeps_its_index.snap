@@ -1,0 +1,27 @@
+---
+source: crates/cli/src/render.rs
+expression: "render(&report_with_unparseable(), false)"
+---
+Connection
+  Target       example.com:443
+
+Certificate
+  #0 Subject   CN=example.com
+     Issuer    CN=Example CA
+     Serial    04:a3
+     Valid     2026-01-01 00:00:00 UTC to 2026-04-01 12:30:05 UTC
+     Key       EC secp256r1 (256 bit)
+     Signature ecdsa-with-SHA256
+     SHA-256   AB:CD:EF
+  #1           (unparseable: Parsing Error: junk)
+     SHA-256   12:34
+  #2 Subject   CN=Example Root
+     Issuer    CN=Example Root
+     Serial    04:a3
+     Valid     2026-01-01 00:00:00 UTC to 2026-04-01 12:30:05 UTC
+     Key       EC secp256r1 (256 bit)
+     Signature ecdsa-with-SHA256
+     SHA-256   AB:CD:EF
+
+Findings
+  No findings

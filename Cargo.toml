@@ -40,6 +40,8 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["aws-
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
 rustls-native-certs = "0.8"
+# snapshot tests (cli rendering)
+insta = "1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 
 [workspace.lints.rust]
