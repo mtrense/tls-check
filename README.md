@@ -1,0 +1,184 @@
+# tls-check
+
+A small, self-contained, single-binary tool to inspect the TLS setup of live systems. Think `openssl s_client`, but with readable output, opinionated risk assessment and sensible defaults.
+
+```sh
+tls-check example.com
+tls-check --full mail.example.com:587
+tls-check --json --offline 10.0.0.5:8443 --sni internal.example.com
+```
+
+## What it tells you
+
+`tls-check` connects to the target, performs a TLS handshake and reports everything worth knowing about the connection and certificate — highlighting every risk or problem with a severity level.
+
+### Quick mode (default)
+
+One handshake against one IP address:
+
+- **Connection** – resolved addresses (A/AAAA), the IP actually used, TCP connect and handshake timing, STARTTLS protocol (if any)
+- **Handshake** – negotiated TLS version, cipher suite, key exchange group (incl. post-quantum hybrid `X25519MLKEM768`), ALPN protocol, stapled OCSP response, SCTs
+- **Certificate chain** – subject, SANs, issuer, serial, SHA-256 fingerprints, key type and size, signature algorithm, validity period and remaining lifetime, hostname match, chain order, missing intermediates, self-signed certificates
+- **Trust** – validated against both the operating system's trust store and the bundled Mozilla root set; any disagreement between the two is reported
+
+### Full mode (`--full`)
+
+Everything from quick mode, plus:
+
+- **Protocol versions** – which of SSLv3, TLS 1.0, 1.1, 1.2 and 1.3 the server accepts
+- **Cipher suites** – full enumeration per protocol version, server preference order, forward secrecy, weak/insecure suites (NULL, EXPORT, RC4, 3DES, …)
+- **Key exchange groups** and **signature algorithms** the server supports
+- **Legacy risks derived from configuration** – POODLE (SSLv3), BEAST (CBC in TLS 1.0), SWEET32 (64-bit block ciphers), FREAK/Logjam (export/weak DH), CRIME (TLS compression), insecure renegotiation
+- **All IP addresses** – every resolved address is checked and inconsistencies (different certificates or configurations behind one name) are reported
+- **HSTS** – for HTTP targets, one `HEAD` request evaluates the `Strict-Transport-Security` header
+- **Grade** – an overall letter grade (A+ … F), only shown in full mode since quick mode cannot see legacy protocol support
+
+Legacy protocols and ciphers are detected by a built-in raw handshake prober, so no OpenSSL installation is needed and nothing is ever downgraded on your machine.
+
+### Online mode (default) vs. `--offline`
+
+The target host is always contacted. `--offline` guarantees that **no other** host is contacted (apart from the DNS resolver needed to find the target). Online mode additionally performs third-party lookups:
+
+| Check | Online | Offline |
+|---|---|---|
+| Revocation | OCSP query to the responder, CRL download as fallback | stapled OCSP response only |
+| Missing intermediates | fetched via AIA (`caIssuers`) to complete the chain | reported as missing |
+| Certificate Transparency | SCTs counted and checked against the known log list | SCTs counted |
+| CAA records | DNS lookup, checked against the actual issuer | skipped |
+| DANE / TLSA | DNS lookup, checked against the presented chain | skipped |
+
+## Usage
+
+```
+tls-check [<options>] <hostname>[:<port>]
+```
+
+The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1]:443`.
+
+### Options
+
+| Option | Description |
+|---|---|
+| `--quick` | One handshake, one IP (default) |
+| `--full` | Full enumeration of versions, ciphers, groups; all IPs; HSTS; grade |
+| `--online` | Allow third-party lookups: OCSP, CRL, AIA, CT, CAA, DANE (default) |
+| `--offline` | Only contact the target host |
+| `--json` | Machine-readable JSON output instead of human-readable text |
+| `--all-ips` | Check all resolved IPs (implied by `--full`) |
+| `-4` / `-6` | Only use IPv4 / IPv6 addresses |
+| `--ip <addr>` | Connect to this IP instead of resolving the hostname (hostname is still used for SNI and validation) |
+| `--sni <name>` | Send this server name instead of the hostname |
+| `--no-sni` | Do not send SNI (useful to see the default certificate) |
+| `--starttls <proto>` | Upgrade via STARTTLS: `smtp`, `imap`, `pop3`, `ftp`, `xmpp`, `ldap`, `postgres` |
+| `--no-starttls` | Force direct TLS even on well-known STARTTLS ports |
+| `--alpn <list>` | Comma-separated ALPN protocols to offer (default `h2,http/1.1` for HTTPS ports) |
+| `--client-cert <pem>` | Client certificate (chain) for mutual TLS |
+| `--client-key <pem>` | Private key for `--client-cert` |
+| `--ca-file <pem>` | Validate against these roots only, instead of the system and Mozilla stores |
+| `--timeout <dur>` | Connect/handshake timeout, e.g. `5s`, `500ms` (default `10s`) |
+| `--warn-days <n>` | Warn when the certificate expires in fewer than `n` days (overrides the relative default) |
+| `--crit-days <n>` | Critical when the certificate expires in fewer than `n` days (default `3`) |
+| `--no-color` | Disable colored output (also honors `NO_COLOR` and is automatic when not a terminal) |
+
+### STARTTLS
+
+STARTTLS is selected automatically for well-known ports and can always be overridden with `--starttls <proto>` or `--no-starttls`:
+
+| Port | Protocol |
+|---|---|
+| 21 | `ftp` |
+| 25, 587 | `smtp` |
+| 110 | `pop3` |
+| 143 | `imap` |
+| 389 | `ldap` |
+| 5222 | `xmpp` |
+| 5432 | `postgres` |
+
+Ports with implicit TLS (443, 465, 993, 995, 636, …) use direct TLS.
+
+### Examples
+
+```sh
+# Is my web server OK?
+tls-check example.com
+
+# Thorough audit including legacy protocols, all IPs, HSTS and a grade
+tls-check --full example.com
+
+# Mail server submission port (STARTTLS detected automatically)
+tls-check mail.example.com:587
+
+# Test one specific backend behind a load balancer
+tls-check --ip 192.0.2.10 example.com
+
+# What does the server present without SNI?
+tls-check --no-sni 192.0.2.10
+
+# mTLS endpoint with a private CA, no third-party lookups
+tls-check --offline --ca-file ca.pem --client-cert me.pem --client-key me.key api.internal:8443
+
+# Monitoring / CI
+tls-check --json example.com | jq '.findings[] | select(.severity != "ok")'
+```
+
+## Findings and severities
+
+Every check produces a finding with one of four severities:
+
+| Severity | Meaning |
+|---|---|
+| `OK` | Check passed |
+| `INFO` | Noteworthy, no risk |
+| `WARN` | Weakness or upcoming problem that should be fixed |
+| `CRIT` | Broken or insecure — clients will fail or are at risk |
+
+Examples of findings:
+
+| Finding | Severity |
+|---|---|
+| Certificate expired, not yet valid, hostname mismatch, untrusted chain | `CRIT` |
+| Certificate revoked | `CRIT` |
+| Certificate expires in fewer than 3 days | `CRIT` |
+| Less than ⅓ of the certificate's total lifetime remaining | `WARN` |
+| SSLv3 enabled, NULL/EXPORT/anonymous/RC4 cipher suites | `CRIT` |
+| TLS 1.0 / 1.1 enabled, 3DES or other 64-bit block ciphers, cipher suites without forward secrecy | `WARN` |
+| TLS 1.3 not supported | `WARN` |
+| No post-quantum hybrid key exchange (`X25519MLKEM768`) | `WARN` |
+| RSA key < 2048 bit, SHA-1 signature on a non-root certificate | `CRIT` |
+| Missing intermediate certificate, wrong chain order | `WARN` |
+| Trusted by the system store but not by Mozilla (or vice versa) | `WARN` |
+| CAA record does not permit the actual issuer | `WARN` |
+| DANE/TLSA record does not match | `CRIT` |
+| No HSTS header or `max-age` below 6 months (full mode, HTTP only) | `WARN` |
+| No stapled OCSP response, no SCTs | `INFO` |
+
+## Grade (full mode only)
+
+The grade starts at `A` and is capped by the worst finding:
+
+| Grade | Condition |
+|---|---|
+| `A+` | No `WARN`/`CRIT` findings and HSTS with `max-age` ≥ 6 months |
+| `A` | No `WARN`/`CRIT` findings |
+| `A-` | Only "modern best practice" warnings: no TLS 1.3, no post-quantum key exchange, short HSTS |
+| `B` | Weak but not broken: cipher suites without forward secrecy, 64-bit block ciphers, chain problems |
+| `C` | TLS 1.0 or 1.1 enabled |
+| `F` | Any `CRIT` finding |
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Only `OK`/`INFO` findings |
+| `1` | At least one `WARN` finding |
+| `2` | At least one `CRIT` finding |
+| `3` | The check could not be performed (DNS failure, connection refused, timeout, handshake failure) |
+| `4` | Invalid usage |
+
+## Installation
+
+Pre-built static binaries for macOS (arm64, x86_64) and Linux (x86_64, arm64, musl) are available on the releases page. Or build from source:
+
+```sh
+cargo install --path .
+```
