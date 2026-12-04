@@ -76,6 +76,7 @@ where
             (None, true) => Sni::None,
             (None, false) => Sni::Target,
         },
+        ip: args.ip,
     };
     match check(&args.target, &options) {
         Ok(report) => {
@@ -210,6 +211,7 @@ mod tests {
                 assert_eq!(options.expiry, ExpiryThresholds::default());
                 assert_eq!(options.ca_file, None);
                 assert_eq!(options.sni, Sni::Target);
+                assert_eq!(options.ip, None);
                 Ok(report_with(&[]))
             });
         assert_eq!(exit, Exit::Ok);
@@ -247,6 +249,21 @@ mod tests {
                 Ok(report_with(&[]))
             });
             assert_eq!(exit, Exit::Ok, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn passes_ip_to_the_check() {
+        for (args, expected) in [
+            (&["--ip", "192.0.2.10", "example.com"][..], "192.0.2.10"),
+            (&["--ip", "2001:db8::10", "--sni", "a.example", "example.com"], "2001:db8::10"),
+        ] {
+            let (exit, _, err) = check_capture(args, |target, options| {
+                assert_eq!(*target, "example.com".parse().unwrap());
+                assert_eq!(options.ip, Some(expected.parse().unwrap()));
+                Ok(report_with(&[]))
+            });
+            assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "{args:?}");
         }
     }
 

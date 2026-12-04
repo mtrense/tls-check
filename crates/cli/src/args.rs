@@ -156,7 +156,6 @@ impl Args {
             (self.all_ips, "--all-ips"),
             (self.ipv4, "-4"),
             (self.ipv6, "-6"),
-            (self.ip.is_some(), "--ip"),
             (self.starttls.is_some(), "--starttls"),
             (self.no_starttls, "--no-starttls"),
             (self.alpn.is_some(), "--alpn"),
@@ -339,6 +338,7 @@ mod tests {
             &["--json", "x"],
             &["--sni", "a", "x"],
             &["--no-sni", "x"],
+            &["--ip", "192.0.2.1", "x"],
         ] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), None, "{args:?}");
         }
@@ -347,7 +347,6 @@ mod tests {
             (&["--all-ips", "x"], "--all-ips"),
             (&["-4", "x"], "-4"),
             (&["-6", "x"], "-6"),
-            (&["--ip", "192.0.2.1", "x"], "--ip"),
             (&["--starttls", "smtp", "x"], "--starttls"),
             (&["--no-starttls", "x"], "--no-starttls"),
             (&["--alpn", "h2", "x"], "--alpn"),

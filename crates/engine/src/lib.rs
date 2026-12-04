@@ -18,7 +18,8 @@ use tls_check_cert::TrustStores;
 pub use tls_check_cert::{ExpiryThresholds, TrustStoreError};
 use tls_check_model::{CodePoint, Connection, ErrorKind, Handshake, Host, Report, Target};
 use tls_check_net::{
-    self as net, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated, SystemResolver,
+    self as net, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated, Resolution,
+    SystemResolver,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -34,6 +35,9 @@ pub struct Options {
     pub ca_file: Option<PathBuf>,
     /// `--sni` / `--no-sni`.
     pub sni: Sni,
+    /// `--ip`: connect to this address instead of resolving the target; the target's hostname (or `--sni`)
+    /// is still used for SNI and verification.
+    pub ip: Option<IpAddr>,
 }
 
 /// Server name indication sent in the handshake.
@@ -123,16 +127,15 @@ pub fn quick_blocking(target: &Target, options: &Options) -> Result<Report, Chec
     runtime.block_on(quick(target, options))
 }
 
-/// Quick run: load the trust stores, resolve the host, connect to the first reachable address, perform one
-/// handshake and judge the certificate chain.
+/// Quick run: load the trust stores, resolve the host (unless pinned by `--ip`), connect to the first
+/// reachable address, perform one handshake and judge the certificate chain.
 ///
 /// # Errors
 ///
 /// [`CheckError`] if `--ca-file` cannot be used, or resolution, connection or handshake fails.
 pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckError> {
     let stores = TrustStores::load(options.ca_file.as_deref())?;
-    let resolver = SystemResolver::new()?;
-    quick_with(&resolver, &Tcp, target, options, &stores, OffsetDateTime::now_utc()).await
+    quick_with(SystemResolver::new, &Tcp, target, options, &stores, OffsetDateTime::now_utc()).await
 }
 
 /// Opens the transport to the target; [`Tcp`] in production, fakes in tests.
@@ -162,15 +165,20 @@ impl Connector for Tcp {
     }
 }
 
-async fn quick_with<C: Connector>(
-    lookup: &impl Lookup,
+/// `make_lookup` is only called when a name has to be resolved, so IP targets and `--ip` work without a
+/// usable resolver configuration.
+async fn quick_with<C: Connector, L: Lookup>(
+    make_lookup: impl FnOnce() -> Result<L, DnsError>,
     connector: &C,
     target: &Target,
     options: &Options,
     stores: &TrustStores,
     now: OffsetDateTime,
 ) -> Result<Report, CheckError> {
-    let resolution = net::resolve(lookup, &target.host).await?;
+    let resolution = match (options.ip, &target.host) {
+        (Some(ip), _) | (None, &Host::Ip(ip)) => Resolution { addresses: vec![ip], partial_failure: None },
+        (None, host @ Host::Name(_)) => net::resolve(&make_lookup()?, host).await?,
+    };
     let connected = connector.connect(&resolution.addresses, target.port, options.timeout).await?;
     let connection_findings = connected.findings();
     let connection = Connection {
@@ -257,7 +265,13 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     fn options() -> Options {
-        Options { timeout: TIMEOUT, expiry: ExpiryThresholds::default(), ca_file: None, sni: Sni::Target }
+        Options {
+            timeout: TIMEOUT,
+            expiry: ExpiryThresholds::default(),
+            ca_file: None,
+            sni: Sni::Target,
+            ip: None,
+        }
     }
 
     fn no_stores() -> TrustStores {
@@ -364,7 +378,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
         let target: Target = "example.com".parse().unwrap();
 
-        let report = quick_with(&dns, &connector, &target, &options(), &stores, now()).await.unwrap();
+        let report = quick_with(|| Ok(dns), &connector, &target, &options(), &stores, now()).await.unwrap();
 
         assert_eq!(connector.asked(), (vec!["192.0.2.1".parse().unwrap()], 443, TIMEOUT));
         assert_eq!(report.target, target);
@@ -400,7 +414,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -423,7 +437,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -445,7 +459,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -467,7 +481,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -490,7 +504,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -519,7 +533,7 @@ mod tests {
         let now = time::macros::datetime!(4095-12-01 00:00 UTC);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options,
@@ -542,7 +556,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.9"),
+            || Ok(dns_v4("192.0.2.9")),
             &connector,
             &"192.0.2.1".parse().unwrap(),
             &options(),
@@ -562,10 +576,16 @@ mod tests {
         let (client, server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
         let options = Options { sni, ..options() };
-        let report =
-            quick_with(&dns_v4("192.0.2.1"), &connector, &target.parse().unwrap(), &options, &stores, now())
-                .await
-                .unwrap();
+        let report = quick_with(
+            || Ok(dns_v4("192.0.2.1")),
+            &connector,
+            &target.parse().unwrap(),
+            &options,
+            &stores,
+            now(),
+        )
+        .await
+        .unwrap();
         (report, server.await.unwrap().unwrap().sni)
     }
 
@@ -616,7 +636,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -641,7 +661,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -671,7 +691,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.2:8443", &["192.0.2.1:8443"]);
         let target: Target = "example.com:8443".parse().unwrap();
 
-        let report = quick_with(&dns, &connector, &target, &options(), &stores, now()).await.unwrap();
+        let report = quick_with(|| Ok(dns), &connector, &target, &options(), &stores, now()).await.unwrap();
 
         assert_eq!(
             ids(&report),
@@ -698,8 +718,9 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
         let target = "example.com".parse().unwrap();
 
-        let report =
-            quick_with(&dns_v4("192.0.2.1"), &connector, &target, &options(), &stores, now()).await.unwrap();
+        let report = quick_with(|| Ok(dns_v4("192.0.2.1")), &connector, &target, &options(), &stores, now())
+            .await
+            .unwrap();
 
         assert_eq!(ids(&report), ["kx.no_pq", "tls.bad_signature", "cert.self_signed"]);
         assert_eq!(report.findings[1].severity, Severity::Crit);
@@ -715,7 +736,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -740,7 +761,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -762,7 +783,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -782,7 +803,7 @@ mod tests {
         let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
         let target = "example.com".parse().unwrap();
-        quick_with(&dns_v4("192.0.2.1"), &connector, &target, &options(), stores, now()).await.unwrap()
+        quick_with(|| Ok(dns_v4("192.0.2.1")), &connector, &target, &options(), stores, now()).await.unwrap()
     }
 
     #[tokio::test]
@@ -858,14 +879,114 @@ mod tests {
         let identity = testkit::self_signed(&["192.0.2.9"]);
         let stores = trusting(&identity);
         let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
-        let dns = FakeDns { v4: Err(LookupError::NxDomain), v6: Err(LookupError::NxDomain) };
         let connector = FakeConnector::connected(client, "192.0.2.9:443", &[]);
 
-        let report = quick_with(&dns, &connector, &"192.0.2.9".parse().unwrap(), &options(), &stores, now())
-            .await
-            .unwrap();
+        let report =
+            quick_with(no_resolver, &connector, &"192.0.2.9".parse().unwrap(), &options(), &stores, now())
+                .await
+                .unwrap();
 
         assert_eq!(report.connection.unwrap().addresses, ["192.0.2.9".parse::<IpAddr>().unwrap()]);
+    }
+
+    /// Resolver factory for runs that must not resolve anything (not even create a resolver).
+    fn no_resolver() -> Result<FakeDns, DnsError> {
+        panic!("no resolver must be created")
+    }
+
+    #[tokio::test]
+    async fn pinned_ip_replaces_resolution_and_keeps_the_hostname() {
+        let identity = testkit::with_intermediate(&["example.com"]);
+        let stores = trusting(&identity);
+        let (client, server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.7:8443", &[]);
+        let options = Options { ip: Some("192.0.2.7".parse().unwrap()), ..options() };
+        let target: Target = "example.com:8443".parse().unwrap();
+
+        let report = quick_with(no_resolver, &connector, &target, &options, &stores, now()).await.unwrap();
+
+        let pinned: IpAddr = "192.0.2.7".parse().unwrap();
+        assert_eq!(connector.asked(), (vec![pinned], 8443, TIMEOUT));
+        assert_eq!(report.target, target);
+        assert_eq!(report.connection.unwrap().addresses, [pinned]);
+        assert_eq!(report.handshake.unwrap().sni.as_deref(), Some("example.com"));
+        assert_eq!(server.await.unwrap().unwrap().sni.as_deref(), Some("example.com"));
+        // Verified against the hostname: the certificate matches, nothing to report.
+        assert_eq!(report.findings, []);
+    }
+
+    #[tokio::test]
+    async fn pinned_ip_verifies_the_hostname_not_the_ip() {
+        let identity = testkit::with_intermediate(&["other.example"]);
+        let stores = trusting(&identity);
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.7:443", &[]);
+        let options = Options { ip: Some("192.0.2.7".parse().unwrap()), ..options() };
+
+        let report =
+            quick_with(no_resolver, &connector, &"example.com".parse().unwrap(), &options, &stores, now())
+                .await
+                .unwrap();
+
+        assert_eq!(ids(&report), ["cert.hostname_mismatch"]);
+        assert!(report.findings[0].title.contains("example.com"), "{}", report.findings[0].title);
+    }
+
+    #[tokio::test]
+    async fn pinned_ip_with_custom_sni_sends_and_verifies_the_sni() {
+        let identity = testkit::with_intermediate(&["internal.example"]);
+        let stores = trusting(&identity);
+        let (client, server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "[2001:db8::7]:443", &[]);
+        let options = Options {
+            ip: Some("2001:db8::7".parse().unwrap()),
+            sni: Sni::Name("internal.example".into()),
+            ..options()
+        };
+
+        let report =
+            quick_with(no_resolver, &connector, &"example.com".parse().unwrap(), &options, &stores, now())
+                .await
+                .unwrap();
+
+        assert_eq!(connector.asked().0, ["2001:db8::7".parse::<IpAddr>().unwrap()]);
+        assert_eq!(server.await.unwrap().unwrap().sni.as_deref(), Some("internal.example"));
+        assert_eq!(report.findings, []);
+    }
+
+    #[tokio::test]
+    async fn pinned_ip_overrides_an_ip_target() {
+        let identity = testkit::self_signed(&["192.0.2.9"]);
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.7:443", &[]);
+        let options = Options { ip: Some("192.0.2.7".parse().unwrap()), ..options() };
+
+        let report =
+            quick_with(no_resolver, &connector, &"192.0.2.9".parse().unwrap(), &options, &no_stores(), now())
+                .await
+                .unwrap();
+
+        assert_eq!(connector.asked().0, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+        assert!(!ids(&report).contains(&"cert.hostname_mismatch"), "{:?}", ids(&report));
+    }
+
+    #[tokio::test]
+    async fn resolver_creation_failure_aborts_name_targets() {
+        let connector = FakeConnector::new(Err(ConnectError::NoAddresses));
+
+        let err = quick_with(
+            || Err::<FakeDns, _>(DnsError::Config("no config".into())),
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options(),
+            &no_stores(),
+            now(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, CheckError::Dns(DnsError::Config(_))), "{err:?}");
+        assert!(connector.asked.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -873,10 +994,16 @@ mod tests {
         let dns = FakeDns { v4: Err(LookupError::NxDomain), v6: Err(LookupError::NxDomain) };
         let connector = FakeConnector::new(Err(ConnectError::NoAddresses));
 
-        let err =
-            quick_with(&dns, &connector, &"nope.example".parse().unwrap(), &options(), &no_stores(), now())
-                .await
-                .unwrap_err();
+        let err = quick_with(
+            || Ok(dns),
+            &connector,
+            &"nope.example".parse().unwrap(),
+            &options(),
+            &no_stores(),
+            now(),
+        )
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, CheckError::Dns(DnsError::NxDomain { .. })), "{err:?}");
         assert_eq!(err.to_string(), "DNS: 'nope.example' does not exist (NXDOMAIN)");
@@ -890,7 +1017,7 @@ mod tests {
         let connector = FakeConnector::new(Err(ConnectError::AllFailed(vec![failed])));
 
         let err = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),
@@ -910,7 +1037,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let err = quick_with(
-            &dns_v4("192.0.2.1"),
+            || Ok(dns_v4("192.0.2.1")),
             &connector,
             &"example.com".parse().unwrap(),
             &options(),

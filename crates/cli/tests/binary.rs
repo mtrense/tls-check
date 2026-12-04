@@ -78,6 +78,30 @@ fn clean_server_exits_0() {
 }
 
 #[test]
+fn pinned_ip_connects_without_resolving_and_verifies_the_hostname() {
+    // `.invalid` never resolves (RFC 6761), so the check only succeeds if `--ip` replaces resolution.
+    let identity = testkit::with_intermediate(&["pinned.invalid"]);
+    let ca_file = testkit::temp_file("pinned.pem", testkit::pem(identity.root.as_ref().unwrap()).as_bytes());
+    let port = testkit::serve_loopback(testkit::server_config(identity, &[&TLS13]));
+    let target = format!("pinned.invalid:{port}");
+
+    let out = tls_check(&[
+        "--no-color",
+        "--ip",
+        "127.0.0.1",
+        "--ca-file",
+        ca_file.to_str().expect("UTF-8 temp path"),
+        &target,
+    ]);
+
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    let text = stdout(&out);
+    assert!(text.contains(&format!("127.0.0.1:{port}")), "{text}");
+    assert!(text.contains("SNI          pinned.invalid"), "{text}");
+    assert!(text.ends_with("Findings\n  No findings\n"), "{text}");
+}
+
+#[test]
 fn json_report_on_stdout() {
     let pki = testkit::Pki::new(&["127.0.0.1"]);
     let identity = pki.identity(&[&pki.leaf, &pki.intermediate, &pki.root]);
