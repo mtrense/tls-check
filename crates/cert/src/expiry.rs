@@ -1,7 +1,9 @@
-//! Validity period rules for the leaf certificate: expired, not yet valid, expiring soon.
+//! Validity period rules: leaf expired, not yet valid, expiring soon; other certificates sent out of validity.
 
 use time::{Duration, OffsetDateTime, UtcOffset};
 use tls_check_model::{Certificate, Finding, Severity};
+
+use crate::ParsedChain;
 
 /// Default absolute `CRIT` threshold; shortened to ⅙ of the lifetime for short-lived certificates.
 const DEFAULT_CRIT: Duration = Duration::days(3);
@@ -74,6 +76,40 @@ pub fn check_expiry(
         Finding::new("cert.expires_soon", severity, format!("Certificate expires in {}", span(remaining)))
             .with_detail(format!("Expires {}, {reason}", utc(validity.not_after))),
     )
+}
+
+/// Validity findings for the certificates sent after the leaf (intermediates and roots), at `now`:
+/// `cert.intermediate_expired` / `cert.intermediate_not_yet_valid` (`CRIT`) per certificate outside its
+/// validity period, even if a valid path exists without it. Titles name the role (`Root` for self-signed
+/// certificates, else `Intermediate`); the leaf is judged by [`check_expiry`]. Without a parsed leaf, every
+/// parsed certificate counts as sent after the leaf.
+pub fn check_chain_validity(chain: &ParsedChain, now: OffsetDateTime) -> Vec<Finding> {
+    let skip = usize::from(chain.leaf_parsed);
+    let mut findings = Vec::new();
+    for cert in chain.certificates.iter().skip(skip) {
+        let role = if cert.self_signed { "Root" } else { "Intermediate" };
+        let validity = cert.validity;
+        let (id, title) = if now > validity.not_after {
+            (
+                "cert.intermediate_expired",
+                format!("{role} certificate expired {} ago", span(now - validity.not_after)),
+            )
+        } else if now < validity.not_before {
+            (
+                "cert.intermediate_not_yet_valid",
+                format!("{role} certificate is not yet valid, starts in {}", span(validity.not_before - now)),
+            )
+        } else {
+            continue;
+        };
+        findings.push(Finding::new(id, Severity::Crit, title).with_detail(format!(
+            "Subject: {}; valid from {} to {}",
+            cert.subject,
+            utc(validity.not_before),
+            utc(validity.not_after)
+        )));
+    }
+    findings
 }
 
 fn fewer_than(days: u32) -> String {
@@ -283,5 +319,95 @@ mod tests {
             assert_eq!(finding.id, "cert.expires_soon");
             assert_eq!((finding.title.as_str(), finding.detail.as_deref()), (title, Some(detail)));
         }
+    }
+
+    fn chain_cert(
+        subject: &str,
+        issuer: &str,
+        not_before: OffsetDateTime,
+        not_after: OffsetDateTime,
+    ) -> Certificate {
+        let mut cert = leaf(days(1));
+        cert.subject = subject.to_owned();
+        cert.issuer = issuer.to_owned();
+        cert.self_signed = subject == issuer;
+        cert.validity = Validity { not_before, not_after };
+        cert
+    }
+
+    fn chain(certificates: Vec<Certificate>, leaf_parsed: bool) -> ParsedChain {
+        ParsedChain { certificates, findings: Vec::new(), leaf_parsed }
+    }
+
+    const NOW: OffsetDateTime = datetime!(2026-12-04 12:00 UTC);
+
+    #[test]
+    fn valid_chain_certificates_have_no_findings() {
+        let valid = |s: &str, i: &str| {
+            chain_cert(s, i, datetime!(2020-01-01 0:00 UTC), datetime!(2030-01-01 0:00 UTC))
+        };
+        let parsed = chain(
+            vec![valid("CN=leaf", "CN=int"), valid("CN=int", "CN=root"), valid("CN=root", "CN=root")],
+            true,
+        );
+        assert_eq!(check_chain_validity(&parsed, NOW), []);
+    }
+
+    #[test]
+    fn expired_and_not_yet_valid_chain_certificates_are_critical() {
+        let parsed = chain(
+            vec![
+                // The leaf is left to `check_expiry`.
+                chain_cert(
+                    "CN=leaf",
+                    "CN=int",
+                    datetime!(2020-01-01 0:00 UTC),
+                    datetime!(2021-01-01 0:00 UTC),
+                ),
+                chain_cert(
+                    "CN=int",
+                    "CN=root",
+                    datetime!(2020-01-01 0:00 UTC),
+                    datetime!(2026-11-24 12:00 UTC),
+                ),
+                chain_cert(
+                    "CN=root",
+                    "CN=root",
+                    datetime!(2026-12-06 12:00 UTC),
+                    datetime!(2040-01-01 0:00 UTC),
+                ),
+            ],
+            true,
+        );
+
+        let findings = check_chain_validity(&parsed, NOW);
+
+        let summary: Vec<_> =
+            findings.iter().map(|f| (f.id.as_str(), f.severity, f.title.as_str())).collect();
+        assert_eq!(
+            summary,
+            [
+                ("cert.intermediate_expired", Severity::Crit, "Intermediate certificate expired 10 days ago"),
+                (
+                    "cert.intermediate_not_yet_valid",
+                    Severity::Crit,
+                    "Root certificate is not yet valid, starts in 2 days"
+                ),
+            ]
+        );
+        assert_eq!(
+            findings[0].detail.as_deref(),
+            Some("Subject: CN=int; valid from 2020-01-01 00:00:00 UTC to 2026-11-24 12:00:00 UTC")
+        );
+    }
+
+    #[test]
+    fn without_a_parsed_leaf_every_certificate_is_judged() {
+        let expired =
+            chain_cert("CN=int", "CN=root", datetime!(2020-01-01 0:00 UTC), datetime!(2021-01-01 0:00 UTC));
+        assert_eq!(check_chain_validity(&chain(vec![expired.clone()], true), NOW), []);
+        let findings = check_chain_validity(&chain(vec![expired], false), NOW);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "cert.intermediate_expired");
     }
 }

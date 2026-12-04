@@ -27,6 +27,9 @@ pub struct Identity {
     pub key: PrivateKeyDer<'static>,
     /// OCSP response stapled by the server (any bytes; the client does not parse it).
     pub ocsp: Option<Vec<u8>>,
+    /// Root of the test PKI that issued the chain (not necessarily sent), for building trust stores;
+    /// `None` for self-signed leaves.
+    pub root: Option<CertificateDer<'static>>,
 }
 
 impl fmt::Debug for Identity {
@@ -54,7 +57,7 @@ fn ca_params(name: &str) -> CertificateParams {
 pub fn self_signed(names: &[&str]) -> Identity {
     let key = KeyPair::generate().unwrap();
     let cert = leaf_params(names).self_signed(&key).unwrap();
-    Identity { chain: vec![cert.der().clone()], key: pkcs8(&key), ocsp: None }
+    Identity { chain: vec![cert.der().clone()], key: pkcs8(&key), ocsp: None, root: None }
 }
 
 /// Leaf for `names` that expired on 2001-01-01, issued by an intermediate; the chain is
@@ -66,7 +69,12 @@ pub fn expired(names: &[&str]) -> Identity {
     params.not_after = rcgen::date_time_ymd(2001, 1, 1);
     let ca = Ca::new();
     let leaf = params.signed_by(&key, &ca.intermediate_issuer).unwrap();
-    Identity { chain: vec![leaf.der().clone(), ca.intermediate], key: pkcs8(&key), ocsp: None }
+    Identity {
+        chain: vec![leaf.der().clone(), ca.intermediate],
+        key: pkcs8(&key),
+        ocsp: None,
+        root: Some(ca.root),
+    }
 }
 
 /// Root and intermediate CA certificates of a test PKI.
@@ -78,12 +86,15 @@ struct Ca {
 
 impl Ca {
     fn new() -> Self {
+        Ca::with_intermediate_params(ca_params("Test Intermediate"))
+    }
+
+    fn with_intermediate_params(intermediate_params: CertificateParams) -> Self {
         let root_key = KeyPair::generate().unwrap();
         let root_params = ca_params("Test Root");
         let root = root_params.self_signed(&root_key).unwrap().der().clone();
         let root_issuer = Issuer::new(root_params, root_key);
         let intermediate_key = KeyPair::generate().unwrap();
-        let intermediate_params = ca_params("Test Intermediate");
         let intermediate =
             intermediate_params.signed_by(&intermediate_key, &root_issuer).unwrap().der().clone();
         Ca { root, intermediate, intermediate_issuer: Issuer::new(intermediate_params, intermediate_key) }
@@ -108,7 +119,18 @@ impl fmt::Debug for Pki {
 impl Pki {
     /// New PKI with a leaf for `names` (DNS names or IP literals).
     pub fn new(names: &[&str]) -> Self {
-        let ca = Ca::new();
+        Pki::from_ca(Ca::new(), names)
+    }
+
+    /// Like [`Pki::new`], but the intermediate expired on 2001-01-01 (the leaf keeps the default validity).
+    pub fn expired_intermediate(names: &[&str]) -> Self {
+        let mut params = ca_params("Test Intermediate");
+        params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        Pki::from_ca(Ca::with_intermediate_params(params), names)
+    }
+
+    fn from_ca(ca: Ca, names: &[&str]) -> Self {
         let leaf_key = KeyPair::generate().unwrap();
         let leaf = leaf_params(names).signed_by(&leaf_key, &ca.intermediate_issuer).unwrap().der().clone();
         Pki { root: ca.root, intermediate: ca.intermediate, leaf, leaf_key }
@@ -120,6 +142,7 @@ impl Pki {
             chain: chain.iter().map(|&cert| cert.clone()).collect(),
             key: pkcs8(&self.leaf_key),
             ocsp: None,
+            root: Some(self.root.clone()),
         }
     }
 }
@@ -134,7 +157,7 @@ pub fn with_intermediate(names: &[&str]) -> Identity {
 pub fn mismatched_key(names: &[&str]) -> Identity {
     let Identity { chain, .. } = self_signed(names);
     let other = KeyPair::generate().unwrap();
-    Identity { chain, key: pkcs8(&other), ocsp: None }
+    Identity { chain, key: pkcs8(&other), ocsp: None, root: None }
 }
 
 /// Leaf for `names` with a 1024-bit RSA key, issued by an intermediate (chain `[leaf, intermediate]`); the
@@ -144,7 +167,12 @@ pub fn small_rsa_key(names: &[&str]) -> Identity {
     let ca = Ca::new();
     let leaf = leaf_params(names).signed_by(&FakeRsa1024::new(), &ca.intermediate_issuer).unwrap();
     let other = KeyPair::generate().unwrap();
-    Identity { chain: vec![leaf.der().clone(), ca.intermediate], key: pkcs8(&other), ocsp: None }
+    Identity {
+        chain: vec![leaf.der().clone(), ca.intermediate],
+        key: pkcs8(&other),
+        ocsp: None,
+        root: Some(ca.root),
+    }
 }
 
 /// RSA public key with a 1024-bit modulus (no private key).
@@ -168,6 +196,35 @@ impl rcgen::PublicKeyData for FakeRsa1024 {
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
         &rcgen::PKCS_RSA_SHA256
     }
+}
+
+/// `der` as a PEM `CERTIFICATE` block.
+pub fn pem(der: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = Vec::new();
+    for chunk in der.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            encoded.push(if i <= chunk.len() { ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] } else { b'=' });
+        }
+    }
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in encoded.chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap());
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+/// Writes `content` to a fresh file `name` in a per-process directory under the system temp directory.
+pub fn temp_file(name: &str, content: &[u8]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("tls-check-testkit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, content).unwrap();
+    path
 }
 
 /// Serves `identity` without checking that key and certificate belong together.

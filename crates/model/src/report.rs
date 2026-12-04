@@ -210,6 +210,39 @@ pub struct Validity {
     pub not_after: OffsetDateTime,
 }
 
+/// A set of trust anchors the presented chain is validated against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrustStoreKind {
+    /// The operating system's trust store.
+    System,
+    /// The bundled Mozilla root set.
+    Mozilla,
+    /// The roots from `--ca-file` (replaces both others).
+    Custom,
+}
+
+impl fmt::Display for TrustStoreKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            TrustStoreKind::System => "system store",
+            TrustStoreKind::Mozilla => "Mozilla roots",
+            TrustStoreKind::Custom => "--ca-file",
+        })
+    }
+}
+
+/// Outcome of validating the presented chain against one trust store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustResult {
+    pub store: TrustStoreKind,
+    pub trusted: bool,
+    /// Subject of the trust anchor the validated path ends in (only when trusted).
+    pub anchor: Option<String>,
+    /// Why validation failed (only when not trusted).
+    pub error: Option<String>,
+}
+
 /// Complete result of a check run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
@@ -218,6 +251,8 @@ pub struct Report {
     pub handshake: Option<Handshake>,
     /// Presented chain in the order sent by the server (leaf first).
     pub chain: Vec<Certificate>,
+    /// One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).
+    pub trust: Vec<TrustResult>,
     pub findings: Vec<Finding>,
     /// Only set in full mode.
     pub grade: Option<Grade>,
@@ -231,6 +266,7 @@ impl Report {
             connection: None,
             handshake: None,
             chain: Vec::new(),
+            trust: Vec::new(),
             findings: Vec::new(),
             grade: None,
         }
@@ -250,6 +286,14 @@ mod tests {
         let mut report = Report::new("example.com".parse().unwrap());
         report.findings = severities.iter().map(|&s| Finding::new("test.id", s, "title")).collect();
         report
+    }
+
+    #[test]
+    fn trust_store_kind_display_and_json() {
+        let all = [TrustStoreKind::System, TrustStoreKind::Mozilla, TrustStoreKind::Custom];
+        let shown: Vec<_> = all.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["system store", "Mozilla roots", "--ca-file"]);
+        assert_eq!(serde_json::to_string(&all).unwrap(), r#"["system","mozilla","custom"]"#);
     }
 
     #[test]

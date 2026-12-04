@@ -136,7 +136,8 @@ Examples of findings:
 
 | Finding | Severity |
 |---|---|
-| Certificate expired, not yet valid, hostname mismatch, untrusted chain | `CRIT` |
+| Certificate expired, not yet valid, hostname mismatch, untrusted chain, expired or not yet valid intermediate certificate sent | `CRIT` |
+| Missing intermediate certificate (chain does not validate as sent) | `CRIT` |
 | Certificate revoked | `CRIT` |
 | Certificate expires in fewer than 3 days (⅙ of the lifetime if that is less, e.g. for 6-day certificates) | `CRIT` |
 | Less than ⅓ of the certificate's total lifetime remaining | `WARN` |
@@ -145,7 +146,7 @@ Examples of findings:
 | TLS 1.3 not supported | `WARN` |
 | No post-quantum hybrid key exchange (`X25519MLKEM768`) | `WARN` |
 | RSA key < 2048 bit, SHA-1 signature on a non-root certificate | `CRIT` |
-| Missing intermediate certificate, wrong chain order | `WARN` |
+| Missing intermediate certificate that could be fetched via AIA (online mode), wrong chain order | `WARN` |
 | Trusted by the system store but not by Mozilla (or vice versa) | `WARN` |
 | CAA record does not permit the actual issuer | `WARN` |
 | DANE/TLSA record does not match | `CRIT` |

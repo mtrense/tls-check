@@ -132,6 +132,47 @@ pub fn check_structure<C: AsRef<[u8]>>(chain: &[C]) -> Vec<Finding> {
     findings
 }
 
+/// The topmost certificate reached from the leaf by following issuer links through the certificates sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChainTop {
+    pub(crate) subject: String,
+    pub(crate) issuer: String,
+    /// The DER-encoded issuer name (including the outer `SEQUENCE`).
+    pub(crate) issuer_der: Vec<u8>,
+    pub(crate) self_signed: bool,
+}
+
+/// Follows issuer links (as in [`check_structure`]) from the leaf through the certificates sent, preferring
+/// the first issuer in sent order, until a self-signed certificate or one whose issuer was not sent.
+/// `None` if the leaf is missing or unparseable.
+pub(crate) fn chain_top<C: AsRef<[u8]>>(chain: &[C]) -> Option<ChainTop> {
+    let all: Vec<Option<X509Certificate<'_>>> =
+        chain.iter().map(|der| X509Certificate::from_der(der.as_ref()).ok().map(|(_, x509)| x509)).collect();
+    let nodes: Vec<Node<'_>> = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, x509)| x509.as_ref().map(|x509| Node::new(i, &[], x509)))
+        .collect();
+    nodes.first().filter(|node| node.index == 0)?;
+    let mut visited = vec![false; nodes.len()];
+    let mut current = 0;
+    visited[0] = true;
+    while !nodes[current].self_signed {
+        let Some(next) = (0..nodes.len()).find(|&j| !visited[j] && issues(&nodes[j], &nodes[current])) else {
+            break;
+        };
+        visited[next] = true;
+        current = next;
+    }
+    let top = &nodes[current];
+    Some(ChainTop {
+        subject: top.subject_text.clone(),
+        issuer: top.issuer_text.clone(),
+        issuer_der: top.issuer.to_vec(),
+        self_signed: top.self_signed,
+    })
+}
+
 /// Whether `nodes[j]` issues a connected, not self-signed certificate other than itself that satisfies
 /// `filter` (by position in `nodes`).
 fn issues_connected(
@@ -415,5 +456,50 @@ mod tests {
         assert_eq!(check_structure(&[&leaf, &garbage, &intermediate.der]), []);
         // Without a leaf there is nothing to judge the structure against.
         assert_eq!(check_structure(&[&garbage, &intermediate.der]), []);
+    }
+
+    fn top_subject(chain: &[&[u8]]) -> Option<(String, String, bool)> {
+        chain_top(chain).map(|top| (top.subject, top.issuer, top.self_signed))
+    }
+
+    #[test]
+    fn chain_top_follows_issuer_links_from_the_leaf() {
+        let other = root("Other Root");
+        let (root, intermediate, leaf) = pki();
+        let top = |s: &str, i: &str, ss: bool| Some((s.to_owned(), i.to_owned(), ss));
+
+        assert_eq!(top_subject(&[&leaf]), top("CN=example.com", "CN=Test Intermediate", false));
+        assert_eq!(
+            top_subject(&[&leaf, &intermediate.der]),
+            top("CN=Test Intermediate", "CN=Test Root", false)
+        );
+        // Order and unrelated certificates do not matter.
+        assert_eq!(
+            top_subject(&[&leaf, &other.der, &root.der, &intermediate.der]),
+            top("CN=Test Root", "CN=Test Root", true)
+        );
+        assert_eq!(top_subject(&[&self_signed_leaf()]), top("CN=example.com", "CN=example.com", true));
+        assert_eq!(top_subject(&[b"junk".as_slice(), &intermediate.der]), None);
+        assert_eq!(top_subject(&[]), None);
+    }
+
+    #[test]
+    fn chain_top_issuer_is_the_raw_der_name() {
+        let (_, intermediate, leaf) = pki();
+        let top = chain_top(&[&leaf, &intermediate.der]).unwrap();
+        let (_, x509) = X509Certificate::from_der(&intermediate.der).unwrap();
+        assert_eq!(top.issuer_der, x509.issuer().as_raw());
+    }
+
+    #[test]
+    fn chain_top_stops_at_issuer_cycles() {
+        // Two CAs with the same key issuing each other (cross-signs) must not loop forever.
+        let key = KeyPair::generate().unwrap();
+        let a = root_with_key("A", copy(&key));
+        let b = ca_with_key("B", KeyPair::generate().unwrap(), &a);
+        let a_by_b = ca_with_key("A", key, &b);
+        let leaf = leaf(&a);
+        let top = chain_top(&[&leaf, &a_by_b.der, &b.der]).unwrap();
+        assert!(["CN=A", "CN=B"].contains(&top.subject.as_str()), "{}", top.subject);
     }
 }

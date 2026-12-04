@@ -23,6 +23,11 @@ allow = [
 confidence-threshold = 0.9
 # Keep the allow-list stable as dependencies come and go.
 unused-allowed-license = "allow"
+# The Mozilla root list bundled by webpki-roots is data under CDLA-Permissive-2.0 (sharing requires making
+# the license text available, see PLAN.md M9); allowed for that crate only.
+exceptions = [
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
 # Our own crates are unpublished workspace members.
 [licenses.private]
 ignore = true

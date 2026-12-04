@@ -14,7 +14,8 @@ const LABEL_WIDTH: usize = 12;
 /// Writes `report` as sections (Connection / Handshake / Certificate / Findings).
 ///
 /// With `color`, headings, severities and finding ids are styled with ANSI escapes; without, the output
-/// is plain text. Sections without data are omitted (Connection and Findings are always shown).
+/// is plain text. Sections without data are omitted (Connection and Findings are always shown). The
+/// Certificate section ends with one `Trust` line per trust store.
 pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::Result<()> {
     let p = Painter { color };
 
@@ -62,6 +63,14 @@ pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::R
             row(out, format_args!("{indent} Key"), &cert.public_key)?;
             row(out, format_args!("{indent} Signature"), &cert.signature_algorithm)?;
             row(out, format_args!("{indent} SHA-256"), &cert.fingerprints.sha256)?;
+        }
+        for (i, result) in report.trust.iter().enumerate() {
+            let status = if result.trusted {
+                format!("trusted ({})", result.anchor.as_deref().unwrap_or("-"))
+            } else {
+                format!("not trusted ({})", result.error.as_deref().unwrap_or("-"))
+            };
+            row(out, if i == 0 { "Trust" } else { "" }, format_args!("{}: {status}", result.store))?;
         }
     }
 
@@ -141,7 +150,7 @@ mod tests {
     use time::OffsetDateTime;
     use tls_check_model::{
         AltName, Certificate, CodePoint, Connection, Finding, Fingerprints, Handshake, PublicKey, Severity,
-        Validity,
+        TrustResult, TrustStoreKind, Validity,
     };
 
     use super::*;
@@ -198,6 +207,20 @@ mod tests {
             certificate("CN=example.com", "CN=Example CA", &["example.com", "www.example.com"]),
             certificate("CN=Example CA", "CN=Example Root", &[]),
         ];
+        report.trust = vec![
+            TrustResult {
+                store: TrustStoreKind::System,
+                trusted: false,
+                anchor: None,
+                error: Some("no path to a trusted root".into()),
+            },
+            TrustResult {
+                store: TrustStoreKind::Mozilla,
+                trusted: true,
+                anchor: Some("CN=Example Root".into()),
+                error: None,
+            },
+        ];
         report.findings = vec![
             Finding::new("kx.no_pq", Severity::Warn, "No post-quantum key exchange")
                 .with_detail("Negotiated X25519 with TLSv1.2"),
@@ -240,6 +263,8 @@ Certificate
      Key       EC secp256r1 (256 bit)
      Signature ecdsa-with-SHA256
      SHA-256   AB:CD:EF
+  Trust        system store: not trusted (no path to a trusted root)
+               Mozilla roots: trusted (CN=Example Root)
 
 Findings
   WARN  No post-quantum key exchange (kx.no_pq)

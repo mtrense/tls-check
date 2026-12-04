@@ -12,8 +12,13 @@ tls-check-model.workspace = true
 x509-parser.workspace = true
 aws-lc-rs.workspace = true
 time.workspace = true
+rustls-webpki.workspace = true
+rustls-pki-types.workspace = true
+webpki-roots.workspace = true
+rustls-native-certs.workspace = true
 
 [dev-dependencies]
+tls-check-testkit.workspace = true
 rcgen.workspace = true
 time = { workspace = true, features = ["macros"] }
 

@@ -3,16 +3,20 @@
 //! Currently: parsing of the presented chain into [`model::Certificate`](tls_check_model::Certificate)s, see
 //! [`parse_chain`], hostname verification of the leaf, see [`check_hostname`], its validity period, see
 //! [`check_expiry`], key/signature strength of the certificates sent, see [`check_strength`], and the
-//! structure of the chain as sent, see [`check_structure`].
+//! structure of the chain as sent, see [`check_structure`], the validity of the other certificates sent, see
+//! [`check_chain_validity`], and trust validation against the system store, the Mozilla roots or
+//! `--ca-file`, see [`check_trust`].
 
 mod expiry;
 mod hostname;
 mod parse;
 mod strength;
 mod structure;
+mod trust;
 
-pub use expiry::{ExpiryThresholds, check_expiry};
+pub use expiry::{ExpiryThresholds, check_chain_validity, check_expiry};
 pub use hostname::check_hostname;
 pub use parse::{ParseError, ParsedChain, parse, parse_chain};
 pub use strength::check_strength;
 pub use structure::check_structure;
+pub use trust::{TrustCheck, TrustStore, TrustStoreError, TrustStores, check_trust, relax_self_signed};

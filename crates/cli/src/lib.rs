@@ -70,6 +70,7 @@ where
     let options = Options {
         timeout: args.timeout,
         expiry: ExpiryThresholds { warn_days: args.warn_days, crit_days: args.crit_days },
+        ca_file: args.ca_file.clone(),
     };
     match check(&args.target, &options) {
         Ok(report) => {
@@ -87,6 +88,7 @@ where
 mod tests {
     use std::time::Duration;
 
+    use tls_check_engine::TrustStoreError;
     use tls_check_model::{Finding, Severity};
     use tls_check_net::DnsError;
 
@@ -193,6 +195,7 @@ mod tests {
                 assert_eq!(*target, "example.com:8443".parse().unwrap());
                 assert_eq!(options.timeout, Duration::from_millis(750));
                 assert_eq!(options.expiry, ExpiryThresholds::default());
+                assert_eq!(options.ca_file, None);
                 Ok(report_with(&[]))
             });
         assert_eq!(exit, Exit::Ok);
@@ -208,6 +211,24 @@ mod tests {
                 Ok(report_with(&[]))
             });
         assert_eq!(exit, Exit::Ok);
+    }
+
+    #[test]
+    fn passes_ca_file_to_the_check() {
+        let (exit, _, _) = check_capture(&["--ca-file", "ca.pem", "example.com"], |_, options| {
+            assert_eq!(options.ca_file.as_deref(), Some(std::path::Path::new("ca.pem")));
+            Ok(report_with(&[]))
+        });
+        assert_eq!(exit, Exit::Ok);
+    }
+
+    #[test]
+    fn unusable_ca_file_exits_3() {
+        let (exit, _, err) = check_capture(&["--ca-file", "ca.pem", "example.com"], |_, _| {
+            Err(CheckError::TrustStore(TrustStoreError::NoCertificates { path: "ca.pem".into() }))
+        });
+        assert_eq!(exit, Exit::CheckFailed);
+        assert_eq!(err, "error: --ca-file ca.pem: no certificates found\n");
     }
 
     #[test]

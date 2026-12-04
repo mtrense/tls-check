@@ -33,6 +33,11 @@ supports-color = "3"
 # aws-lc-rs provider (needed for X25519MLKEM768), no `log` dependency
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# trust validation (same webpki as rustls), Mozilla roots, OS trust store
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+webpki-roots = "1"
+rustls-native-certs = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 
 [workspace.lints.rust]

@@ -5,6 +5,6 @@ pub mod target;
 
 pub use report::{
     AltName, Certificate, CodePoint, Connection, Finding, Fingerprints, Grade, Handshake, PublicKey, Report,
-    Severity, Validity,
+    Severity, TrustResult, TrustStoreKind, Validity,
 };
 pub use target::{DEFAULT_PORT, Host, Target, TargetError};

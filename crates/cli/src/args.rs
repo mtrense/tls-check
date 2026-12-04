@@ -156,7 +156,6 @@ impl Args {
             (self.no_starttls, "--no-starttls"),
             (self.alpn.is_some(), "--alpn"),
             (self.client_cert.is_some(), "--client-cert"),
-            (self.ca_file.is_some(), "--ca-file"),
         ];
         given.into_iter().find_map(|(set, name)| set.then_some(name))
     }
@@ -333,7 +332,6 @@ mod tests {
             (&["--no-starttls", "x"], "--no-starttls"),
             (&["--alpn", "h2", "x"], "--alpn"),
             (&["--client-cert", "c", "--client-key", "k", "x"], "--client-cert"),
-            (&["--ca-file", "ca.pem", "x"], "--ca-file"),
             (&["--json", "--full", "x"], "--full"),
         ] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), Some(name), "{args:?}");
