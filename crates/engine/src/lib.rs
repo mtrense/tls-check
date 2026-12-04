@@ -33,7 +33,8 @@ use tokio::net::TcpStream;
 /// Settings of a check run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
-    /// Per connection attempt and for the whole handshake (DNS not yet covered, see `PLAN.md` M4).
+    /// `--timeout`: per DNS query (A and AAAA run concurrently), per connection attempt and for the whole
+    /// handshake.
     pub timeout: Duration,
     /// `--warn-days` / `--crit-days`.
     pub expiry: ExpiryThresholds,
@@ -225,7 +226,9 @@ async fn quick_with<C: Connector, L: Lookup>(
 ) -> Result<Report, CheckError> {
     let resolution = match (options.ip, &target.host) {
         (Some(ip), _) | (None, &Host::Ip(ip)) => Resolution { addresses: vec![ip], partial_failure: None },
-        (None, host @ Host::Name(_)) => net::resolve(&make_lookup()?, host, options.family).await?,
+        (None, host @ Host::Name(_)) => {
+            net::resolve(&make_lookup()?, host, options.family, options.timeout).await?
+        }
     };
     let check = EndpointCheck { connector, target, options, stores, now, client };
 
@@ -1414,6 +1417,44 @@ mod tests {
 
         assert!(matches!(err, CheckError::Dns(DnsError::NxDomain { .. })), "{err:?}");
         assert_eq!(err.to_string(), "DNS: 'nope.example' does not exist (NXDOMAIN)");
+        assert!(connector.asked.lock().unwrap().is_none());
+    }
+
+    /// Never answers any query.
+    struct HangingDns;
+
+    impl Lookup for HangingDns {
+        async fn ipv4(&self, _name: &str) -> Result<Vec<Ipv4Addr>, LookupError> {
+            std::future::pending().await
+        }
+        async fn ipv6(&self, _name: &str) -> Result<Vec<Ipv6Addr>, LookupError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_queries_are_limited_by_the_timeout() {
+        let connector = FakeConnector::new(Err(ConnectError::NoAddresses));
+        let options = Options { timeout: Duration::from_millis(800), ..options() };
+        let started = tokio::time::Instant::now();
+
+        let err = quick_with(
+            || Ok(HangingDns),
+            &connector,
+            &"slow.example".parse().unwrap(),
+            &options,
+            &no_stores(),
+            now(),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(started.elapsed(), Duration::from_millis(800));
+        assert_eq!(
+            err.to_string(),
+            "DNS: resolving 'slow.example' failed: timed out after 800ms; timed out after 800ms"
+        );
         assert!(connector.asked.lock().unwrap().is_none());
     }
 

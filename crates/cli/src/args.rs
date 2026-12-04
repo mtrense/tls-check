@@ -89,7 +89,7 @@ pub struct Args {
     #[arg(long, value_name = "PEM")]
     pub ca_file: Option<PathBuf>,
 
-    /// Connect/handshake timeout, e.g. 5s, 500ms
+    /// Timeout per DNS query, connection attempt and handshake, e.g. 5s, 500ms
     #[arg(long, value_name = "DUR", default_value = "10s", value_parser = parse_duration)]
     pub timeout: Duration,
 

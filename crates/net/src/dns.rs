@@ -2,11 +2,14 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::rr::RData;
 use tls_check_model::{Finding, FindingId, Host, Severity};
+
+use crate::tcp::format_duration;
 
 /// Failure of a single A or AAAA query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +203,10 @@ impl Resolution {
 /// family costs no time and is not reported. IP literals are returned unfiltered; rejecting a literal of
 /// the wrong family is up to the caller.
 ///
+/// Each query is limited to `timeout` (both run concurrently, so resolution takes at most `timeout`); a
+/// query that does not answer in time counts as failed (`timed out after …`), so the other family's
+/// addresses are still used.
+///
 /// # Errors
 ///
 /// [`DnsError`] if no address was found.
@@ -207,6 +214,7 @@ pub async fn resolve(
     lookup: &impl Lookup,
     host: &Host,
     only: Option<Family>,
+    timeout: Duration,
 ) -> Result<Resolution, DnsError> {
     let name = match host {
         Host::Ip(ip) => {
@@ -216,8 +224,12 @@ pub async fn resolve(
     };
     // A skipped query counts as an empty answer: never a failure, never NXDOMAIN.
     let (v4_result, v6_result) = tokio::join!(
-        async { if only == Some(Family::Ipv6) { Ok(Vec::new()) } else { lookup.ipv4(name).await } },
-        async { if only == Some(Family::Ipv4) { Ok(Vec::new()) } else { lookup.ipv6(name).await } },
+        async {
+            if only == Some(Family::Ipv6) { Ok(Vec::new()) } else { limit(timeout, lookup.ipv4(name)).await }
+        },
+        async {
+            if only == Some(Family::Ipv4) { Ok(Vec::new()) } else { limit(timeout, lookup.ipv6(name)).await }
+        },
     );
     let v4 = dedup(v4_result.as_deref().unwrap_or_default());
     let v6 = dedup(v6_result.as_deref().unwrap_or_default());
@@ -259,6 +271,16 @@ pub async fn resolve(
     }
 }
 
+/// `query`, or [`LookupError::Failed`] if it does not answer within `timeout`.
+async fn limit<T>(
+    timeout: Duration,
+    query: impl Future<Output = Result<T, LookupError>>,
+) -> Result<T, LookupError> {
+    tokio::time::timeout(timeout, query)
+        .await
+        .unwrap_or_else(|_| Err(LookupError::Failed(format!("timed out after {}", format_duration(timeout)))))
+}
+
 fn dedup<T: PartialEq + Copy>(items: &[T]) -> Vec<T> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -272,6 +294,8 @@ fn dedup<T: PartialEq + Copy>(items: &[T]) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
 
     #[derive(Debug, Clone)]
     struct Fake {
@@ -321,18 +345,18 @@ mod tests {
     }
 
     async fn run(fake: Fake) -> Result<Vec<IpAddr>, DnsError> {
-        resolve(&fake, &name(), None).await.map(|r| r.addresses)
+        resolve(&fake, &name(), None, TIMEOUT).await.map(|r| r.addresses)
     }
 
     async fn run_full(fake: Fake) -> Resolution {
-        resolve(&fake, &name(), None).await.unwrap()
+        resolve(&fake, &name(), None, TIMEOUT).await.unwrap()
     }
 
     #[tokio::test]
     async fn ip_literal_is_returned_without_query() {
         for ip in ["192.0.2.1", "2001:db8::1"] {
             let host = Host::Ip(ip.parse().unwrap());
-            let resolution = resolve(&NoQueries, &host, None).await.unwrap();
+            let resolution = resolve(&NoQueries, &host, None, TIMEOUT).await.unwrap();
             assert_eq!(resolution, Resolution { addresses: ips(&[ip]), partial_failure: None });
             assert_eq!(resolution.findings(), Vec::<Finding>::new());
         }
@@ -448,7 +472,7 @@ mod tests {
     #[tokio::test]
     async fn ipv4_only_skips_the_aaaa_query() {
         let fake = OnlyFamily { v4: Some(v4(&["192.0.2.1", "192.0.2.2"])), v6: None };
-        let resolution = resolve(&fake, &name(), Some(Family::Ipv4)).await.unwrap();
+        let resolution = resolve(&fake, &name(), Some(Family::Ipv4), TIMEOUT).await.unwrap();
         assert_eq!(
             resolution,
             Resolution { addresses: ips(&["192.0.2.1", "192.0.2.2"]), partial_failure: None }
@@ -458,7 +482,7 @@ mod tests {
     #[tokio::test]
     async fn ipv6_only_skips_the_a_query() {
         let fake = OnlyFamily { v4: None, v6: Some(v6(&["2001:db8::1"])) };
-        let resolution = resolve(&fake, &name(), Some(Family::Ipv6)).await.unwrap();
+        let resolution = resolve(&fake, &name(), Some(Family::Ipv6), TIMEOUT).await.unwrap();
         assert_eq!(resolution, Resolution { addresses: ips(&["2001:db8::1"]), partial_failure: None });
         assert_eq!(resolution.findings(), Vec::<Finding>::new());
     }
@@ -467,12 +491,12 @@ mod tests {
     async fn family_filter_without_records_names_the_record_type() {
         for answer in [Ok(vec![]), Err(LookupError::NoRecords)] {
             let fake = OnlyFamily { v4: Some(answer), v6: None };
-            let err = resolve(&fake, &name(), Some(Family::Ipv4)).await.unwrap_err();
+            let err = resolve(&fake, &name(), Some(Family::Ipv4), TIMEOUT).await.unwrap_err();
             assert_eq!(err, DnsError::NoAddresses { name: "example.com".into(), family: Some(Family::Ipv4) });
             assert_eq!(err.to_string(), "DNS: 'example.com' has no A records");
         }
         let fake = OnlyFamily { v4: None, v6: Some(Ok(vec![])) };
-        let err = resolve(&fake, &name(), Some(Family::Ipv6)).await.unwrap_err();
+        let err = resolve(&fake, &name(), Some(Family::Ipv6), TIMEOUT).await.unwrap_err();
         assert_eq!(err.to_string(), "DNS: 'example.com' has no AAAA records");
     }
 
@@ -480,14 +504,83 @@ mod tests {
     async fn family_filter_failures_and_nxdomain() {
         let fake = OnlyFamily { v4: None, v6: Some(Err(LookupError::Failed("timed out".into()))) };
         assert_eq!(
-            resolve(&fake, &name(), Some(Family::Ipv6)).await,
+            resolve(&fake, &name(), Some(Family::Ipv6), TIMEOUT).await,
             Err(DnsError::Failed { name: "example.com".into(), reason: "timed out".into() })
         );
         let fake = OnlyFamily { v4: Some(Err(LookupError::NxDomain)), v6: None };
         assert_eq!(
-            resolve(&fake, &name(), Some(Family::Ipv4)).await,
+            resolve(&fake, &name(), Some(Family::Ipv4), TIMEOUT).await,
             Err(DnsError::NxDomain { name: "example.com".into() })
         );
+    }
+
+    /// Answers each family after `delay`, or never if the answer is `None`.
+    struct Slow {
+        delay: Duration,
+        v4: Option<Result<Vec<Ipv4Addr>, LookupError>>,
+        v6: Option<Result<Vec<Ipv6Addr>, LookupError>>,
+    }
+
+    impl Lookup for Slow {
+        async fn ipv4(&self, _name: &str) -> Result<Vec<Ipv4Addr>, LookupError> {
+            tokio::time::sleep(self.delay).await;
+            match &self.v4 {
+                Some(answer) => answer.clone(),
+                None => std::future::pending().await,
+            }
+        }
+        async fn ipv6(&self, _name: &str) -> Result<Vec<Ipv6Addr>, LookupError> {
+            tokio::time::sleep(self.delay).await;
+            match &self.v6 {
+                Some(answer) => answer.clone(),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hanging_aaaa_query_times_out_as_a_partial_failure() {
+        let fake = Slow { delay: Duration::ZERO, v4: Some(v4(&["192.0.2.1"])), v6: None };
+        let started = tokio::time::Instant::now();
+        let resolution = resolve(&fake, &name(), None, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        assert_eq!(
+            resolution,
+            Resolution {
+                addresses: ips(&["192.0.2.1"]),
+                partial_failure: Some(PartialFailure {
+                    family: Family::Ipv6,
+                    reason: "timed out after 2s".into()
+                }),
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_queries_timing_out_fail_the_resolution() {
+        let fake = Slow { delay: Duration::ZERO, v4: None, v6: None };
+        let err = resolve(&fake, &name(), None, Duration::from_millis(1500)).await.unwrap_err();
+        assert_eq!(
+            err,
+            DnsError::Failed {
+                name: "example.com".into(),
+                reason: "timed out after 1500ms; timed out after 1500ms".into()
+            }
+        );
+        let err = resolve(&fake, &name(), Some(Family::Ipv4), Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(err.to_string(), "DNS: resolving 'example.com' failed: timed out after 1s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_within_the_timeout_are_used() {
+        let fake = Slow {
+            delay: Duration::from_millis(1999),
+            v4: Some(v4(&["192.0.2.1"])),
+            v6: Some(v6(&["2001:db8::1"])),
+        };
+        let resolution = resolve(&fake, &name(), None, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(resolution.addresses, ips(&["2001:db8::1", "192.0.2.1"]));
+        assert_eq!(resolution.partial_failure, None);
     }
 
     #[test]
@@ -578,7 +671,8 @@ mod tests {
         #[tokio::test]
         async fn localhost_from_hosts_file() {
             let resolver = SystemResolver::new().unwrap();
-            let addrs = resolve(&resolver, &Host::Name("localhost".into()), None).await.unwrap().addresses;
+            let addrs =
+                resolve(&resolver, &Host::Name("localhost".into()), None, TIMEOUT).await.unwrap().addresses;
             assert!(addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)), "{addrs:?}");
             assert!(format!("{resolver:?}").starts_with("SystemResolver"));
         }
@@ -587,7 +681,8 @@ mod tests {
         #[ignore = "needs live DNS"]
         async fn live_example_com() {
             let resolver = SystemResolver::new().unwrap();
-            let addrs = resolve(&resolver, &Host::Name("example.com".into()), None).await.unwrap().addresses;
+            let addrs =
+                resolve(&resolver, &Host::Name("example.com".into()), None, TIMEOUT).await.unwrap().addresses;
             assert!(addrs.iter().any(IpAddr::is_ipv4), "{addrs:?}");
             assert!(addrs.iter().any(IpAddr::is_ipv6), "{addrs:?}");
         }
@@ -597,7 +692,8 @@ mod tests {
         async fn live_nxdomain() {
             let resolver = SystemResolver::new().unwrap();
             let name = "does-not-exist.example.com";
-            let result = resolve(&resolver, &Host::Name(name.into()), None).await.map(|r| r.addresses);
+            let result =
+                resolve(&resolver, &Host::Name(name.into()), None, TIMEOUT).await.map(|r| r.addresses);
             assert_eq!(result, Err(DnsError::NxDomain { name: name.into() }));
         }
     }
