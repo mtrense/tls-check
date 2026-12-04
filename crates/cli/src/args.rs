@@ -96,14 +96,17 @@ pub struct Args {
     #[arg(long, value_name = "N")]
     pub warn_days: Option<u32>,
 
-    /// Critical when the certificate expires in fewer than N days
-    #[arg(long, value_name = "N", default_value_t = 3)]
-    pub crit_days: u32,
+    /// Critical when the certificate expires in fewer than N days [default: 3, less for short-lived certificates]
+    #[arg(long, value_name = "N")]
+    pub crit_days: Option<u32>,
 
     /// Disable colored output (also honors NO_COLOR and is automatic when not a terminal)
     #[arg(long, action = ArgAction::SetTrue)]
     pub no_color: bool,
 }
+
+/// Default `--crit-days`; the engine shortens it for short-lived certificates.
+const DEFAULT_CRIT_DAYS: u32 = 3;
 
 /// STARTTLS protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -128,13 +131,12 @@ impl Args {
     ///
     /// Returns a human-readable message describing the invalid combination.
     pub fn validate(&self) -> Result<(), String> {
+        // Without --crit-days, the default of 3 days is the upper bound of the critical threshold.
+        let crit_days = self.crit_days.unwrap_or(DEFAULT_CRIT_DAYS);
         if let Some(warn) = self.warn_days
-            && warn <= self.crit_days
+            && warn <= crit_days
         {
-            return Err(format!(
-                "--warn-days ({warn}) must be greater than --crit-days ({})",
-                self.crit_days
-            ));
+            return Err(format!("--warn-days ({warn}) must be greater than --crit-days ({crit_days})"));
         }
         Ok(())
     }
@@ -186,7 +188,7 @@ mod tests {
         assert_eq!(a.target, "example.com:443".parse().unwrap());
         assert!(!a.full && !a.quick && !a.offline && !a.json && !a.all_ips && !a.no_color);
         assert_eq!(a.timeout, Duration::from_secs(10));
-        assert_eq!(a.crit_days, 3);
+        assert_eq!(a.crit_days, None);
         assert_eq!(a.warn_days, None);
         assert_eq!(a.alpn, None);
         assert_eq!(a.starttls, None);
@@ -230,7 +232,7 @@ mod tests {
         assert_eq!(a.client_key, Some(PathBuf::from("me.key")));
         assert_eq!(a.ca_file, Some(PathBuf::from("ca.pem")));
         assert_eq!(a.timeout, Duration::from_millis(500));
-        assert_eq!((a.warn_days, a.crit_days), (Some(30), 7));
+        assert_eq!((a.warn_days, a.crit_days), (Some(30), Some(7)));
         assert_eq!(a.target.port, 8443);
         assert!(a.validate().is_ok());
     }
@@ -303,6 +305,10 @@ mod tests {
         let a = parse(&["--warn-days", "3", "x"]).unwrap();
         assert_eq!(a.validate().unwrap_err(), "--warn-days (3) must be greater than --crit-days (3)");
         assert!(parse(&["--warn-days", "4", "x"]).unwrap().validate().is_ok());
+        let a = parse(&["--warn-days", "2", "--crit-days", "1", "x"]).unwrap();
+        assert!(a.validate().is_ok());
+        let a = parse(&["--warn-days", "5", "--crit-days", "5", "x"]).unwrap();
+        assert_eq!(a.validate().unwrap_err(), "--warn-days (5) must be greater than --crit-days (5)");
     }
 
     #[test]

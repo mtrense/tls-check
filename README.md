@@ -77,7 +77,7 @@ The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1
 | `--ca-file <pem>` | Validate against these roots only, instead of the system and Mozilla stores |
 | `--timeout <dur>` | Connect/handshake timeout, e.g. `5s`, `500ms` (default `10s`) |
 | `--warn-days <n>` | Warn when the certificate expires in fewer than `n` days (overrides the relative default) |
-| `--crit-days <n>` | Critical when the certificate expires in fewer than `n` days (default `3`) |
+| `--crit-days <n>` | Critical when the certificate expires in fewer than `n` days (default `3`, or ⅙ of the lifetime for short-lived certificates) |
 | `--no-color` | Disable colored output (also honors `NO_COLOR` and is automatic when not a terminal) |
 
 ### STARTTLS
@@ -138,7 +138,7 @@ Examples of findings:
 |---|---|
 | Certificate expired, not yet valid, hostname mismatch, untrusted chain | `CRIT` |
 | Certificate revoked | `CRIT` |
-| Certificate expires in fewer than 3 days | `CRIT` |
+| Certificate expires in fewer than 3 days (⅙ of the lifetime if that is less, e.g. for 6-day certificates) | `CRIT` |
 | Less than ⅓ of the certificate's total lifetime remaining | `WARN` |
 | SSLv3 enabled, NULL/EXPORT/anonymous/RC4 cipher suites | `CRIT` |
 | TLS 1.0 / 1.1 enabled, 3DES or other 64-bit block ciphers, cipher suites without forward secrecy | `WARN` |

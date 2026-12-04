@@ -11,12 +11,14 @@ publish.workspace = true
 tls-check-model.workspace = true
 tls-check-net.workspace = true
 tls-check-cert.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
 
 [dev-dependencies]
 tls-check-testkit.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
+time = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]

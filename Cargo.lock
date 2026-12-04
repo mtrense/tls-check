@@ -1429,6 +1429,7 @@ name = "tls-check-engine"
 version = "0.1.0"
 dependencies = [
  "rustls",
+ "time",
  "tls-check-cert",
  "tls-check-model",
  "tls-check-net",

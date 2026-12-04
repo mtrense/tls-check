@@ -7,7 +7,7 @@ use std::io::Write;
 
 use clap::Parser;
 use clap::error::ErrorKind;
-use tls_check_engine::{CheckError, Options};
+use tls_check_engine::{CheckError, ExpiryThresholds, Options};
 use tls_check_model::{Report, Target};
 
 pub mod args;
@@ -67,7 +67,10 @@ where
         return Exit::CheckFailed;
     }
 
-    let options = Options { timeout: args.timeout };
+    let options = Options {
+        timeout: args.timeout,
+        expiry: ExpiryThresholds { warn_days: args.warn_days, crit_days: args.crit_days },
+    };
     match check(&args.target, &options) {
         Ok(report) => {
             let _ = render::human(&report, terminal_color && !args.no_color, out);
@@ -189,11 +192,22 @@ mod tests {
             check_capture(&["--timeout", "750ms", "example.com:8443"], |target, options| {
                 assert_eq!(*target, "example.com:8443".parse().unwrap());
                 assert_eq!(options.timeout, Duration::from_millis(750));
+                assert_eq!(options.expiry, ExpiryThresholds::default());
                 Ok(report_with(&[]))
             });
         assert_eq!(exit, Exit::Ok);
         assert_eq!(out, "Connection\n  Target       example.com:443\n\nFindings\n  No findings\n");
         assert_eq!(err, "");
+    }
+
+    #[test]
+    fn passes_expiry_thresholds_to_the_check() {
+        let (exit, _, _) =
+            check_capture(&["--warn-days", "30", "--crit-days", "7", "example.com"], |_, options| {
+                assert_eq!(options.expiry, ExpiryThresholds { warn_days: Some(30), crit_days: Some(7) });
+                Ok(report_with(&[]))
+            });
+        assert_eq!(exit, Exit::Ok);
     }
 
     #[test]

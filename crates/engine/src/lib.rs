@@ -8,7 +8,9 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use time::OffsetDateTime;
 use tls_check_cert as cert;
+pub use tls_check_cert::ExpiryThresholds;
 use tls_check_model::{CodePoint, Connection, Handshake, Report, Target};
 use tls_check_net::{
     self as net, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated, SystemResolver,
@@ -21,6 +23,8 @@ use tokio::net::TcpStream;
 pub struct Options {
     /// Per connection attempt and for the whole handshake (DNS not yet covered, see `PLAN.md` M4).
     pub timeout: Duration,
+    /// `--warn-days` / `--crit-days`.
+    pub expiry: ExpiryThresholds,
 }
 
 /// The check could not be performed (exit code 3).
@@ -82,7 +86,7 @@ pub fn quick_blocking(target: &Target, options: &Options) -> Result<Report, Chec
 /// [`CheckError`] if resolution, connection or handshake fails.
 pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckError> {
     let resolver = SystemResolver::new()?;
-    quick_with(&resolver, &Tcp, target, options).await
+    quick_with(&resolver, &Tcp, target, options, OffsetDateTime::now_utc()).await
 }
 
 /// Opens the transport to the target; [`Tcp`] in production, fakes in tests.
@@ -117,6 +121,7 @@ async fn quick_with<C: Connector>(
     connector: &C,
     target: &Target,
     options: &Options,
+    now: OffsetDateTime,
 ) -> Result<Report, CheckError> {
     let resolution = net::resolve(lookup, &target.host).await?;
     let connected = connector.connect(&resolution.addresses, target.port, options.timeout).await?;
@@ -131,6 +136,7 @@ async fn quick_with<C: Connector>(
     let negotiated = handshaken.negotiated;
     let chain = cert::parse_chain(&handshaken.chain);
     let hostname_finding = chain.leaf().and_then(|leaf| cert::check_hostname(&target.host, leaf));
+    let expiry_finding = chain.leaf().and_then(|leaf| cert::check_expiry(leaf, options.expiry, now));
 
     let mut report = Report::new(target.clone());
     report.findings.extend(resolution.findings());
@@ -138,6 +144,7 @@ async fn quick_with<C: Connector>(
     report.findings.extend(negotiated.findings());
     report.findings.extend(chain.findings);
     report.findings.extend(hostname_finding);
+    report.findings.extend(expiry_finding);
     report.connection = Some(connection);
     report.handshake = Some(handshake_summary(&negotiated));
     report.chain = chain.certificates;
@@ -177,7 +184,12 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     fn options() -> Options {
-        Options { timeout: TIMEOUT }
+        Options { timeout: TIMEOUT, expiry: ExpiryThresholds::default() }
+    }
+
+    /// Inside the validity of the `rcgen` default certificates (1975 to 4096).
+    fn now() -> OffsetDateTime {
+        time::macros::datetime!(2026-12-04 12:00 UTC)
     }
 
     struct FakeDns {
@@ -259,7 +271,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
         let target: Target = "example.com".parse().unwrap();
 
-        let report = quick_with(&dns, &connector, &target, &options()).await.unwrap();
+        let report = quick_with(&dns, &connector, &target, &options(), now()).await.unwrap();
 
         assert_eq!(connector.asked(), (vec!["192.0.2.1".parse().unwrap()], 443, TIMEOUT));
         assert_eq!(report.target, target);
@@ -293,7 +305,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report =
-            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options())
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
                 .await
                 .unwrap();
 
@@ -309,7 +321,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report =
-            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options())
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
                 .await
                 .unwrap();
 
@@ -318,14 +330,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_leaf_is_critical() {
+        let (client, _server) =
+            testkit::serve(testkit::server_config(testkit::expired(&["example.com"]), &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
+                .await
+                .unwrap();
+
+        assert_eq!(ids(&report), ["cert.expired"]);
+        assert_eq!(report.worst_severity(), Some(Severity::Crit));
+    }
+
+    #[tokio::test]
+    async fn expiry_thresholds_and_clock_are_applied_to_the_leaf() {
+        // The intermediate sent along is not judged by the expiry rule.
+        let (client, _server) =
+            testkit::serve(testkit::server_config(testkit::with_intermediate(&["other.example"]), &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        // rcgen's default validity ends 4096-01-01; warn 100 days before.
+        let options =
+            Options { expiry: ExpiryThresholds { warn_days: Some(100), crit_days: None }, ..options() };
+        let now = time::macros::datetime!(4095-12-01 00:00 UTC);
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options, now)
+                .await
+                .unwrap();
+
+        assert_eq!(ids(&report), ["cert.hostname_mismatch", "cert.expires_soon"]);
+        assert_eq!(report.findings[1].severity, Severity::Warn);
+        assert_eq!(report.findings[1].title, "Certificate expires in 31 days");
+    }
+
+    #[tokio::test]
     async fn ip_target_matches_ip_san() {
         let (client, _server) =
             testkit::serve(testkit::server_config(testkit::self_signed(&["192.0.2.1"]), &[&TLS13]));
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
-        let report = quick_with(&dns_v4("192.0.2.9"), &connector, &"192.0.2.1".parse().unwrap(), &options())
-            .await
-            .unwrap();
+        let report =
+            quick_with(&dns_v4("192.0.2.9"), &connector, &"192.0.2.1".parse().unwrap(), &options(), now())
+                .await
+                .unwrap();
 
         assert_eq!(report.findings, []);
     }
@@ -338,7 +387,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report =
-            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options())
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
                 .await
                 .unwrap();
 
@@ -354,7 +403,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report =
-            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options())
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
                 .await
                 .unwrap();
 
@@ -376,7 +425,7 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.2:8443", &["192.0.2.1:8443"]);
         let target: Target = "example.com:8443".parse().unwrap();
 
-        let report = quick_with(&dns, &connector, &target, &options()).await.unwrap();
+        let report = quick_with(&dns, &connector, &target, &options(), now()).await.unwrap();
 
         assert_eq!(ids(&report), ["dns.partial_failure", "tcp.unreachable_address", "kx.no_pq"]);
         assert_eq!(report.chain.len(), 1);
@@ -398,7 +447,8 @@ mod tests {
         let dns = FakeDns { v4: Err(LookupError::NxDomain), v6: Err(LookupError::NxDomain) };
         let connector = FakeConnector::connected(client, "192.0.2.9:443", &[]);
 
-        let report = quick_with(&dns, &connector, &"192.0.2.9".parse().unwrap(), &options()).await.unwrap();
+        let report =
+            quick_with(&dns, &connector, &"192.0.2.9".parse().unwrap(), &options(), now()).await.unwrap();
 
         assert_eq!(report.connection.unwrap().addresses, ["192.0.2.9".parse::<IpAddr>().unwrap()]);
     }
@@ -408,8 +458,9 @@ mod tests {
         let dns = FakeDns { v4: Err(LookupError::NxDomain), v6: Err(LookupError::NxDomain) };
         let connector = FakeConnector::new(Err(ConnectError::NoAddresses));
 
-        let err =
-            quick_with(&dns, &connector, &"nope.example".parse().unwrap(), &options()).await.unwrap_err();
+        let err = quick_with(&dns, &connector, &"nope.example".parse().unwrap(), &options(), now())
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, CheckError::Dns(DnsError::NxDomain { .. })), "{err:?}");
         assert_eq!(err.to_string(), "DNS: 'nope.example' does not exist (NXDOMAIN)");
@@ -422,9 +473,10 @@ mod tests {
             FailedAttempt { addr: "192.0.2.1:443".parse().unwrap(), error: AttemptError::Timeout(TIMEOUT) };
         let connector = FakeConnector::new(Err(ConnectError::AllFailed(vec![failed])));
 
-        let err = quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options())
-            .await
-            .unwrap_err();
+        let err =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
+                .await
+                .unwrap_err();
 
         assert!(matches!(err, CheckError::Connect(_)), "{err:?}");
         assert_eq!(err.to_string(), "connect: 192.0.2.1:443: timed out after 5s");
@@ -435,9 +487,10 @@ mod tests {
         let client = testkit::serve_bytes(b"220 smtp.example.com ESMTP\r\n");
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
-        let err = quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options())
-            .await
-            .unwrap_err();
+        let err =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
+                .await
+                .unwrap_err();
 
         assert!(matches!(err, CheckError::Handshake(_)), "{err:?}");
         assert!(err.to_string().starts_with("TLS handshake:"), "{err}");
