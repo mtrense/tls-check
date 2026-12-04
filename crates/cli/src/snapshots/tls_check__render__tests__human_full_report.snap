@@ -8,6 +8,7 @@ Connection
   Connected    192.0.2.1:443 (12 ms)
 
 Handshake
+  SNI          example.com
   Version      TLSv1.2
   Cipher       TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
   Group        X25519

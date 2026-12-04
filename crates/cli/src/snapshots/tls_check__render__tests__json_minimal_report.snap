@@ -13,6 +13,7 @@ expression: render_json(&minimal_report())
   },
   "connection": null,
   "handshake": {
+    "sni": null,
     "version": {
       "id": 772,
       "name": "TLSv1.3"

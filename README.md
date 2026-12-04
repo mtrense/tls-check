@@ -67,8 +67,8 @@ The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1
 | `--all-ips` | Check all resolved IPs (implied by `--full`) |
 | `-4` / `-6` | Only use IPv4 / IPv6 addresses |
 | `--ip <addr>` | Connect to this IP instead of resolving the hostname (hostname is still used for SNI and validation) |
-| `--sni <name>` | Send this server name instead of the hostname |
-| `--no-sni` | Do not send SNI (useful to see the default certificate) |
+| `--sni <name>` | Send this server name instead of the hostname; the certificate is then verified against it |
+| `--no-sni` | Do not send SNI (useful to see the default certificate); the certificate is still verified against the hostname |
 | `--starttls <proto>` | Upgrade via STARTTLS: `smtp`, `imap`, `pop3`, `ftp`, `xmpp`, `ldap`, `postgres` |
 | `--no-starttls` | Force direct TLS even on well-known STARTTLS ports |
 | `--alpn <list>` | Comma-separated ALPN protocols to offer (default `h2,http/1.1` for HTTPS ports) |
@@ -112,7 +112,7 @@ tls-check mail.example.com:587
 tls-check --ip 192.0.2.10 example.com
 
 # What does the server present without SNI?
-tls-check --no-sni 192.0.2.10
+tls-check --no-sni example.com
 
 # mTLS endpoint with a private CA, no third-party lookups
 tls-check --offline --ca-file ca.pem --client-cert me.pem --client-key me.key api.internal:8443

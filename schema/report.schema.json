@@ -412,6 +412,13 @@
             "null"
           ]
         },
+        "sni": {
+          "description": "Server name sent in the SNI extension; `None` if none was sent (IP target or `--no-sni`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "version": {
           "$ref": "#/$defs/CodePoint",
           "description": "Protocol version, e.g. `0x0304` `TLSv1.3`."

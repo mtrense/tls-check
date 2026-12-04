@@ -128,7 +128,12 @@ fn parse_port(port: &str) -> Result<u16, TargetError> {
     }
 }
 
-fn parse_hostname(host: &str) -> Result<String, TargetError> {
+/// Validates a DNS name and normalizes it like the host part of a [`Target`] (lowercase, no trailing dot).
+///
+/// # Errors
+///
+/// [`TargetError::InvalidHostname`] if `host` is not a valid ASCII DNS name.
+pub fn parse_hostname(host: &str) -> Result<String, TargetError> {
     let invalid = |reason| TargetError::InvalidHostname { host: host.to_owned(), reason };
     let name = host.strip_suffix('.').unwrap_or(host);
 

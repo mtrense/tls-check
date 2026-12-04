@@ -125,6 +125,8 @@ impl fmt::Display for CodePoint {
 /// Negotiated handshake parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Handshake {
+    /// Server name sent in the SNI extension; `None` if none was sent (IP target or `--no-sni`).
+    pub sni: Option<String>,
     /// Protocol version, e.g. `0x0304` `TLSv1.3`.
     pub version: CodePoint,
     /// IANA cipher suite, e.g. `0x1301` `TLS_AES_128_GCM_SHA256`.
@@ -679,6 +681,7 @@ mod tests {
             connect_time: Duration::from_millis(12),
         });
         report.handshake = Some(Handshake {
+            sni: Some("example.com".into()),
             version: CodePoint::new(0x0304, "TLSv1.3"),
             cipher_suite: CodePoint::new(0x1301, "TLS_AES_128_GCM_SHA256"),
             key_exchange_group: Some(CodePoint::new(0x11ec, "X25519MLKEM768")),

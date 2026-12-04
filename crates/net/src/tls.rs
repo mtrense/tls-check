@@ -161,9 +161,33 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Client side settings of a handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeOptions {
+    /// Name the client connects to; sent as SNI if it is a DNS name and `send_sni` is set. IP literals are
+    /// never sent (RFC 6066). The certificate is not checked against it here (see `tls-check-cert`).
+    pub server_name: Host,
+    /// `false` for `--no-sni`: send no SNI at all, e.g. to see the server's default certificate.
+    pub send_sni: bool,
+    /// Limit for the whole handshake.
+    pub timeout: Duration,
+}
+
+impl HandshakeOptions {
+    /// The SNI value the `ClientHello` carries, if any.
+    pub fn sni(&self) -> Option<&str> {
+        match &self.server_name {
+            Host::Name(name) if self.send_sni => Some(name),
+            _ => None,
+        }
+    }
+}
+
 /// A completed handshake.
 pub struct Handshaken<S> {
     pub stream: TlsStream<S>,
+    /// Server name sent as SNI; `None` if none was sent.
+    pub sni: Option<String>,
     /// Certificates as sent by the server, leaf first; not validated.
     pub chain: Vec<CertificateDer<'static>>,
     pub signature: SignatureCheck,
@@ -173,6 +197,7 @@ pub struct Handshaken<S> {
 impl<S> fmt::Debug for Handshaken<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Handshaken")
+            .field("sni", &self.sni)
             .field("chain_len", &self.chain.len())
             .field("signature", &self.signature)
             .field("negotiated", &self.negotiated)
@@ -182,16 +207,18 @@ impl<S> fmt::Debug for Handshaken<S> {
 
 /// Performs a TLS 1.2/1.3 client handshake over `stream`, accepting any certificate.
 ///
-/// For [`Host::Name`] the name is sent as SNI; IP literals send no SNI (RFC 6066).
+/// SNI as described in [`HandshakeOptions::server_name`].
 ///
 /// # Errors
 ///
-/// [`HandshakeError`] if the handshake fails or takes longer than `timeout`.
-pub async fn handshake<S>(stream: S, host: &Host, timeout: Duration) -> Result<Handshaken<S>, HandshakeError>
+/// [`HandshakeError`] if the handshake fails or takes longer than `options.timeout`.
+pub async fn handshake<S>(stream: S, options: &HandshakeOptions) -> Result<Handshaken<S>, HandshakeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let server_name = match host {
+    let timeout = options.timeout;
+    // rustls needs a server name even without SNI; the permissive verifier ignores it.
+    let server_name = match &options.server_name {
         Host::Name(name) => {
             ServerName::try_from(name.clone()).map_err(|_| HandshakeError::InvalidServerName(name.clone()))?
         }
@@ -207,6 +234,7 @@ where
         .with_no_client_auth();
     // Every check is a fresh, independent handshake.
     config.resumption = Resumption::disabled();
+    config.enable_sni = options.send_sni;
 
     let start = Instant::now();
     let connect = TlsConnector::from(Arc::new(config)).connect(server_name, stream);
@@ -227,7 +255,13 @@ where
         handshake_time,
     };
     let chain = conn.peer_certificates().map_or_default(<[_]>::to_vec);
-    Ok(Handshaken { stream, chain, signature: verifier.signature(), negotiated })
+    Ok(Handshaken {
+        stream,
+        sni: options.sni().map(str::to_owned),
+        chain,
+        signature: verifier.signature(),
+        negotiated,
+    })
 }
 
 /// Accepts every certificate and records (instead of enforcing) the handshake signature check.
@@ -315,6 +349,10 @@ mod tests {
         Host::Name(n.into())
     }
 
+    fn opts(host: &Host) -> HandshakeOptions {
+        HandshakeOptions { server_name: host.clone(), send_sni: true, timeout: TIMEOUT }
+    }
+
     async fn run(
         identity: Identity,
         versions: &[&'static rustls::SupportedProtocolVersion],
@@ -322,7 +360,7 @@ mod tests {
     ) -> (Handshaken<tokio::io::DuplexStream>, testkit::Served) {
         let expected_chain = identity.chain.clone();
         let (client, server) = testkit::serve(testkit::server_config(identity, versions));
-        let done = handshake(client, host, TIMEOUT).await.unwrap();
+        let done = handshake(client, &opts(host)).await.unwrap();
         assert_eq!(done.chain, expected_chain);
         (done, server.await.unwrap().unwrap())
     }
@@ -361,8 +399,27 @@ mod tests {
     #[tokio::test]
     async fn ip_literal_sends_no_sni() {
         let ip = Host::Ip("192.0.2.1".parse().unwrap());
-        let (_, served) = run(testkit::self_signed(&["192.0.2.1"]), &[&TLS13], &ip).await;
+        let (done, served) = run(testkit::self_signed(&["192.0.2.1"]), &[&TLS13], &ip).await;
         assert_eq!(served.sni, None);
+        assert_eq!(done.sni, None);
+    }
+
+    #[tokio::test]
+    async fn records_sent_sni() {
+        let (done, _) = run(testkit::self_signed(&["example.com"]), &[&TLS13], &name("example.com")).await;
+        assert_eq!(done.sni.as_deref(), Some("example.com"));
+    }
+
+    #[tokio::test]
+    async fn sni_can_be_disabled() {
+        for versions in [&[&TLS13], &[&TLS12]] {
+            let config = testkit::server_config(testkit::self_signed(&["example.com"]), versions);
+            let (client, server) = testkit::serve(config);
+            let options = HandshakeOptions { send_sni: false, ..opts(&name("example.com")) };
+            let done = handshake(client, &options).await.unwrap();
+            assert_eq!(done.sni, None);
+            assert_eq!(server.await.unwrap().unwrap().sni, None);
+        }
     }
 
     #[tokio::test]
@@ -436,7 +493,7 @@ mod tests {
             &[NamedGroup::X25519],
         );
         let (client, _server) = testkit::serve(config);
-        let done = handshake(client, &name("example.com"), TIMEOUT).await.unwrap();
+        let done = handshake(client, &opts(&name("example.com"))).await.unwrap();
         assert_eq!(done.negotiated.group, Some(NamedGroup::X25519));
         assert_eq!(
             done.negotiated.findings(),
@@ -494,7 +551,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             tokio_rustls::TlsAcceptor::from(config).accept(server).await
         });
-        let done = handshake(client, &name("example.com"), TIMEOUT).await.unwrap();
+        let done = handshake(client, &opts(&name("example.com"))).await.unwrap();
         let time = done.negotiated.handshake_time;
         assert!(time >= Duration::from_millis(300) && time < Duration::from_millis(400), "{time:?}");
     }
@@ -529,7 +586,7 @@ mod tests {
     #[tokio::test]
     async fn non_tls_server_is_a_tls_error() {
         let client = testkit::serve_bytes(b"SSH-2.0-OpenSSH_9.9\r\n");
-        let err = handshake(client, &name("example.com"), TIMEOUT).await.unwrap_err();
+        let err = handshake(client, &opts(&name("example.com"))).await.unwrap_err();
         assert!(matches!(err, HandshakeError::Tls(_)), "{err:?}");
         assert!(err.to_string().starts_with("TLS handshake: "), "{err}");
     }
@@ -537,7 +594,7 @@ mod tests {
     #[tokio::test]
     async fn closed_connection_is_an_io_error() {
         let client = testkit::serve_bytes(b"");
-        let err = handshake(client, &name("example.com"), TIMEOUT).await.unwrap_err();
+        let err = handshake(client, &opts(&name("example.com"))).await.unwrap_err();
         let HandshakeError::Io { kind, .. } = err else { panic!("{err:?}") };
         assert_eq!(kind, io::ErrorKind::UnexpectedEof);
     }
@@ -546,7 +603,8 @@ mod tests {
     async fn silent_server_times_out() {
         let (client, _server) = tokio::io::duplex(1024);
         let timeout = Duration::from_millis(1500);
-        let err = handshake(client, &name("example.com"), timeout).await.unwrap_err();
+        let err =
+            handshake(client, &HandshakeOptions { timeout, ..opts(&name("example.com")) }).await.unwrap_err();
         assert_eq!(err, HandshakeError::Timeout(timeout));
         assert_eq!(err.to_string(), "TLS handshake: timed out after 1500ms");
     }
@@ -554,7 +612,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_server_name() {
         let (client, _server) = tokio::io::duplex(1024);
-        let err = handshake(client, &name("bad name"), TIMEOUT).await.unwrap_err();
+        let err = handshake(client, &opts(&name("bad name"))).await.unwrap_err();
         assert_eq!(err, HandshakeError::InvalidServerName("bad name".into()));
         assert_eq!(err.to_string(), "TLS handshake: \"bad name\" is not a valid server name");
     }

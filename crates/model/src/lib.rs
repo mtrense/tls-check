@@ -11,4 +11,4 @@ pub use report::{
     Fingerprints, Grade, Handshake, PublicKey, Report, SCHEMA_VERSION, Severity, TrustResult, TrustStoreKind,
     UnparseableCertificate, Validity,
 };
-pub use target::{DEFAULT_PORT, Host, Target, TargetError};
+pub use target::{DEFAULT_PORT, Host, Target, TargetError, parse_hostname};

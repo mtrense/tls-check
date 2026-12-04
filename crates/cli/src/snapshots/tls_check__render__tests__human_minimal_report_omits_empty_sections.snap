@@ -6,6 +6,7 @@ Connection
   Target       192.0.2.1:8443
 
 Handshake
+  SNI          -
   Version      TLSv1.3
   Cipher       TLS_AES_256_GCM_SHA384
   Group        -

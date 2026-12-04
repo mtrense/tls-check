@@ -20,6 +20,7 @@ expression: render_json(&full_report())
     "connect_time_ms": 12.4
   },
   "handshake": {
+    "sni": "example.com",
     "version": {
       "id": 771,
       "name": "TLSv1.2"

@@ -7,7 +7,7 @@ use std::io::Write;
 
 use clap::Parser;
 use clap::error::ErrorKind;
-use tls_check_engine::{CheckError, ExpiryThresholds, Options};
+use tls_check_engine::{CheckError, ExpiryThresholds, Options, Sni};
 use tls_check_model::{Report, Target};
 
 pub mod args;
@@ -71,6 +71,11 @@ where
         timeout: args.timeout,
         expiry: ExpiryThresholds { warn_days: args.warn_days, crit_days: args.crit_days },
         ca_file: args.ca_file.clone(),
+        sni: match (&args.sni, args.no_sni) {
+            (Some(name), _) => Sni::Name(name.clone()),
+            (None, true) => Sni::None,
+            (None, false) => Sni::Target,
+        },
     };
     match check(&args.target, &options) {
         Ok(report) => {
@@ -204,6 +209,7 @@ mod tests {
                 assert_eq!(options.timeout, Duration::from_millis(750));
                 assert_eq!(options.expiry, ExpiryThresholds::default());
                 assert_eq!(options.ca_file, None);
+                assert_eq!(options.sni, Sni::Target);
                 Ok(report_with(&[]))
             });
         assert_eq!(exit, Exit::Ok);
@@ -228,6 +234,20 @@ mod tests {
             Ok(report_with(&[]))
         });
         assert_eq!(exit, Exit::Ok);
+    }
+
+    #[test]
+    fn passes_sni_to_the_check() {
+        for (args, expected) in [
+            (&["--sni", "Internal.Example", "example.com"][..], Sni::Name("internal.example".into())),
+            (&["--no-sni", "example.com"], Sni::None),
+        ] {
+            let (exit, _, _) = check_capture(args, |_, options| {
+                assert_eq!(options.sni, expected);
+                Ok(report_with(&[]))
+            });
+            assert_eq!(exit, Exit::Ok, "{args:?}");
+        }
     }
 
     #[test]

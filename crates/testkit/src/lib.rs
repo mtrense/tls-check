@@ -340,11 +340,14 @@ fn server_with_provider(
     let signing_key = provider.key_provider.load_private_key(identity.key).unwrap();
     let mut certified = CertifiedKey::new(identity.chain, signing_key);
     certified.ocsp = identity.ocsp;
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .unwrap()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(Unchecked(Arc::new(certified))));
+    // No TLS 1.3 session tickets: the client never resumes, and writing them after the handshake fails
+    // with a broken pipe once the client has dropped the connection, failing `serve`'s task.
+    config.send_tls13_tickets = 0;
     Arc::new(config)
 }
 

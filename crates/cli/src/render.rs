@@ -48,6 +48,7 @@ pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::R
     if let Some(hs) = &report.handshake {
         writeln!(out)?;
         p.heading(out, "Handshake")?;
+        row(out, "SNI", hs.sni.as_deref().unwrap_or("-"))?;
         row(out, "Version", &hs.version)?;
         row(out, "Cipher", &hs.cipher_suite)?;
         row(out, "Group", hs.key_exchange_group.as_ref().map_or("-", |g| g.name.as_str()))?;
@@ -190,6 +191,7 @@ mod tests {
 
     fn handshake() -> Handshake {
         Handshake {
+            sni: Some("example.com".into()),
             version: CodePoint::new(0x0303, "TLSv1.2"),
             cipher_suite: CodePoint::new(0xc02b, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
             key_exchange_group: Some(CodePoint::new(0x001d, "X25519")),
@@ -269,6 +271,7 @@ mod tests {
     fn minimal_report() -> Report {
         let mut report = Report::new("192.0.2.1:8443".parse().unwrap());
         report.handshake = Some(Handshake {
+            sni: None,
             version: CodePoint::new(0x0304, "TLSv1.3"),
             cipher_suite: CodePoint::new(0x1302, "TLS_AES_256_GCM_SHA384"),
             key_exchange_group: None,

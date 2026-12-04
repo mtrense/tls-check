@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use tls_check_cert as cert;
 use tls_check_cert::TrustStores;
 pub use tls_check_cert::{ExpiryThresholds, TrustStoreError};
-use tls_check_model::{CodePoint, Connection, ErrorKind, Handshake, Report, Target};
+use tls_check_model::{CodePoint, Connection, ErrorKind, Handshake, Host, Report, Target};
 use tls_check_net::{
     self as net, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated, SystemResolver,
 };
@@ -32,6 +32,21 @@ pub struct Options {
     pub expiry: ExpiryThresholds,
     /// `--ca-file`: validate against these roots only, instead of the system store and the Mozilla roots.
     pub ca_file: Option<PathBuf>,
+    /// `--sni` / `--no-sni`.
+    pub sni: Sni,
+}
+
+/// Server name indication sent in the handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Sni {
+    /// The target's hostname (nothing for IP targets, RFC 6066).
+    #[default]
+    Target,
+    /// `--sni <name>`: send this (normalized DNS) name and verify the certificate against it instead of
+    /// the target, as the server picks the certificate by SNI.
+    Name(String),
+    /// `--no-sni`: send none; the certificate is still verified against the target.
+    None,
 }
 
 /// The check could not be performed (exit code 3).
@@ -163,12 +178,21 @@ async fn quick_with<C: Connector>(
         peer: connected.peer,
         connect_time: connected.connect_time,
     };
-    let handshaken = net::handshake(connected.stream, &target.host, options.timeout).await?;
+    let server_name = match &options.sni {
+        Sni::Name(name) => Host::Name(name.clone()),
+        Sni::Target | Sni::None => target.host.clone(),
+    };
+    let handshake_options = net::HandshakeOptions {
+        server_name: server_name.clone(),
+        send_sni: options.sni != Sni::None,
+        timeout: options.timeout,
+    };
+    let handshaken = net::handshake(connected.stream, &handshake_options).await?;
     // The connection is not used any further; dropping it closes the socket.
     let negotiated = handshaken.negotiated;
     let chain = cert::parse_chain(&handshaken.chain);
     let signature_finding = signature::check(&handshaken.signature, &chain);
-    let hostname_finding = chain.leaf().and_then(|leaf| cert::check_hostname(&target.host, leaf));
+    let hostname_finding = chain.leaf().and_then(|leaf| cert::check_hostname(&server_name, leaf));
     let expiry_finding = chain.leaf().and_then(|leaf| cert::check_expiry(leaf, options.expiry, now));
     let strength_findings = cert::check_strength(&chain);
     let mut structure_findings = cert::check_structure(&handshaken.chain);
@@ -190,14 +214,15 @@ async fn quick_with<C: Connector>(
     report.findings.extend(stores.findings.iter().cloned());
     report.findings.extend(trust.findings);
     report.connection = Some(connection);
-    report.handshake = Some(handshake_summary(&negotiated));
+    report.handshake = Some(handshake_summary(handshaken.sni, &negotiated));
     report.chain = chain.entries;
     report.trust = trust.results;
     Ok(report)
 }
 
-fn handshake_summary(negotiated: &Negotiated) -> Handshake {
+fn handshake_summary(sni: Option<String>, negotiated: &Negotiated) -> Handshake {
     Handshake {
+        sni,
         version: CodePoint::new(u16::from(negotiated.version), negotiated.version_name()),
         cipher_suite: CodePoint::new(u16::from(negotiated.cipher_suite), negotiated.cipher_suite_name()),
         key_exchange_group: negotiated
@@ -232,7 +257,7 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     fn options() -> Options {
-        Options { timeout: TIMEOUT, expiry: ExpiryThresholds::default(), ca_file: None }
+        Options { timeout: TIMEOUT, expiry: ExpiryThresholds::default(), ca_file: None, sni: Sni::Target }
     }
 
     fn no_stores() -> TrustStores {
@@ -356,6 +381,7 @@ mod tests {
         assert!(handshake.cipher_suite.name.starts_with("TLS_"), "{}", handshake.cipher_suite);
         assert_eq!(handshake.cipher_suite.id >> 8, 0x13, "{:#06x}", handshake.cipher_suite.id);
         assert_eq!(handshake.key_exchange_group, Some(CodePoint::new(0x11ec, "X25519MLKEM768")));
+        assert_eq!(handshake.sni.as_deref(), Some("example.com"));
         assert_eq!(handshake.alpn, None);
         assert!(!handshake.ocsp_stapled);
         assert_eq!(handshake.sct_count, None);
@@ -527,6 +553,58 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.findings, []);
+    }
+
+    /// Quick run against a server presenting a certificate for `names`, with `sni`.
+    async fn check_sni(target: &str, names: &[&str], sni: Sni) -> (Report, Option<String>) {
+        let identity = testkit::with_intermediate(names);
+        let stores = trusting(&identity);
+        let (client, server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        let options = Options { sni, ..options() };
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &target.parse().unwrap(), &options, &stores, now())
+                .await
+                .unwrap();
+        (report, server.await.unwrap().unwrap().sni)
+    }
+
+    #[tokio::test]
+    async fn target_name_is_sent_as_sni_by_default() {
+        let (report, sent) = check_sni("example.com", &["example.com"], Sni::Target).await;
+        assert_eq!(sent.as_deref(), Some("example.com"));
+        assert_eq!(report.handshake.as_ref().unwrap().sni.as_deref(), Some("example.com"));
+        assert_eq!(report.findings, []);
+    }
+
+    #[tokio::test]
+    async fn custom_sni_is_sent_and_verified() {
+        let sni = Sni::Name("internal.example".into());
+        let (report, sent) = check_sni("example.com", &["internal.example"], sni.clone()).await;
+        assert_eq!(sent.as_deref(), Some("internal.example"));
+        assert_eq!(report.handshake.as_ref().unwrap().sni.as_deref(), Some("internal.example"));
+        assert_eq!(report.findings, []);
+
+        let (report, _) = check_sni("example.com", &["example.com"], sni).await;
+        assert_eq!(ids(&report), ["cert.hostname_mismatch"]);
+        assert_eq!(report.findings[0].title, "Certificate is not valid for internal.example");
+    }
+
+    #[tokio::test]
+    async fn custom_sni_with_ip_target() {
+        let sni = Sni::Name("example.com".into());
+        let (report, sent) = check_sni("192.0.2.1", &["example.com"], sni).await;
+        assert_eq!(sent.as_deref(), Some("example.com"));
+        assert_eq!(report.findings, []);
+    }
+
+    #[tokio::test]
+    async fn no_sni_still_verifies_the_target_name() {
+        let (report, sent) = check_sni("example.com", &["default.example"], Sni::None).await;
+        assert_eq!(sent, None);
+        assert_eq!(report.handshake.as_ref().unwrap().sni, None);
+        assert_eq!(ids(&report), ["cert.hostname_mismatch"]);
+        assert_eq!(report.findings[0].title, "Certificate is not valid for example.com");
     }
 
     #[tokio::test]

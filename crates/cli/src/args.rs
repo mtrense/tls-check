@@ -56,11 +56,11 @@ pub struct Args {
     #[arg(long, value_name = "ADDR", conflicts_with_all = ["all_ips", "ipv4", "ipv6"])]
     pub ip: Option<IpAddr>,
 
-    /// Send this server name instead of the hostname
-    #[arg(long, value_name = "NAME", conflicts_with = "no_sni")]
+    /// Send this server name instead of the hostname (the certificate is then verified against it)
+    #[arg(long, value_name = "NAME", conflicts_with = "no_sni", value_parser = parse_sni)]
     pub sni: Option<String>,
 
-    /// Do not send SNI (useful to see the default certificate)
+    /// Do not send SNI (useful to see the default certificate; still verified against the hostname)
     #[arg(long)]
     pub no_sni: bool,
 
@@ -124,6 +124,14 @@ fn parse_target(s: &str) -> Result<Target, String> {
     s.parse().map_err(|e: tls_check_model::TargetError| e.to_string())
 }
 
+/// `--sni`: a DNS name, normalized like the target's hostname.
+fn parse_sni(s: &str) -> Result<String, String> {
+    if s.parse::<IpAddr>().is_ok() {
+        return Err("SNI carries hostnames only, not IP addresses (RFC 6066)".into());
+    }
+    tls_check_model::parse_hostname(s).map_err(|e| e.to_string())
+}
+
 impl Args {
     /// Checks that clap cannot express declaratively.
     ///
@@ -149,8 +157,6 @@ impl Args {
             (self.ipv4, "-4"),
             (self.ipv6, "-6"),
             (self.ip.is_some(), "--ip"),
-            (self.sni.is_some(), "--sni"),
-            (self.no_sni, "--no-sni"),
             (self.starttls.is_some(), "--starttls"),
             (self.no_starttls, "--no-starttls"),
             (self.alpn.is_some(), "--alpn"),
@@ -293,6 +299,21 @@ mod tests {
     }
 
     #[test]
+    fn sni_is_a_normalized_hostname() {
+        assert_eq!(
+            parse(&["--sni", "Internal.Example.", "x"]).unwrap().sni.as_deref(),
+            Some("internal.example")
+        );
+        for bad in ["bad name", "", "a..b"] {
+            assert_eq!(kind(&["--sni", bad, "x"]), ErrorKind::ValueValidation, "{bad:?}");
+        }
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            let msg = parse(&["--sni", ip, "x"]).unwrap_err().to_string();
+            assert!(msg.contains("SNI carries hostnames only, not IP addresses"), "{msg}");
+        }
+    }
+
+    #[test]
     fn invalid_target_message_is_clear() {
         let msg = parse(&["foo:bar"]).unwrap_err().to_string();
         assert!(msg.contains("invalid port 'bar'"), "{msg}");
@@ -316,6 +337,8 @@ mod tests {
             &["--quick", "--online", "--timeout", "1s", "--warn-days", "30", "--no-color", "x"],
             &["--offline", "x"],
             &["--json", "x"],
+            &["--sni", "a", "x"],
+            &["--no-sni", "x"],
         ] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), None, "{args:?}");
         }
@@ -325,8 +348,6 @@ mod tests {
             (&["-4", "x"], "-4"),
             (&["-6", "x"], "-6"),
             (&["--ip", "192.0.2.1", "x"], "--ip"),
-            (&["--sni", "a", "x"], "--sni"),
-            (&["--no-sni", "x"], "--no-sni"),
             (&["--starttls", "smtp", "x"], "--starttls"),
             (&["--no-starttls", "x"], "--no-starttls"),
             (&["--alpn", "h2", "x"], "--alpn"),
