@@ -8,8 +8,8 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{ResolvesClientCert, Resumption};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 pub use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
@@ -20,6 +20,7 @@ use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::client_auth::{CaptureClientAuth, ClientAuthRequest, ClientIdentity};
 use crate::tcp::format_duration;
 
 /// Outcome of verifying the server's handshake signature (`CertificateVerify` in TLS 1.3,
@@ -85,6 +86,8 @@ pub struct Negotiated {
     pub alpn: Option<Vec<u8>>,
     /// Stapled OCSP response (raw DER, not parsed or validated); `None` if the server stapled nothing.
     pub ocsp_response: Option<Vec<u8>>,
+    /// The server's request for a client certificate; `None` if it requested none.
+    pub client_auth: Option<ClientAuthRequest>,
     /// From sending the `ClientHello` to receiving the server's `Finished`.
     pub handshake_time: Duration,
 }
@@ -171,6 +174,9 @@ pub struct HandshakeOptions {
     pub send_sni: bool,
     /// ALPN protocol IDs to offer, in preference order; empty to send no ALPN extension.
     pub alpn: Vec<Vec<u8>>,
+    /// Certificate to authenticate with if the server requests one (`--client-cert`); without, an empty
+    /// certificate is sent.
+    pub client_identity: Option<ClientIdentity>,
     /// Limit for the whole handshake.
     pub timeout: Duration,
 }
@@ -228,12 +234,13 @@ where
     };
     let provider = Arc::new(aws_lc_rs::default_provider());
     let verifier = Arc::new(CaptureVerifier::new(&provider));
+    let client_auth = Arc::new(CaptureClientAuth::new(options.client_identity.as_ref()));
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(HandshakeError::Tls)?
         .dangerous()
         .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)
-        .with_no_client_auth();
+        .with_client_cert_resolver(Arc::clone(&client_auth) as Arc<dyn ResolvesClientCert>);
     // Every check is a fresh, independent handshake.
     config.resumption = Resumption::disabled();
     config.enable_sni = options.send_sni;
@@ -255,6 +262,7 @@ where
         group: conn.negotiated_key_exchange_group().map(SupportedKxGroup::name),
         alpn: conn.alpn_protocol().map(<[u8]>::to_vec),
         ocsp_response: verifier.ocsp_response(),
+        client_auth: client_auth.request(),
         handshake_time,
     };
     let chain = conn.peer_certificates().map_or_default(<[_]>::to_vec);
@@ -344,6 +352,8 @@ impl ServerCertVerifier for CaptureVerifier {
 mod tests {
     use tls_check_testkit::{self as testkit, Identity, ProtocolVersion, TLS12, TLS13};
 
+    use crate::client_auth::ClientCertFiles;
+
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -353,7 +363,100 @@ mod tests {
     }
 
     fn opts(host: &Host) -> HandshakeOptions {
-        HandshakeOptions { server_name: host.clone(), send_sni: true, alpn: Vec::new(), timeout: TIMEOUT }
+        HandshakeOptions {
+            server_name: host.clone(),
+            send_sni: true,
+            alpn: Vec::new(),
+            client_identity: None,
+            timeout: TIMEOUT,
+        }
+    }
+
+    fn client_identity(identity: &Identity) -> ClientIdentity {
+        let files = ClientCertFiles { cert: "client.pem".into(), key: "client.key".into() };
+        ClientIdentity::new(identity.chain.clone(), identity.key.clone_key(), &files).unwrap()
+    }
+
+    /// Server for `example.com` requesting a client certificate issued by `client_root`.
+    fn mtls_server(
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        client_root: &CertificateDer<'static>,
+        mandatory: bool,
+    ) -> Arc<rustls::ServerConfig> {
+        let identity = testkit::self_signed(&["example.com"]);
+        testkit::server_config_with_client_auth(
+            identity,
+            versions,
+            std::slice::from_ref(client_root),
+            mandatory,
+        )
+    }
+
+    #[tokio::test]
+    async fn no_client_auth_request_by_default() {
+        let config = testkit::server_config(testkit::self_signed(&["example.com"]), &[&TLS13]);
+        let (client, _server) = testkit::serve(config);
+        let done = handshake(client, &opts(&name("example.com"))).await.unwrap();
+        assert_eq!(done.negotiated.client_auth, None);
+    }
+
+    #[tokio::test]
+    async fn records_client_auth_request_without_identity() {
+        let client_pki = testkit::Pki::new(&["client.example"]);
+        for versions in [&[&TLS13], &[&TLS12]] {
+            let (client, server) = testkit::serve(mtls_server(versions, &client_pki.root, false));
+            let done = handshake(client, &opts(&name("example.com"))).await.unwrap();
+            let request = done.negotiated.client_auth.unwrap();
+            assert!(!request.sent);
+            assert_eq!(request.acceptable_cas.len(), 1);
+            // DER `Name`: a SEQUENCE.
+            assert_eq!(request.acceptable_cas[0].first(), Some(&0x30));
+            assert_eq!(server.await.unwrap().unwrap().client_chain, Vec::<CertificateDer<'static>>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_client_certificate_when_requested() {
+        let client_pki = testkit::Pki::new(&["client.example"]);
+        let identity = client_pki.identity(&[&client_pki.leaf, &client_pki.intermediate]);
+        for versions in [&[&TLS13], &[&TLS12]] {
+            let (client, server) = testkit::serve(mtls_server(versions, &client_pki.root, true));
+            let options = HandshakeOptions {
+                client_identity: Some(client_identity(&identity)),
+                ..opts(&name("example.com"))
+            };
+            let done = handshake(client, &options).await.unwrap();
+            assert!(done.negotiated.client_auth.unwrap().sent);
+            assert_eq!(server.await.unwrap().unwrap().client_chain, identity.chain);
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_unused_when_not_requested() {
+        let config = testkit::server_config(testkit::self_signed(&["example.com"]), &[&TLS13]);
+        let (client, server) = testkit::serve(config);
+        let identity = testkit::self_signed(&["client.example"]);
+        let options = HandshakeOptions {
+            client_identity: Some(client_identity(&identity)),
+            ..opts(&name("example.com"))
+        };
+        let done = handshake(client, &options).await.unwrap();
+        assert_eq!(done.negotiated.client_auth, None);
+        assert_eq!(server.await.unwrap().unwrap().client_chain, Vec::<CertificateDer<'static>>::new());
+    }
+
+    #[tokio::test]
+    async fn mandatory_client_auth_without_identity() {
+        let client_pki = testkit::Pki::new(&["client.example"]);
+        // TLS 1.2: the server rejects the empty certificate before its `Finished`.
+        let (client, _server) = testkit::serve(mtls_server(&[&TLS12], &client_pki.root, true));
+        let err = handshake(client, &opts(&name("example.com"))).await.unwrap_err();
+        assert!(matches!(err, HandshakeError::Tls(_)), "{err:?}");
+        // TLS 1.3: the client's handshake completes before the server judges its (empty) certificate.
+        let (client, server) = testkit::serve(mtls_server(&[&TLS13], &client_pki.root, true));
+        let done = handshake(client, &opts(&name("example.com"))).await.unwrap();
+        assert!(!done.negotiated.client_auth.unwrap().sent);
+        assert!(server.await.unwrap().is_err());
     }
 
     #[tokio::test]
@@ -545,6 +648,7 @@ mod tests {
             group: None,
             alpn: None,
             ocsp_response: None,
+            client_auth: None,
             handshake_time: Duration::ZERO,
         };
         let [finding] = base.findings().try_into().unwrap();
@@ -598,6 +702,7 @@ mod tests {
             group: None,
             alpn: Some(b"h2".to_vec()),
             ocsp_response: None,
+            client_auth: None,
             handshake_time: Duration::ZERO,
         };
         assert_eq!(negotiated.version_name(), "0x7f1c");

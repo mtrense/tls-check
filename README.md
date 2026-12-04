@@ -72,8 +72,8 @@ The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1
 | `--starttls <proto>` | Upgrade via STARTTLS: `smtp`, `imap`, `pop3`, `ftp`, `xmpp`, `ldap`, `postgres` |
 | `--no-starttls` | Force direct TLS even on well-known STARTTLS ports |
 | `--alpn <list>` | Comma-separated ALPN protocols to offer, `--alpn ''` for none (default `h2,http/1.1` on the HTTPS ports 443 and 8443, none otherwise) |
-| `--client-cert <pem>` | Client certificate (chain) for mutual TLS |
-| `--client-key <pem>` | Private key for `--client-cert` |
+| `--client-cert <pem>` | Client certificate (chain, leaf first) for mutual TLS, sent only if the server requests one; the output always shows whether the server requested a client certificate and which CAs it accepts |
+| `--client-key <pem>` | Unencrypted private key (PKCS#8, PKCS#1 or SEC1) for `--client-cert` |
 | `--ca-file <pem>` | Validate against these roots only, instead of the system and Mozilla stores |
 | `--timeout <dur>` | Connect/handshake timeout, e.g. `5s`, `500ms` (default `10s`) |
 | `--warn-days <n>` | Warn when the certificate expires in fewer than `n` days (overrides the relative default) |
@@ -158,7 +158,7 @@ Each finding carries a stable machine-readable ID (e.g. `cert.expired`, `kx.no_p
 
 ### JSON output
 
-`--json` prints the complete report as one pretty-printed JSON document on stdout (never colored); the exit code is the same as without `--json`. If the check cannot be performed (exit code `3`), stdout carries `{"schema_version": 1, "target": …, "error": {"kind": "dns"|"connect"|"handshake"|"trust_store"|"runtime", "message": "<message>"}}` instead and the message is also printed to stderr. Usage errors (exit code `4`) print nothing on stdout.
+`--json` prints the complete report as one pretty-printed JSON document on stdout (never colored); the exit code is the same as without `--json`. If the check cannot be performed (exit code `3`), stdout carries `{"schema_version": 1, "target": …, "error": {"kind": "dns"|"connect"|"handshake"|"trust_store"|"client_cert"|"runtime", "message": "<message>"}}` instead and the message is also printed to stderr. Usage errors (exit code `4`) print nothing on stdout.
 
 The report lists the target's `addresses` and one entry per checked address in `endpoints` (only the address connected to, or every address with `--all-ips`): `{"status": "checked", "peer", "connect_time_ms", "handshake", "chain", "trust", "findings"}` or `{"status": "failed", "peer", "error": {"kind", "message"}}`. Findings about one endpoint's handshake and certificates are in its `findings`; the top-level `findings` hold the rest (DNS, skipped or failed addresses, trust stores, differences between addresses). The exit code reflects all of them.
 

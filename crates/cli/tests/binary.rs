@@ -261,3 +261,51 @@ fn alpn_list_is_offered_and_the_selected_protocol_shown() {
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(stdout(&out).contains(r#""alpn": "http/1.1""#), "{}", stdout(&out));
 }
+
+#[test]
+fn client_certificate_is_sent_when_the_server_requires_one() {
+    let identity = testkit::with_intermediate(&["127.0.0.1"]);
+    let root = identity.root.clone().unwrap();
+    let client = testkit::with_intermediate(&["client.example"]);
+    let chain: String = client.chain.iter().map(|c| testkit::pem(c)).collect();
+    let cert = testkit::temp_file("mtls-client.pem", chain.as_bytes());
+    let key = testkit::temp_file("mtls-client.key", testkit::key_pem(&client).as_bytes());
+    // TLS 1.2: without a client certificate the server would abort the handshake.
+    let config = testkit::server_config_with_client_auth(
+        identity,
+        &[&testkit::TLS12],
+        std::slice::from_ref(client.root.as_ref().unwrap()),
+        true,
+    );
+
+    let out = check_loopback_with(
+        &["--no-color", "--client-cert", cert.to_str().unwrap(), "--client-key", key.to_str().unwrap()],
+        config,
+        &root,
+        "mtls.pem",
+    );
+
+    let stdout = stdout(&out);
+    assert!(stdout.contains("\n  Client auth  requested, certificate sent\n"), "{stdout}");
+    assert!(stdout.contains("\n  Client CAs   CN=Test Root\n"), "{stdout}");
+}
+
+#[test]
+fn unusable_client_key_exits_3_with_client_cert_error() {
+    let client = testkit::self_signed(&["client.example"]);
+    let cert = testkit::temp_file("bad-key-client.pem", testkit::pem(&client.chain[0]).as_bytes());
+
+    let out = tls_check(&[
+        "--json",
+        "--client-cert",
+        cert.to_str().unwrap(),
+        "--client-key",
+        cert.to_str().unwrap(),
+        "127.0.0.1:1",
+    ]);
+
+    assert_eq!(out.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("error: --client-key "), "{err}");
+    assert!(stdout(&out).contains(r#""kind": "client_cert""#), "{}", stdout(&out));
+}

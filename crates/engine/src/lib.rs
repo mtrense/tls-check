@@ -19,14 +19,14 @@ use tls_check_cert as cert;
 use tls_check_cert::TrustStores;
 pub use tls_check_cert::{ExpiryThresholds, TrustStoreError};
 use tls_check_model::{
-    CheckedEndpoint, CodePoint, Endpoint, ErrorInfo, ErrorKind, FailedEndpoint, Finding, FindingId,
-    Handshake, Host, Report, Severity, Target,
+    CheckedEndpoint, ClientAuthRequest, CodePoint, Endpoint, ErrorInfo, ErrorKind, FailedEndpoint, Finding,
+    FindingId, Handshake, Host, Report, Severity, Target,
 };
-pub use tls_check_net::Family;
 use tls_check_net::{
-    self as net, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated, Resolution,
-    SystemResolver,
+    self as net, ClientIdentity, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated,
+    Resolution, SystemResolver,
 };
+pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -52,6 +52,8 @@ pub struct Options {
     /// `--alpn`: ALPN protocols to offer, in preference order (empty: none); `None` for the default by
     /// port, see [`default_alpn`].
     pub alpn: Option<Vec<String>>,
+    /// `--client-cert` / `--client-key`: authenticate with this certificate if the server requests one.
+    pub client_cert: Option<ClientCertFiles>,
 }
 
 /// Ports treated as HTTPS: the default ALPN offer applies (and, later, the HSTS check).
@@ -83,6 +85,8 @@ pub enum CheckError {
     Runtime(io::Error),
     /// `--ca-file` cannot be used.
     TrustStore(TrustStoreError),
+    /// `--client-cert` / `--client-key` cannot be used.
+    ClientCert(ClientIdentityError),
     Dns(DnsError),
     Connect(ConnectError),
     Handshake(HandshakeError),
@@ -94,6 +98,7 @@ impl CheckError {
         match self {
             CheckError::Runtime(_) => ErrorKind::Runtime,
             CheckError::TrustStore(_) => ErrorKind::TrustStore,
+            CheckError::ClientCert(_) => ErrorKind::ClientCert,
             CheckError::Dns(_) => ErrorKind::Dns,
             CheckError::Connect(_) => ErrorKind::Connect,
             CheckError::Handshake(_) => ErrorKind::Handshake,
@@ -106,6 +111,7 @@ impl fmt::Display for CheckError {
         match self {
             CheckError::Runtime(e) => write!(f, "cannot start the async runtime: {e}"),
             CheckError::TrustStore(e) => e.fmt(f),
+            CheckError::ClientCert(e) => e.fmt(f),
             CheckError::Dns(e) => e.fmt(f),
             CheckError::Connect(e) => e.fmt(f),
             CheckError::Handshake(e) => e.fmt(f),
@@ -118,6 +124,12 @@ impl std::error::Error for CheckError {}
 impl From<TrustStoreError> for CheckError {
     fn from(e: TrustStoreError) -> Self {
         CheckError::TrustStore(e)
+    }
+}
+
+impl From<ClientIdentityError> for CheckError {
+    fn from(e: ClientIdentityError) -> Self {
+        CheckError::ClientCert(e)
     }
 }
 
@@ -157,10 +169,20 @@ pub fn quick_blocking(target: &Target, options: &Options) -> Result<Report, Chec
 /// # Errors
 ///
 /// With `--all-ips`, connection and handshake errors abort only if every address fails.
-/// [`CheckError`] if `--ca-file` cannot be used, or resolution, connection or handshake fails.
+/// [`CheckError`] if `--ca-file` or `--client-cert`/`--client-key` cannot be used, or resolution, connection or handshake fails.
 pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckError> {
     let stores = TrustStores::load(options.ca_file.as_deref())?;
-    quick_with(SystemResolver::new, &Tcp, target, options, &stores, OffsetDateTime::now_utc()).await
+    let client = options.client_cert.as_ref().map(ClientIdentity::from_pem_files).transpose()?;
+    quick_with(
+        SystemResolver::new,
+        &Tcp,
+        target,
+        options,
+        &stores,
+        OffsetDateTime::now_utc(),
+        client.as_ref(),
+    )
+    .await
 }
 
 /// Opens the transport to the target; [`Tcp`] in production, fakes in tests.
@@ -199,12 +221,13 @@ async fn quick_with<C: Connector, L: Lookup>(
     options: &Options,
     stores: &TrustStores,
     now: OffsetDateTime,
+    client: Option<&ClientIdentity>,
 ) -> Result<Report, CheckError> {
     let resolution = match (options.ip, &target.host) {
         (Some(ip), _) | (None, &Host::Ip(ip)) => Resolution { addresses: vec![ip], partial_failure: None },
         (None, host @ Host::Name(_)) => net::resolve(&make_lookup()?, host, options.family).await?,
     };
-    let check = EndpointCheck { connector, target, options, stores, now };
+    let check = EndpointCheck { connector, target, options, stores, now, client };
 
     let mut report = Report::new(target.clone());
     report.findings.extend(resolution.findings());
@@ -268,6 +291,7 @@ struct EndpointCheck<'a, C> {
     options: &'a Options,
     stores: &'a TrustStores,
     now: OffsetDateTime,
+    client: Option<&'a ClientIdentity>,
 }
 
 impl<C: Connector> EndpointCheck<'_, C> {
@@ -294,6 +318,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
                 .into_iter()
                 .map(String::into_bytes)
                 .collect(),
+            client_identity: self.client.cloned(),
             timeout: options.timeout,
         };
         let handshaken = net::handshake(connected.stream, &handshake_options).await?;
@@ -341,6 +366,10 @@ fn handshake_summary(sni: Option<String>, negotiated: &Negotiated) -> Handshake 
             .map(|(group, name)| CodePoint::new(u16::from(group), name)),
         alpn: negotiated.alpn_name(),
         ocsp_stapled: negotiated.ocsp_response.is_some(),
+        client_auth: negotiated.client_auth.as_ref().map(|request| ClientAuthRequest {
+            acceptable_cas: request.acceptable_cas.iter().map(|dn| cert::format_name(dn)).collect(),
+            sent: request.sent,
+        }),
         // Counted from the certificate / stapled OCSP response in M2/M6.
         sct_count: None,
         handshake_time: negotiated.handshake_time,
@@ -376,6 +405,7 @@ mod tests {
             family: None,
             all_ips: false,
             alpn: None,
+            client_cert: None,
         }
     }
 
@@ -564,7 +594,8 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
         let target: Target = "example.com".parse().unwrap();
 
-        let report = quick_with(|| Ok(dns), &connector, &target, &options(), &stores, now()).await.unwrap();
+        let report =
+            quick_with(|| Ok(dns), &connector, &target, &options(), &stores, now(), None).await.unwrap();
 
         assert_eq!(connector.asked(), (vec!["192.0.2.1".parse().unwrap()], 443, TIMEOUT));
         assert_eq!(report.target, target);
@@ -580,11 +611,49 @@ mod tests {
         assert_eq!(handshake.alpn, None);
         assert!(!handshake.ocsp_stapled);
         assert_eq!(handshake.sct_count, None);
+        assert_eq!(handshake.client_auth, None);
         assert_eq!(findings(&report), []);
         assert_eq!(report.worst_severity(), None);
         assert_eq!(endpoint(&report).chain.len(), 2);
         assert_eq!(cert(&report, 0).subject_alt_names, [AltName::Dns("example.com".into())]);
         assert_eq!(report.grade, None);
+    }
+
+    #[tokio::test]
+    async fn reports_client_auth_request_and_sends_the_client_certificate() {
+        let client_pki = testkit::Pki::new(&["client.example"]);
+        let client_identity = client_pki.identity(&[&client_pki.leaf, &client_pki.intermediate]);
+        let files = ClientCertFiles { cert: "c.pem".into(), key: "k.pem".into() };
+        let client = ClientIdentity::new(client_identity.chain, client_identity.key, &files).unwrap();
+        for (identity, sent) in [(None, false), (Some(&client), true)] {
+            let config = testkit::server_config_with_client_auth(
+                testkit::self_signed(&["example.com"]),
+                &[&TLS13],
+                std::slice::from_ref(&client_pki.root),
+                false,
+            );
+            let (stream, server) = testkit::serve(config);
+            let connector = FakeConnector::connected(stream, "192.0.2.1:443", &[]);
+            let target: Target = "example.com".parse().unwrap();
+
+            let report = quick_with(
+                || Ok(dns_v4("192.0.2.1")),
+                &connector,
+                &target,
+                &options(),
+                &no_stores(),
+                now(),
+                identity,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                endpoint(&report).handshake.client_auth,
+                Some(ClientAuthRequest { acceptable_cas: vec!["CN=Test Root".into()], sent })
+            );
+            assert_eq!(server.await.unwrap().unwrap().client_chain.is_empty(), !sent);
+        }
     }
 
     #[tokio::test]
@@ -601,6 +670,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -625,6 +695,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -647,6 +718,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -669,6 +741,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -692,6 +765,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -724,6 +798,7 @@ mod tests {
             &options,
             &stores,
             now,
+            None,
         )
         .await
         .unwrap();
@@ -747,6 +822,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -768,6 +844,7 @@ mod tests {
             &options,
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -827,6 +904,7 @@ mod tests {
             &options,
             &no_stores(),
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -878,6 +956,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -903,6 +982,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -927,7 +1007,8 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.2:8443", &["192.0.2.1:8443"]);
         let target: Target = "example.com:8443".parse().unwrap();
 
-        let report = quick_with(|| Ok(dns), &connector, &target, &options(), &stores, now()).await.unwrap();
+        let report =
+            quick_with(|| Ok(dns), &connector, &target, &options(), &stores, now(), None).await.unwrap();
 
         assert_eq!(
             ids(&report),
@@ -957,10 +1038,17 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
         let options = Options { family: Some(Family::Ipv4), ..options() };
 
-        let report =
-            quick_with(|| Ok(dns), &connector, &"example.com".parse().unwrap(), &options, &stores, now())
-                .await
-                .unwrap();
+        let report = quick_with(
+            || Ok(dns),
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options,
+            &stores,
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
 
         let v4: IpAddr = "192.0.2.1".parse().unwrap();
         assert_eq!(connector.asked().0, [v4]);
@@ -981,6 +1069,7 @@ mod tests {
             &options,
             &no_stores(),
             now(),
+            None,
         )
         .await
         .unwrap_err();
@@ -998,9 +1087,10 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
         let target = "example.com".parse().unwrap();
 
-        let report = quick_with(|| Ok(dns_v4("192.0.2.1")), &connector, &target, &options(), &stores, now())
-            .await
-            .unwrap();
+        let report =
+            quick_with(|| Ok(dns_v4("192.0.2.1")), &connector, &target, &options(), &stores, now(), None)
+                .await
+                .unwrap();
 
         assert_eq!(ids(&report), ["kx.no_pq", "tls.bad_signature", "cert.self_signed"]);
         assert_eq!(findings(&report)[1].severity, Severity::Crit);
@@ -1022,6 +1112,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -1047,6 +1138,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -1069,6 +1161,7 @@ mod tests {
             &options(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -1083,7 +1176,9 @@ mod tests {
         let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
         let target = "example.com".parse().unwrap();
-        quick_with(|| Ok(dns_v4("192.0.2.1")), &connector, &target, &options(), stores, now()).await.unwrap()
+        quick_with(|| Ok(dns_v4("192.0.2.1")), &connector, &target, &options(), stores, now(), None)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1162,10 +1257,17 @@ mod tests {
         let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
         let connector = FakeConnector::connected(client, "192.0.2.9:443", &[]);
 
-        let report =
-            quick_with(no_resolver, &connector, &"192.0.2.9".parse().unwrap(), &options(), &stores, now())
-                .await
-                .unwrap();
+        let report = quick_with(
+            no_resolver,
+            &connector,
+            &"192.0.2.9".parse().unwrap(),
+            &options(),
+            &stores,
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(report.addresses, ["192.0.2.9".parse::<IpAddr>().unwrap()]);
     }
@@ -1184,7 +1286,8 @@ mod tests {
         let options = Options { ip: Some("192.0.2.7".parse().unwrap()), ..options() };
         let target: Target = "example.com:8443".parse().unwrap();
 
-        let report = quick_with(no_resolver, &connector, &target, &options, &stores, now()).await.unwrap();
+        let report =
+            quick_with(no_resolver, &connector, &target, &options, &stores, now(), None).await.unwrap();
 
         let pinned: IpAddr = "192.0.2.7".parse().unwrap();
         assert_eq!(connector.asked(), (vec![pinned], 8443, TIMEOUT));
@@ -1204,10 +1307,17 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.7:443", &[]);
         let options = Options { ip: Some("192.0.2.7".parse().unwrap()), ..options() };
 
-        let report =
-            quick_with(no_resolver, &connector, &"example.com".parse().unwrap(), &options, &stores, now())
-                .await
-                .unwrap();
+        let report = quick_with(
+            no_resolver,
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options,
+            &stores,
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(ids(&report), ["cert.hostname_mismatch"]);
         assert!(findings(&report)[0].title.contains("example.com"), "{}", findings(&report)[0].title);
@@ -1225,10 +1335,17 @@ mod tests {
             ..options()
         };
 
-        let report =
-            quick_with(no_resolver, &connector, &"example.com".parse().unwrap(), &options, &stores, now())
-                .await
-                .unwrap();
+        let report = quick_with(
+            no_resolver,
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options,
+            &stores,
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(connector.asked().0, ["2001:db8::7".parse::<IpAddr>().unwrap()]);
         assert_eq!(server.await.unwrap().unwrap().sni.as_deref(), Some("internal.example"));
@@ -1242,10 +1359,17 @@ mod tests {
         let connector = FakeConnector::connected(client, "192.0.2.7:443", &[]);
         let options = Options { ip: Some("192.0.2.7".parse().unwrap()), ..options() };
 
-        let report =
-            quick_with(no_resolver, &connector, &"192.0.2.9".parse().unwrap(), &options, &no_stores(), now())
-                .await
-                .unwrap();
+        let report = quick_with(
+            no_resolver,
+            &connector,
+            &"192.0.2.9".parse().unwrap(),
+            &options,
+            &no_stores(),
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(connector.asked().0, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
         assert!(!ids(&report).contains(&"cert.hostname_mismatch"), "{:?}", ids(&report));
@@ -1262,6 +1386,7 @@ mod tests {
             &options(),
             &no_stores(),
             now(),
+            None,
         )
         .await
         .unwrap_err();
@@ -1282,6 +1407,7 @@ mod tests {
             &options(),
             &no_stores(),
             now(),
+            None,
         )
         .await
         .unwrap_err();
@@ -1308,6 +1434,7 @@ mod tests {
             &all_ips(),
             &stores,
             now(),
+            None,
         )
         .await
         .unwrap();
@@ -1337,8 +1464,9 @@ mod tests {
         let lookup = dns(&["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"], &[]);
         let target: Target = "example.com".parse().unwrap();
 
-        let report =
-            quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now()).await.unwrap();
+        let report = quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now(), None)
+            .await
+            .unwrap();
 
         assert_eq!(
             status(&report),
@@ -1383,7 +1511,7 @@ mod tests {
         let lookup = dns(&["192.0.2.1", "192.0.2.2"], &[]);
         let target: Target = "example.com".parse().unwrap();
 
-        let err = quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now())
+        let err = quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now(), None)
             .await
             .unwrap_err();
 
@@ -1397,7 +1525,7 @@ mod tests {
         let connector = PerAddressConnector::new().unreachable("192.0.2.1").serving("192.0.2.2", smtp);
         let lookup = dns(&["192.0.2.1", "192.0.2.2"], &[]);
 
-        let err = quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now())
+        let err = quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now(), None)
             .await
             .unwrap_err();
 
@@ -1418,6 +1546,7 @@ mod tests {
             &options(),
             &no_stores(),
             now(),
+            None,
         )
         .await
         .unwrap_err();
@@ -1438,6 +1567,7 @@ mod tests {
             &options(),
             &no_stores(),
             now(),
+            None,
         )
         .await
         .unwrap_err();
@@ -1478,6 +1608,19 @@ mod tests {
 
         assert!(matches!(err, CheckError::TrustStore(TrustStoreError::File { .. })), "{err:?}");
         assert!(err.to_string().starts_with("--ca-file /nonexistent/ca.pem: "), "{err}");
+    }
+
+    #[test]
+    fn unusable_client_cert_aborts_before_any_network_access() {
+        let client_cert =
+            Some(ClientCertFiles { cert: "/nonexistent/c.pem".into(), key: "/nonexistent/k.pem".into() });
+        let options = Options { client_cert, ..options() };
+
+        let err = quick_blocking(&"127.0.0.1:1".parse().unwrap(), &options).unwrap_err();
+
+        assert!(matches!(err, CheckError::ClientCert(ClientIdentityError::CertFile { .. })), "{err:?}");
+        assert_eq!(err.kind(), ErrorKind::ClientCert);
+        assert!(err.to_string().starts_with("--client-cert /nonexistent/c.pem: "), "{err}");
     }
 
     #[test]

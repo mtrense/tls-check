@@ -1,9 +1,11 @@
 //! Target host I/O: DNS, TCP connect, STARTTLS dialogs, rustls handshake capture, HSTS request and the network policy gate enforcing `--offline`.
 
+pub mod client_auth;
 pub mod dns;
 pub mod tcp;
 pub mod tls;
 
+pub use client_auth::{ClientAuthRequest, ClientCertFiles, ClientIdentity, ClientIdentityError};
 pub use dns::{DnsError, Family, Lookup, LookupError, PartialFailure, Resolution, SystemResolver, resolve};
 pub use tcp::{AttemptError, ConnectError, Connected, FailedAttempt, connect};
 pub use tls::{

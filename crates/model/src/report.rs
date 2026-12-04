@@ -122,12 +122,24 @@ pub struct Handshake {
     pub key_exchange_group: Option<CodePoint>,
     pub alpn: Option<String>,
     pub ocsp_stapled: bool,
+    /// The server's request for a client certificate (mutual TLS); `None` if it requested none.
+    pub client_auth: Option<ClientAuthRequest>,
     /// Signed certificate timestamps seen; `None` while they are not counted.
     pub sct_count: Option<usize>,
     /// From sending the `ClientHello` to the completed handshake, in milliseconds.
     #[serde(rename = "handshake_time_ms", with = "millis")]
     #[schemars(rename = "handshake_time_ms", with = "millis::Millis")]
     pub handshake_time: Duration,
+}
+
+/// A server's request for a client certificate (`CertificateRequest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClientAuthRequest {
+    /// Distinguished names of the CAs whose client certificates the server accepts, as sent by the server
+    /// (RFC 4514 style, hex if unparseable); empty if the server named none.
+    pub acceptable_cas: Vec<String>,
+    /// Whether a client certificate (`--client-cert`) was sent in response.
+    pub sent: bool,
 }
 
 /// One entry of the presented chain: a parsed certificate or a placeholder for one that could not be
@@ -400,6 +412,8 @@ pub enum ErrorKind {
     Runtime,
     /// The `--ca-file` trust store cannot be used.
     TrustStore,
+    /// `--client-cert` / `--client-key` cannot be used.
+    ClientCert,
     /// The hostname could not be resolved.
     Dns,
     /// No address could be connected to.
@@ -683,9 +697,23 @@ mod tests {
             key_exchange_group: Some(CodePoint::new(0x11ec, "X25519MLKEM768")),
             alpn: Some("h2".into()),
             ocsp_stapled: false,
+            client_auth: None,
             sct_count: Some(2),
             handshake_time: Duration::from_millis(30),
         }
+    }
+
+    #[test]
+    fn client_auth_request_json() {
+        let request = ClientAuthRequest { acceptable_cas: vec!["CN=Test Root".into()], sent: true };
+        let hs = Handshake { client_auth: Some(request), ..handshake() };
+        let json = serde_json::to_value(&hs).unwrap();
+        assert_eq!(
+            json["client_auth"],
+            serde_json::json!({"acceptable_cas": ["CN=Test Root"], "sent": true})
+        );
+        assert_eq!(serde_json::from_value::<Handshake>(json).unwrap(), hs);
+        assert_eq!(serde_json::to_value(handshake()).unwrap()["client_auth"], serde_json::Value::Null);
     }
 
     fn checked(peer: &str, severities: &[Severity]) -> CheckedEndpoint {
@@ -786,13 +814,14 @@ mod tests {
         let kinds = [
             ErrorKind::Runtime,
             ErrorKind::TrustStore,
+            ErrorKind::ClientCert,
             ErrorKind::Dns,
             ErrorKind::Connect,
             ErrorKind::Handshake,
         ];
         assert_eq!(
             serde_json::to_string(&kinds).unwrap(),
-            r#"["runtime","trust_store","dns","connect","handshake"]"#
+            r#"["runtime","trust_store","client_cert","dns","connect","handshake"]"#
         );
     }
 

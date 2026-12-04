@@ -86,6 +86,7 @@ mod tests {
                 key_exchange_group: None,
                 alpn: None,
                 ocsp_stapled: false,
+                client_auth: None,
                 sct_count: None,
                 handshake_time: Duration::ZERO,
             },

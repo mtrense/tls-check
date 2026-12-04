@@ -14,6 +14,9 @@ Handshake
   Group        X25519
   ALPN         -
   OCSP         stapled
+  Client auth  requested, no certificate sent
+  Client CAs   CN=Example Client CA
+               O=Example, CN=Other Client CA
   Time         31 ms
 
 Certificate

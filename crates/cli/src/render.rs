@@ -100,6 +100,18 @@ fn endpoint_sections(
     if let Some(count) = hs.sct_count {
         row(out, "SCTs", count)?;
     }
+    row(
+        out,
+        "Client auth",
+        match &hs.client_auth {
+            None => "not requested",
+            Some(request) if request.sent => "requested, certificate sent",
+            Some(_) => "requested, no certificate sent",
+        },
+    )?;
+    for (i, ca) in hs.client_auth.iter().flat_map(|r| &r.acceptable_cas).enumerate() {
+        row(out, if i == 0 { "Client CAs" } else { "" }, ca)?;
+    }
     row(out, "Time", millis(hs.handshake_time))?;
 
     if endpoint.chain.is_empty() {
@@ -221,8 +233,8 @@ mod tests {
 
     use time::OffsetDateTime;
     use tls_check_model::{
-        AltName, Certificate, CodePoint, ErrorInfo, ErrorKind, FailedEndpoint, FindingId, Fingerprints,
-        Handshake, PublicKey, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
+        AltName, Certificate, ClientAuthRequest, CodePoint, ErrorInfo, ErrorKind, FailedEndpoint, FindingId,
+        Fingerprints, Handshake, PublicKey, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
     };
     use tls_check_net::DnsError;
 
@@ -242,6 +254,7 @@ mod tests {
             key_exchange_group: Some(CodePoint::new(0x001d, "X25519")),
             alpn: None,
             ocsp_stapled: true,
+            client_auth: None,
             sct_count: None,
             handshake_time: Duration::from_millis(31),
         }
@@ -313,7 +326,12 @@ mod tests {
             )),
             ChainEntry::Parsed(certificate("CN=Example CA", "CN=Example Root", &[])),
         ];
-        report.endpoints = vec![checked("192.0.2.1:443", handshake(), chain, vec![no_pq()])];
+        let client_auth = ClientAuthRequest {
+            acceptable_cas: vec!["CN=Example Client CA".into(), "O=Example, CN=Other Client CA".into()],
+            sent: false,
+        };
+        let handshake = Handshake { client_auth: Some(client_auth), ..handshake() };
+        report.endpoints = vec![checked("192.0.2.1:443", handshake, chain, vec![no_pq()])];
         report.findings = vec![Finding::new(
             FindingId::TcpUnreachableAddress,
             Severity::Info,
@@ -371,6 +389,7 @@ mod tests {
             key_exchange_group: None,
             alpn: Some("h2".into()),
             ocsp_stapled: false,
+            client_auth: Some(ClientAuthRequest { acceptable_cas: Vec::new(), sent: true }),
             sct_count: None,
             handshake_time: Duration::ZERO,
         };
@@ -453,7 +472,7 @@ mod tests {
         let handshake = Handshake { sct_count: Some(2), ..handshake() };
         report.endpoints = vec![checked("192.0.2.1:443", handshake, Vec::new(), Vec::new())];
         let out = render(&report, false);
-        assert!(out.contains("  OCSP         stapled\n  SCTs         2\n  Time         31 ms\n"), "{out}");
+        assert!(out.contains("  OCSP         stapled\n  SCTs         2\n  Client auth  not requested\n  Time         31 ms\n"), "{out}");
     }
 
     #[test]

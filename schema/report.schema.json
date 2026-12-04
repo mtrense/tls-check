@@ -216,6 +216,27 @@
       ],
       "type": "object"
     },
+    "ClientAuthRequest": {
+      "description": "A server's request for a client certificate (`CertificateRequest`).",
+      "properties": {
+        "acceptable_cas": {
+          "description": "Distinguished names of the CAs whose client certificates the server accepts, as sent by the server\n(RFC 4514 style, hex if unparseable); empty if the server named none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sent": {
+          "description": "Whether a client certificate (`--client-cert`) was sent in response.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "acceptable_cas",
+        "sent"
+      ],
+      "type": "object"
+    },
     "CodePoint": {
       "description": "A TLS registry value: IANA code point plus display name (hex code point if unnamed).\n\nDisplays as its name. Placeholder until the M7 registry types exist.",
       "properties": {
@@ -294,6 +315,11 @@
         {
           "const": "trust_store",
           "description": "The `--ca-file` trust store cannot be used.",
+          "type": "string"
+        },
+        {
+          "const": "client_cert",
+          "description": "`--client-cert` / `--client-key` cannot be used.",
           "type": "string"
         },
         {
@@ -513,6 +539,17 @@
         "cipher_suite": {
           "$ref": "#/$defs/CodePoint",
           "description": "IANA cipher suite, e.g. `0x1301` `TLS_AES_128_GCM_SHA256`."
+        },
+        "client_auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientAuthRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The server's request for a client certificate (mutual TLS); `None` if it requested none."
         },
         "handshake_time_ms": {
           "description": "From sending the `ClientHello` to the completed handshake, in milliseconds.",

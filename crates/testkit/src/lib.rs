@@ -7,11 +7,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-use rustls::ServerConfig;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{Acceptor, ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use rustls::{RootCertStore, ServerConfig};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
@@ -267,6 +269,16 @@ impl rcgen::SigningKey for FakeRsa {
 
 /// `der` as a PEM `CERTIFICATE` block.
 pub fn pem(der: &[u8]) -> String {
+    pem_block("CERTIFICATE", der)
+}
+
+/// `identity`'s key as a PEM `PRIVATE KEY` (PKCS#8) block.
+pub fn key_pem(identity: &Identity) -> String {
+    pem_block("PRIVATE KEY", identity.key.secret_der())
+}
+
+/// `der` as a PEM block with `label`.
+pub fn pem_block(label: &str, der: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = Vec::new();
     for chunk in der.chunks(3) {
@@ -276,12 +288,14 @@ pub fn pem(der: &[u8]) -> String {
             encoded.push(if i <= chunk.len() { ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] } else { b'=' });
         }
     }
-    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    let mut out = format!("-----BEGIN {label}-----\n");
     for line in encoded.chunks(64) {
         out.push_str(std::str::from_utf8(line).unwrap());
         out.push('\n');
     }
-    out.push_str("-----END CERTIFICATE-----\n");
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
     out
 }
 
@@ -309,7 +323,27 @@ pub fn server_config(
     identity: Identity,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Arc<ServerConfig> {
-    server_with_provider(identity, versions, aws_lc_rs::default_provider())
+    server_with_provider(identity, versions, aws_lc_rs::default_provider(), None)
+}
+
+/// Like [`server_config`], but the server requests a client certificate issued by one of `client_roots`
+/// (named as acceptable CAs in its `CertificateRequest`); with `mandatory` it aborts the handshake without
+/// one, otherwise it continues anonymously.
+pub fn server_config_with_client_auth(
+    identity: Identity,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    client_roots: &[CertificateDer<'static>],
+    mandatory: bool,
+) -> Arc<ServerConfig> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let mut roots = RootCertStore::empty();
+    for root in client_roots {
+        roots.add(root.clone()).unwrap();
+    }
+    let builder = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider));
+    let builder = if mandatory { builder } else { builder.allow_unauthenticated() };
+    let verifier = builder.build().unwrap();
+    server_with_provider(identity, versions, Arc::unwrap_or_clone(provider), Some(verifier))
 }
 
 /// Like [`server_config`], but the server only supports the key exchange `groups` (in that order).
@@ -328,23 +362,25 @@ pub fn server_config_with_groups(
                 .unwrap_or_else(|| panic!("unsupported group {group:?}"))
         })
         .collect();
-    server_with_provider(identity, versions, provider)
+    server_with_provider(identity, versions, provider, None)
 }
 
 fn server_with_provider(
     identity: Identity,
     versions: &[&'static rustls::SupportedProtocolVersion],
     provider: CryptoProvider,
+    client_verifier: Option<Arc<dyn ClientCertVerifier>>,
 ) -> Arc<ServerConfig> {
     let provider = Arc::new(provider);
     let signing_key = provider.key_provider.load_private_key(identity.key).unwrap();
     let mut certified = CertifiedKey::new(identity.chain, signing_key);
     certified.ocsp = identity.ocsp;
-    let mut config = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(versions)
-        .unwrap()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(Unchecked(Arc::new(certified))));
+    let builder = ServerConfig::builder_with_provider(provider).with_protocol_versions(versions).unwrap();
+    let builder = match client_verifier {
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_cert_resolver(Arc::new(Unchecked(Arc::new(certified))));
     // No TLS 1.3 session tickets: the client never resumes, and writing them after the handshake fails
     // with a broken pipe once the client has dropped the connection, failing `serve`'s task.
     config.send_tls13_tickets = 0;
@@ -368,6 +404,8 @@ pub struct Served {
     pub offered_groups: Vec<NamedGroup>,
     /// ALPN protocols offered by the client, in its preference order; empty if it sent no ALPN extension.
     pub offered_alpn: Vec<Vec<u8>>,
+    /// Certificates the client authenticated with (leaf first); empty if it sent none.
+    pub client_chain: Vec<CertificateDer<'static>>,
 }
 
 /// Starts a rustls server on an in-memory stream; returns the client end and the server task.
@@ -387,6 +425,7 @@ pub fn serve(config: Arc<ServerConfig>) -> (DuplexStream, JoinHandle<std::io::Re
             version: conn.protocol_version().unwrap(),
             offered_groups,
             offered_alpn,
+            client_chain: conn.peer_certificates().map_or_default(<[_]>::to_vec),
         };
         Ok(observed)
     });

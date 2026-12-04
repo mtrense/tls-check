@@ -17,6 +17,7 @@ use x509_parser::extensions::GeneralName;
 use x509_parser::oid_registry::{self, OidRegistry};
 use x509_parser::prelude::FromDer;
 use x509_parser::x509::SubjectPublicKeyInfo;
+use x509_parser::x509::X509Name;
 
 use crate::structure::is_self_signed;
 
@@ -83,6 +84,18 @@ pub fn parse(der: &[u8]) -> Result<Certificate, ParseError> {
             not_after: datetime(x509.validity().not_after.timestamp())?,
         },
     })
+}
+
+/// A DER-encoded distinguished name (e.g. an acceptable CA from a `CertificateRequest`) in the same notation
+/// as [`Certificate::subject`](tls_check_model::Certificate), or as hex (`0x…`) if it does not parse.
+pub fn format_name(der: &[u8]) -> String {
+    match X509Name::from_der(der) {
+        Ok((&[], name)) => name.to_string(),
+        _ => der.iter().fold(String::from("0x"), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        }),
+    }
 }
 
 /// Parses every certificate of a chain as sent by the server (leaf first).
@@ -243,6 +256,22 @@ mod tests {
         let mut params = CertificateParams::new(vec!["example.com".to_owned()]).unwrap();
         edit(&mut params);
         params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    #[test]
+    fn formats_der_names() {
+        let der = generate(&rcgen::PKCS_ECDSA_P256_SHA256, |p| {
+            p.distinguished_name = rcgen::DistinguishedName::new();
+            p.distinguished_name.push(DnType::OrganizationName, "Test Org");
+            p.distinguished_name.push(DnType::CommonName, "Test Root");
+        });
+        let (_, x509) = X509Certificate::from_der(&der).unwrap();
+        let name = x509.subject().as_raw();
+        assert_eq!(format_name(name), "O=Test Org, CN=Test Root");
+        assert_eq!(format_name(name), parse(&der).unwrap().subject);
+        assert_eq!(format_name(&[0x01, 0xab]), "0x01ab");
+        let trailing = [name, &[0x00][..]].concat();
+        assert!(format_name(&trailing).starts_with("0x30"));
     }
 
     fn ec_p256() -> Vec<u8> {

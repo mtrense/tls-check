@@ -16,7 +16,7 @@ mod trust;
 
 pub use expiry::{ExpiryThresholds, check_chain_validity, check_expiry};
 pub use hostname::check_hostname;
-pub use parse::{ParseError, ParsedChain, parse, parse_chain};
+pub use parse::{ParseError, ParsedChain, format_name, parse, parse_chain};
 pub use strength::{check_strength, is_weak_key};
 pub use structure::check_structure;
 pub use trust::{TrustCheck, TrustStore, TrustStoreError, TrustStores, check_trust, relax_self_signed};

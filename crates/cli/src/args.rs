@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{ArgAction, Parser, ValueEnum};
-use tls_check_engine::Family;
+use tls_check_engine::{ClientCertFiles, Family};
 use tls_check_model::{Host, Target};
 
 use crate::duration::parse_duration;
@@ -183,13 +183,17 @@ impl Args {
         self.alpn.as_ref().map(|list| list.iter().filter(|p| !p.is_empty()).cloned().collect())
     }
 
+    /// `--client-cert` and `--client-key` (clap requires both or neither).
+    pub fn client_cert_files(&self) -> Option<ClientCertFiles> {
+        self.client_cert.clone().zip(self.client_key.clone()).map(|(cert, key)| ClientCertFiles { cert, key })
+    }
+
     /// The first given option that is accepted by the parser but not implemented yet.
     pub fn unimplemented_option(&self) -> Option<&'static str> {
         let given = [
             (self.full, "--full"),
             (self.starttls.is_some(), "--starttls"),
             (self.no_starttls, "--no-starttls"),
-            (self.client_cert.is_some(), "--client-cert"),
         ];
         given.into_iter().find_map(|(set, name)| set.then_some(name))
     }
@@ -430,6 +434,7 @@ mod tests {
             &["-6", "x"],
             &["--all-ips", "x"],
             &["--alpn", "h2", "x"],
+            &["--client-cert", "c", "--client-key", "k", "x"],
         ] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), None, "{args:?}");
         }
@@ -437,7 +442,6 @@ mod tests {
             (&["--full", "x"][..], "--full"),
             (&["--starttls", "smtp", "x"], "--starttls"),
             (&["--no-starttls", "x"], "--no-starttls"),
-            (&["--client-cert", "c", "--client-key", "k", "x"], "--client-cert"),
             (&["--json", "--full", "x"], "--full"),
         ] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), Some(name), "{args:?}");

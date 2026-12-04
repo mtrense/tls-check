@@ -13,6 +13,7 @@ Handshake
   Group        X25519
   ALPN         -
   OCSP         stapled
+  Client auth  not requested
   Time         31 ms
 
 Certificate

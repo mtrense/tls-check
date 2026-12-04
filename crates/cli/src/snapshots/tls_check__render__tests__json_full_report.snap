@@ -36,6 +36,13 @@ expression: render_json(&full_report())
         },
         "alpn": null,
         "ocsp_stapled": true,
+        "client_auth": {
+          "acceptable_cas": [
+            "CN=Example Client CA",
+            "O=Example, CN=Other Client CA"
+          ],
+          "sent": false
+        },
         "sct_count": null,
         "handshake_time_ms": 31.0
       },

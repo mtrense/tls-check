@@ -45,6 +45,7 @@ expression: render_json(&all_ips_report())
         },
         "alpn": null,
         "ocsp_stapled": true,
+        "client_auth": null,
         "sct_count": null,
         "handshake_time_ms": 31.0
       },
@@ -120,6 +121,7 @@ expression: render_json(&all_ips_report())
         },
         "alpn": null,
         "ocsp_stapled": true,
+        "client_auth": null,
         "sct_count": null,
         "handshake_time_ms": 31.0
       },

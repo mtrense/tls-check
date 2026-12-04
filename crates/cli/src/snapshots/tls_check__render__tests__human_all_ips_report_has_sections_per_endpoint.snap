@@ -16,6 +16,7 @@ Handshake 192.0.2.1:443
   Group        X25519
   ALPN         -
   OCSP         stapled
+  Client auth  not requested
   Time         31 ms
 
 Certificate 192.0.2.1:443
@@ -41,6 +42,7 @@ Handshake 192.0.2.2:443
   Group        X25519MLKEM768
   ALPN         -
   OCSP         stapled
+  Client auth  not requested
   Time         31 ms
 
 Certificate 192.0.2.2:443

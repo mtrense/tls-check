@@ -32,6 +32,10 @@ expression: render_json(&minimal_report())
         "key_exchange_group": null,
         "alpn": "h2",
         "ocsp_stapled": false,
+        "client_auth": {
+          "acceptable_cas": [],
+          "sent": true
+        },
         "sct_count": null,
         "handshake_time_ms": 0.0
       },

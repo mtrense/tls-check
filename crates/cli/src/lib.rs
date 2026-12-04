@@ -80,6 +80,7 @@ where
         family: args.family(),
         all_ips: args.all_ips,
         alpn: args.alpn_protocols(),
+        client_cert: args.client_cert_files(),
     };
     match check(&args.target, &options) {
         Ok(report) => {
@@ -104,7 +105,7 @@ where
 mod tests {
     use std::time::Duration;
 
-    use tls_check_engine::{Family, TrustStoreError};
+    use tls_check_engine::{ClientCertFiles, Family, TrustStoreError};
     use tls_check_model::{Finding, FindingId, Severity};
     use tls_check_net::DnsError;
 
@@ -230,6 +231,23 @@ mod tests {
                 Ok(report_with(&[]))
             });
         assert_eq!(exit, Exit::Ok);
+    }
+
+    #[test]
+    fn passes_client_cert_files_to_the_check() {
+        let args = ["--client-cert", "me.pem", "--client-key", "me.key", "example.com"];
+        let (exit, _, _) = check_capture(&args, |_, options| {
+            assert_eq!(
+                options.client_cert,
+                Some(ClientCertFiles { cert: "me.pem".into(), key: "me.key".into() })
+            );
+            Ok(report_with(&[]))
+        });
+        assert_eq!(exit, Exit::Ok);
+        let (_, _, _) = check_capture(&["example.com"], |_, options| {
+            assert_eq!(options.client_cert, None);
+            Ok(report_with(&[]))
+        });
     }
 
     #[test]
