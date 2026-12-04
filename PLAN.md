@@ -109,21 +109,25 @@ Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `jus
 
 - [x] `net`: DNS resolution (A + AAAA) via `hickory-resolver`, list all addresses
 - [x] `net`/`engine`: surface a partial DNS failure (one family's query failed while the other returned addresses) as an `INFO` finding; `resolve()` currently drops it silently
-- [ ] `net`: TCP connect with timeout to the first reachable address, measure connect time (`net::resolve` already returns addresses deduplicated and interleaved IPv6-first per RFC 8305, so trying them in order alternates families)
+- [x] `net`: TCP connect with timeout to the first reachable address, measure connect time (`net::resolve` already returns addresses deduplicated and interleaved IPv6-first per RFC 8305, so trying them in order alternates families)
+- [ ] `net`: optional Happy Eyeballs (RFC 8305: start the next address after ~250 ms instead of waiting for the full timeout) if the sequential fallback in `net::connect` turns out too slow with broken IPv6
 - [ ] `net`: rustls handshake with a permissive "capture everything" verifier (validation is done separately in M2 so broken certs are still reported)
 - [ ] `net`: record negotiated version, cipher suite, key exchange group, ALPN, stapled OCSP presence, SCT presence, handshake time
 - [ ] `net`: offer `X25519MLKEM768` first; finding `WARN` when not negotiated
-- [ ] `engine`: quick-run pipeline (resolve → connect → handshake → report); replace the "not yet implemented" branch in `cli::run` (`crates/cli/src/lib.rs`) with the engine call and map `Report::worst_severity()` via `Exit::from_worst_severity`; append `Resolution::findings()` (`dns.partial_failure`) to `Report::findings` and use `Resolution::addresses` for `Connection::addresses`
+- [ ] `engine`: quick-run pipeline (resolve → connect → handshake → report); replace the "not yet implemented" branch in `cli::run` (`crates/cli/src/lib.rs`) with the engine call and map `Report::worst_severity()` via `Exit::from_worst_severity`; append `Resolution::findings()` (`dns.partial_failure`) to `Report::findings` and use `Resolution::addresses` for `Connection::addresses`; call `net::connect(&addresses, port, timeout)` with `--timeout`, use `Connected::{peer, connect_time}` for `Connection` and append `Connected::findings()` (`tcp.unreachable_address`); hand `Connected::stream` to the handshake
 - [ ] Wire the internal crate dependencies (`cli → engine → net/…`) and add them to `[workspace.dependencies]` as they are first used
 - [ ] `cargo deny`: rustls/aws-lc-rs/hickory/tokio likely introduce duplicate crate versions; add targeted `[bans] skip` entries with a reason rather than relaxing `multiple-versions`
 - [ ] `model`: `Handshake` fields are plain strings for now (version, cipher suite, group); switch to registry types once M7 adds them, or keep strings and add IDs
 - [ ] `cli`: human renderer: sectioned output (Connection / Handshake / Certificate / Findings), colors, TTY detection, `NO_COLOR`, `--no-color`
-- [ ] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages (`net::DnsError` already has `Display` messages prefixed `DNS:`; NXDOMAIN, no A/AAAA, query failure and resolver config errors are distinct variants)
+- [ ] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages (`net::DnsError` already has `Display` messages prefixed `DNS:`; NXDOMAIN, no A/AAAA, query failure and resolver config errors are distinct variants; `net::ConnectError` has messages prefixed `connect:` listing every failed address with its reason)
 
 Notes:
 
 - DNS (`crates/net/src/dns.rs`): `Lookup` trait (A/AAAA queries) with `SystemResolver` (hickory, OS config + hosts file) and test fakes; `resolve(&lookup, &host)` returns IP literals unqueried, queries A and AAAA concurrently, succeeds if either family yields addresses. Error precedence when nothing was found: any query failure → `Failed`, else NXDOMAIN → `NxDomain`, else `NoAddresses`.
 - `resolve()` returns `Resolution { addresses, partial_failure }`; `Resolution::findings()` yields `dns.partial_failure` (`INFO`, title e.g. "AAAA lookup failed, only IPv4 addresses checked", detail with the resolver error). Only `LookupError::Failed` counts as partial failure; NXDOMAIN/NODATA on one family while the other answers is not reported. Following "domain crates return their own findings", the rule lives in `net`; the engine only collects it.
+- TCP (`crates/net/src/tcp.rs`): `connect(&[IpAddr], port, timeout)` tries addresses sequentially in the given order, each attempt with its own `timeout` (worst case `n × timeout`); `connect_time` measures only the successful attempt (`tokio::time::Instant`, so tests use paused time). Failed attempts before the successful one are kept in `Connected::failed_attempts` and yield one `tcp.unreachable_address` `INFO` finding ("2 of 3 addresses unreachable", detail lists address + reason). All failing → `ConnectError::AllFailed` (attempts in order), empty list → `ConnectError::NoAddresses`. Internally generic over the dialer (`connect_with`) so timeouts/refusals are tested with fakes; two loopback tests use real sockets.
+- No Happy Eyeballs racing (RFC 8305 connection attempt delay) — sequential fallback is simpler and deterministic; a broken IPv6 path costs one full timeout. Revisit if that proves annoying (see open tasks).
+- Loopback tests bind local ports, which the Claude Code sandbox forbids (EPERM) — another reason `just check` runs unsandboxed there.
 - Names are not made fully qualified: single-label names go through the system search list (hickory `ndots` handling), same as other tools on the host.
 - hickory pulled in duplicate `syn`/`windows-sys`/`windows-link` versions (Android/Windows-only subtrees); targeted `[bans] skip` entries with reasons added to `deny.toml`.
 - `SystemResolver::new()` fails inside the Claude Code macOS sandbox ("failed to access System Configuration dynamic store"); `net` tests (`localhost_from_hosts_file`) and `just check` must run unsandboxed there. Not an issue for CI or normal use.
@@ -157,10 +161,10 @@ Demo: `tls-check --json example.com | jq .findings`.
 - [ ] `net`: `--sni <name>` and `--no-sni`
 - [ ] `engine`: `--ip <addr>` (hostname still used for SNI and validation)
 - [ ] `net`: `-4` / `-6` address family filters (best done in `net::resolve` by skipping the other family's query, so a broken AAAA setup does not slow down `-4`); a skipped query must not produce `Resolution::partial_failure` / `dns.partial_failure`
-- [ ] `engine`: `--all-ips`: check every address, report per-IP results and inconsistencies (different leaf certificate, version, cipher)
+- [ ] `engine`: `--all-ips`: check every address, report per-IP results and inconsistencies (different leaf certificate, version, cipher); call `net::connect(&[ip], …)` once per address (an unreachable address is then a per-IP result, not a `tcp.unreachable_address` fallback)
 - [ ] `net`: `--alpn <list>`, default `h2,http/1.1` for HTTPS ports, none otherwise
 - [ ] `net`: `--client-cert` / `--client-key` for mTLS; report whether the server requested a client certificate and which CAs it accepts
-- [ ] `net`: `--timeout <dur>` applied to DNS, connect and handshake (parser in `crates/cli/src/duration.rs` accepts integer `ms`/`s`/`m` only); `SystemResolver::new()` takes no options yet — set hickory `ResolverOpts::timeout`/`attempts` or wrap `resolve()` in `tokio::time::timeout`
+- [ ] `net`: `--timeout <dur>` applied to DNS, connect and handshake (`net::connect` already takes it, per address attempt; parser in `crates/cli/src/duration.rs` accepts integer `ms`/`s`/`m` only); `SystemResolver::new()` takes no options yet — set hickory `ResolverOpts::timeout`/`attempts` or wrap `resolve()` in `tokio::time::timeout`
 - [ ] `model`: internationalized hostnames: convert U-labels to punycode (e.g. `idna` crate) instead of rejecting them
 
 Demo: `tls-check --all-ips` on a multi-IP host; `tls-check --no-sni <ip>` shows the default certificate; `client.badssl.com` with and without a client certificate.
