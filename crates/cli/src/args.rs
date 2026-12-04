@@ -367,7 +367,8 @@ mod tests {
             parse(&["--sni", "Internal.Example.", "x"]).unwrap().sni.as_deref(),
             Some("internal.example")
         );
-        for bad in ["bad name", "", "a..b"] {
+        assert_eq!(parse(&["--sni", "Bücher.de", "x"]).unwrap().sni.as_deref(), Some("xn--bcher-kva.de"));
+        for bad in ["bad name", "", "a..b", "ü-.de"] {
             assert_eq!(kind(&["--sni", bad, "x"]), ErrorKind::ValueValidation, "{bad:?}");
         }
         for ip in ["192.0.2.1", "2001:db8::1"] {

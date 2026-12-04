@@ -1647,6 +1647,7 @@ dependencies = [
 name = "tls-check-model"
 version = "0.1.0"
 dependencies = [
+ "idna",
  "schemars",
  "serde",
  "serde_json",

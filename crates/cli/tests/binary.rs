@@ -102,6 +102,36 @@ fn pinned_ip_connects_without_resolving_and_verifies_the_hostname() {
 }
 
 #[test]
+fn internationalized_target_is_checked_as_punycode() {
+    // The certificate carries the A-label; SNI and hostname verification must use it too.
+    let identity = testkit::with_intermediate(&["xn--bcher-kva.invalid"]);
+    let ca_file = testkit::temp_file("idn.pem", testkit::pem(identity.root.as_ref().unwrap()).as_bytes());
+    let port = testkit::serve_loopback(testkit::server_config(identity, &[&TLS13]));
+
+    let out = tls_check(&[
+        "--json",
+        "--ip",
+        "127.0.0.1",
+        "--ca-file",
+        ca_file.to_str().expect("UTF-8 temp path"),
+        &format!("Bücher.invalid:{port}"),
+    ]);
+
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON report");
+    assert_eq!(report["target"]["host"]["value"], "xn--bcher-kva.invalid");
+    assert_eq!(report["endpoints"][0]["handshake"]["sni"], "xn--bcher-kva.invalid");
+}
+
+#[test]
+fn invalid_internationalized_target_is_a_usage_error() {
+    let out = tls_check(&["\u{301}a.invalid"]);
+
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a valid internationalized domain name"));
+}
+
+#[test]
 fn ipv4_only_resolves_localhost_to_the_ipv4_loopback() {
     // `localhost` usually also resolves to `::1`, where nothing listens; with -4 it is never tried.
     let identity = testkit::with_intermediate(&["localhost"]);

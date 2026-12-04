@@ -53,7 +53,7 @@ The target host is always contacted. `--offline` guarantees that **no other** ho
 tls-check [<options>] <hostname>[:<port>]
 ```
 
-The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1]:443`.
+The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1]:443`. Internationalized hostnames (`bücher.de`, also for `--sni`) are converted to their punycode form (`xn--bcher-kva.de`, IDNA/UTS 46), which is used for DNS, SNI, certificate verification and in the report.
 
 ### Options
 

@@ -29,6 +29,8 @@ tokio = "1"
 # join_all for the concurrent per-address checks of --all-ips (already pulled in by hickory)
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 time = "0.3"
+# internationalized hostnames → punycode (model; already pulled in by hickory)
+idna = "1"
 x509-parser = "0.18"
 # digests (fingerprints); same backend as rustls
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }

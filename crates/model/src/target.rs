@@ -130,18 +130,25 @@ fn parse_port(port: &str) -> Result<u16, TargetError> {
 
 /// Validates a DNS name and normalizes it like the host part of a [`Target`] (lowercase, no trailing dot).
 ///
+/// Internationalized names (U-labels, e.g. `bücher.de`) are converted to their ASCII form (A-labels,
+/// `xn--bcher-kva.de`) by UTS 46 non-transitional processing; given A-labels must be valid punycode.
+///
 /// # Errors
 ///
-/// [`TargetError::InvalidHostname`] if `host` is not a valid ASCII DNS name.
+/// [`TargetError::InvalidHostname`] if `host` is not a valid DNS name.
 pub fn parse_hostname(host: &str) -> Result<String, TargetError> {
     let invalid = |reason| TargetError::InvalidHostname { host: host.to_owned(), reason };
-    let name = host.strip_suffix('.').unwrap_or(host);
+    let ascii;
+    let name = if is_internationalized(host) {
+        ascii = to_ascii(host).map_err(|_| invalid("not a valid internationalized domain name"))?;
+        &*ascii
+    } else {
+        host
+    };
+    let name = name.strip_suffix('.').unwrap_or(name);
 
     if name.is_empty() {
         return Err(invalid("empty name"));
-    }
-    if !name.is_ascii() {
-        return Err(invalid("internationalized names must be given in punycode (xn--…) form"));
     }
     if name.len() > MAX_HOSTNAME_LEN {
         return Err(invalid("longer than 253 characters"));
@@ -165,6 +172,21 @@ pub fn parse_hostname(host: &str) -> Result<String, TargetError> {
         return Err(invalid("looks like an IPv4 address but is not a valid one"));
     }
     Ok(name.to_ascii_lowercase())
+}
+
+/// UTS 46 `ToASCII`, non-transitional; hyphens checked like ASCII labels (not first or last), length and
+/// characters checked by [`parse_hostname`] afterwards.
+fn to_ascii(host: &str) -> Result<std::borrow::Cow<'_, str>, idna::Errors> {
+    use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
+    Uts46::new().to_ascii(host.as_bytes(), AsciiDenyList::URL, Hyphens::CheckFirstLast, DnsLength::Ignore)
+}
+
+/// Whether `host` needs IDNA processing: it contains non-ASCII characters or an A-label (`xn--…`).
+fn is_internationalized(host: &str) -> bool {
+    !host.is_ascii()
+        || host
+            .split('.')
+            .any(|label| label.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--")))
 }
 
 #[cfg(test)]
@@ -267,7 +289,8 @@ mod tests {
             "foo-.com",
             "foo bar",
             "foo/bar",
-            "bücher.de",
+            "\u{301}a.de",
+            "xn--zz.de",
             "1.2.3.256",
             long_label.as_str(),
             long_name.as_str(),
@@ -276,6 +299,36 @@ mod tests {
                 matches!(input.parse::<Target>(), Err(TargetError::InvalidHostname { .. })),
                 "{input} should be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn internationalized_names_are_converted_to_punycode() {
+        assert_eq!(parse("bücher.de"), name("xn--bcher-kva.de", 443));
+        assert_eq!(parse("Bücher.DE.:8443"), name("xn--bcher-kva.de", 8443));
+        assert_eq!(parse("münchen.example"), name("xn--mnchen-3ya.example", 443));
+        // non-transitional processing (IDNA2008): ß is kept, not mapped to "ss"
+        assert_eq!(parse("straße.de"), name("xn--strae-oqa.de", 443));
+        // ideographic full stop separates labels
+        assert_eq!(parse("bücher\u{3002}de"), name("xn--bcher-kva.de", 443));
+        // A-labels given directly are kept
+        assert_eq!(parse("xn--bcher-kva.de"), name("xn--bcher-kva.de", 443));
+    }
+
+    #[test]
+    fn parse_hostname_converts_internationalized_names() {
+        assert_eq!(parse_hostname("bücher.de."), Ok("xn--bcher-kva.de".into()));
+        assert_eq!(parse_hostname("_srv.bücher.de"), Ok("_srv.xn--bcher-kva.de".into()));
+    }
+
+    #[test]
+    fn invalid_internationalized_names_are_rejected_with_the_original_name() {
+        let long = format!("{}.de", "ü".repeat(60));
+        for input in ["\u{301}a.de", "xn--zz.de", "ü..de", "-ü.de", "ü b.de", long.as_str()] {
+            match input.parse::<Target>() {
+                Err(TargetError::InvalidHostname { host, .. }) => assert_eq!(host, input),
+                other => panic!("{input:?} should be rejected, got {other:?}"),
+            }
         }
     }
 
