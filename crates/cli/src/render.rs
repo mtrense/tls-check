@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
-use tls_check_model::{Report, Severity};
+use tls_check_model::{ChainEntry, Report, Severity};
 
 /// Width of the label column (after the two-space indent).
 const LABEL_WIDTH: usize = 12;
@@ -15,7 +15,8 @@ const LABEL_WIDTH: usize = 12;
 ///
 /// With `color`, headings, severities and finding ids are styled with ANSI escapes; without, the output
 /// is plain text. Sections without data are omitted (Connection and Findings are always shown). The
-/// Certificate section ends with one `Trust` line per trust store.
+/// Certificate section lists the chain as sent (`#i`, unparseable certificates as a placeholder with their
+/// fingerprint) and ends with one `Trust` line per trust store.
 pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::Result<()> {
     let p = Painter { color };
 
@@ -44,9 +45,17 @@ pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::R
     if !report.chain.is_empty() {
         writeln!(out)?;
         p.heading(out, "Certificate")?;
-        for (i, cert) in report.chain.iter().enumerate() {
+        for (i, entry) in report.chain.iter().enumerate() {
             let index = format!("#{i}");
             let indent = " ".repeat(index.len());
+            let cert = match entry {
+                ChainEntry::Parsed(cert) => cert,
+                ChainEntry::Unparseable(entry) => {
+                    row(out, &index, format_args!("(unparseable: {})", entry.error))?;
+                    row(out, format_args!("{indent} SHA-256"), &entry.fingerprints.sha256)?;
+                    continue;
+                }
+            };
             row(out, format_args!("{index} Subject"), &cert.subject)?;
             if !cert.subject_alt_names.is_empty() {
                 let names: Vec<_> = cert.subject_alt_names.iter().map(ToString::to_string).collect();
@@ -149,8 +158,8 @@ mod tests {
 
     use time::OffsetDateTime;
     use tls_check_model::{
-        AltName, Certificate, CodePoint, Connection, Finding, Fingerprints, Handshake, PublicKey, Severity,
-        TrustResult, TrustStoreKind, Validity,
+        AltName, Certificate, ChainEntry, CodePoint, Connection, Finding, Fingerprints, Handshake, PublicKey,
+        Severity, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
     };
 
     use super::*;
@@ -204,8 +213,12 @@ mod tests {
         });
         report.handshake = Some(handshake());
         report.chain = vec![
-            certificate("CN=example.com", "CN=Example CA", &["example.com", "www.example.com"]),
-            certificate("CN=Example CA", "CN=Example Root", &[]),
+            ChainEntry::Parsed(certificate(
+                "CN=example.com",
+                "CN=Example CA",
+                &["example.com", "www.example.com"],
+            )),
+            ChainEntry::Parsed(certificate("CN=Example CA", "CN=Example Root", &[])),
         ];
         report.trust = vec![
             TrustResult {
@@ -312,6 +325,27 @@ Findings
         report.handshake = Some(Handshake { sct_count: Some(2), ..handshake() });
         let out = render(&report, false);
         assert!(out.contains("  OCSP         stapled\n  SCTs         2\n  Time         31 ms\n"), "{out}");
+    }
+
+    #[test]
+    fn unparseable_certificate_keeps_its_index() {
+        let mut report = Report::new("example.com".parse().unwrap());
+        report.chain = vec![
+            ChainEntry::Parsed(certificate("CN=example.com", "CN=Example CA", &[])),
+            ChainEntry::Unparseable(UnparseableCertificate {
+                error: "Parsing Error: junk".into(),
+                fingerprints: Fingerprints { sha256: "12:34".into(), sha1: "56".into() },
+            }),
+            ChainEntry::Parsed(certificate("CN=Example Root", "CN=Example Root", &[])),
+        ];
+        let out = render(&report, false);
+        assert!(
+            out.contains(
+                "     SHA-256   AB:CD:EF\n  #1           (unparseable: Parsing Error: junk)\n     SHA-256   12:34\n  \
+                 #2 Subject   CN=Example Root\n"
+            ),
+            "{out}"
+        );
     }
 
     #[test]

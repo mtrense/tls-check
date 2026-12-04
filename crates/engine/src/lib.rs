@@ -178,7 +178,7 @@ async fn quick_with<C: Connector>(
     report.findings.extend(trust.findings);
     report.connection = Some(connection);
     report.handshake = Some(handshake_summary(&negotiated));
-    report.chain = chain.certificates;
+    report.chain = chain.entries;
     report.trust = trust.results;
     Ok(report)
 }
@@ -207,7 +207,7 @@ mod tests {
     use rustls::NamedGroup;
     use rustls::version::{TLS12, TLS13};
     use tls_check_cert::TrustStore;
-    use tls_check_model::{AltName, Finding, Severity, TrustResult, TrustStoreKind};
+    use tls_check_model::{AltName, Certificate, ChainEntry, Finding, Severity, TrustResult, TrustStoreKind};
     use tls_check_net::{AttemptError, FailedAttempt, LookupError};
     use tls_check_testkit as testkit;
     use tokio::io::DuplexStream;
@@ -311,6 +311,10 @@ mod tests {
         report.findings.iter().map(|f| f.id.as_str()).collect()
     }
 
+    fn cert(report: &Report, index: usize) -> &Certificate {
+        report.chain[index].certificate().expect("parsed certificate")
+    }
+
     #[tokio::test]
     async fn clean_tls13_pq_handshake_has_no_findings() {
         let identity = testkit::with_intermediate(&["example.com"]);
@@ -343,7 +347,7 @@ mod tests {
         assert_eq!(report.findings, []);
         assert_eq!(report.worst_severity(), None);
         assert_eq!(report.chain.len(), 2);
-        assert_eq!(report.chain[0].subject_alt_names, [AltName::Dns("example.com".into())]);
+        assert_eq!(cert(&report, 0).subject_alt_names, [AltName::Dns("example.com".into())]);
         assert_eq!(report.grade, None);
     }
 
@@ -365,9 +369,9 @@ mod tests {
         .await
         .unwrap();
 
-        let issuers: Vec<_> = report.chain.iter().map(|c| c.issuer.as_str()).collect();
+        let issuers: Vec<_> = report.chain.iter().map(|c| c.certificate().unwrap().issuer.as_str()).collect();
         assert_eq!(issuers, ["CN=Test Intermediate", "CN=Test Root"]);
-        assert_eq!(report.chain[1].subject, "CN=Test Intermediate");
+        assert_eq!(cert(&report, 1).subject, "CN=Test Intermediate");
     }
 
     #[tokio::test]
@@ -434,7 +438,7 @@ mod tests {
 
         assert_eq!(ids(&report), ["cert.hostname_mismatch", "cert.weak_key"]);
         assert_eq!(report.findings[1].title, "Leaf certificate has a weak RSA key (1024 bit)");
-        assert_eq!(report.chain[0].public_key.to_string(), "RSA (1024 bit)");
+        assert_eq!(cert(&report, 0).public_key.to_string(), "RSA (1024 bit)");
     }
 
     #[tokio::test]
@@ -505,8 +509,10 @@ mod tests {
         .await
         .unwrap();
 
-        // The intermediate (now chain[0]) must not be mistaken for the leaf.
+        // The intermediate (chain[1]) must not be mistaken for the leaf.
         assert_eq!(ids(&report), ["cert.unparseable"]);
+        assert!(matches!(report.chain[0], ChainEntry::Unparseable(_)));
+        assert_eq!(cert(&report, 1).subject, "CN=Test Intermediate");
     }
 
     #[tokio::test]
@@ -528,7 +534,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report.chain.len(), 2);
+        assert_eq!(report.chain.len(), 3);
+        assert!(matches!(report.chain[2], ChainEntry::Unparseable(_)));
         assert_eq!(ids(&report), ["cert.unparseable"]);
         assert_eq!(report.worst_severity(), Some(Severity::Crit));
     }

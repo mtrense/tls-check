@@ -81,12 +81,11 @@ pub fn check_expiry(
 /// Validity findings for the certificates sent after the leaf (intermediates and roots), at `now`:
 /// `cert.intermediate_expired` / `cert.intermediate_not_yet_valid` (`CRIT`) per certificate outside its
 /// validity period, even if a valid path exists without it. Titles name the role (`Root` for self-signed
-/// certificates, else `Intermediate`); the leaf is judged by [`check_expiry`]. Without a parsed leaf, every
-/// parsed certificate counts as sent after the leaf.
+/// certificates, else `Intermediate`); the leaf (`#0`, even if unparseable) is judged by
+/// [`check_expiry`].
 pub fn check_chain_validity(chain: &ParsedChain, now: OffsetDateTime) -> Vec<Finding> {
-    let skip = usize::from(chain.leaf_parsed);
     let mut findings = Vec::new();
-    for cert in chain.certificates.iter().skip(skip) {
+    for (_, cert) in chain.certificates().filter(|&(i, _)| i > 0) {
         let role = if cert.self_signed { "Root" } else { "Intermediate" };
         let validity = cert.validity;
         let (id, title) = if now > validity.not_after {
@@ -150,7 +149,7 @@ fn utc(t: OffsetDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use time::macros::datetime;
-    use tls_check_model::Validity;
+    use tls_check_model::{ChainEntry, Validity};
 
     use super::*;
     use crate::parse;
@@ -336,7 +335,11 @@ mod tests {
     }
 
     fn chain(certificates: Vec<Certificate>, leaf_parsed: bool) -> ParsedChain {
-        ParsedChain { certificates, findings: Vec::new(), leaf_parsed }
+        let mut entries: Vec<_> = certificates.into_iter().map(ChainEntry::Parsed).collect();
+        if !leaf_parsed {
+            entries.insert(0, crate::parse::unparseable());
+        }
+        ParsedChain { entries, findings: Vec::new() }
     }
 
     const NOW: OffsetDateTime = datetime!(2026-12-04 12:00 UTC);

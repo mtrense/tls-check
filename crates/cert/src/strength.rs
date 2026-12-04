@@ -27,8 +27,8 @@ const COMMON_CURVES: [&str; 3] = ["secp256r1", "secp384r1", "secp521r1"];
 /// judged either (it proves nothing), only its key. Self-signed as in [`Certificate::self_signed`].
 pub fn check_strength(chain: &ParsedChain) -> Vec<Finding> {
     let mut findings = Vec::new();
-    for (i, cert) in chain.certificates.iter().enumerate() {
-        let is_leaf = i == 0 && chain.leaf_parsed;
+    for (i, cert) in chain.certificates() {
+        let is_leaf = i == 0;
         let self_signed = cert.self_signed;
         if self_signed && !is_leaf {
             continue;
@@ -116,7 +116,7 @@ fn check_signature(cert: &Certificate, role: &str) -> Option<Finding> {
 
 #[cfg(test)]
 mod tests {
-    use tls_check_model::{Certificate, PublicKey, Severity};
+    use tls_check_model::{Certificate, ChainEntry, PublicKey, Severity};
 
     use super::*;
     use crate::parse;
@@ -171,7 +171,10 @@ mod tests {
     }
 
     fn chain(certificates: Vec<Certificate>) -> ParsedChain {
-        ParsedChain { certificates, findings: Vec::new(), leaf_parsed: true }
+        ParsedChain {
+            entries: certificates.into_iter().map(ChainEntry::Parsed).collect(),
+            findings: Vec::new(),
+        }
     }
 
     fn summary(findings: &[Finding]) -> Vec<(&str, Severity)> {
@@ -328,7 +331,7 @@ mod tests {
     #[test]
     fn first_certificate_is_no_leaf_if_the_leaf_was_unparseable() {
         let mut parsed = chain(vec![with_key(intermediate(), key("RSA", Some(1024), None))]);
-        parsed.leaf_parsed = false;
+        parsed.entries.insert(0, crate::parse::unparseable());
         assert_eq!(
             check_strength(&parsed)[0].title,
             "Intermediate certificate has a weak RSA key (1024 bit)"

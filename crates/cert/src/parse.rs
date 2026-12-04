@@ -7,7 +7,10 @@ use std::sync::LazyLock;
 
 use aws_lc_rs::digest;
 use time::OffsetDateTime;
-use tls_check_model::{AltName, Certificate, Finding, Fingerprints, PublicKey, Severity, Validity};
+use tls_check_model::{
+    AltName, Certificate, ChainEntry, Finding, Fingerprints, PublicKey, Severity, UnparseableCertificate,
+    Validity,
+};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::der_parser::oid::Oid;
 use x509_parser::extensions::GeneralName;
@@ -32,18 +35,22 @@ impl std::error::Error for ParseError {}
 /// Parsed chain plus findings about certificates that could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedChain {
-    /// Parseable certificates in the order sent (unparseable ones are left out).
-    pub certificates: Vec<Certificate>,
+    /// One entry per certificate in the order sent; unparseable ones as [`ChainEntry::Unparseable`]
+    /// placeholders, so indexes match the chain as sent.
+    pub entries: Vec<ChainEntry>,
     /// `cert.unparseable` (`CRIT`) per certificate that could not be parsed.
     pub findings: Vec<Finding>,
-    /// Whether the first certificate sent (the leaf) could be parsed, i.e. `certificates[0]` is the leaf.
-    pub leaf_parsed: bool,
 }
 
 impl ParsedChain {
     /// The leaf certificate, `None` if the chain is empty or the leaf could not be parsed.
     pub fn leaf(&self) -> Option<&Certificate> {
-        self.leaf_parsed.then(|| self.certificates.first()).flatten()
+        self.entries.first().and_then(ChainEntry::certificate)
+    }
+
+    /// The parsed certificates with their index as sent (`0` = leaf).
+    pub fn certificates(&self) -> impl Iterator<Item = (usize, &Certificate)> {
+        self.entries.iter().enumerate().filter_map(|(i, entry)| Some((i, entry.certificate()?)))
     }
 }
 
@@ -68,10 +75,7 @@ pub fn parse(der: &[u8]) -> Result<Certificate, ParseError> {
         issuer: x509.issuer().to_string(),
         self_signed: is_self_signed(&x509),
         serial: x509.raw_serial_as_string(),
-        fingerprints: Fingerprints {
-            sha256: fingerprint(&digest::SHA256, der),
-            sha1: fingerprint(&digest::SHA1_FOR_LEGACY_USE_ONLY, der),
-        },
+        fingerprints: fingerprints(der),
         public_key: public_key(x509.public_key()),
         signature_algorithm: oid_name(&x509.signature_algorithm.algorithm),
         validity: Validity {
@@ -83,24 +87,35 @@ pub fn parse(der: &[u8]) -> Result<Certificate, ParseError> {
 
 /// Parses every certificate of a chain as sent by the server (leaf first).
 pub fn parse_chain<C: AsRef<[u8]>>(chain: &[C]) -> ParsedChain {
-    let mut parsed = ParsedChain { certificates: Vec::new(), findings: Vec::new(), leaf_parsed: false };
+    let mut parsed = ParsedChain { entries: Vec::new(), findings: Vec::new() };
     for (i, der) in chain.iter().enumerate() {
-        match parse(der.as_ref()) {
-            Ok(cert) => {
-                parsed.leaf_parsed |= i == 0;
-                parsed.certificates.push(cert);
+        let der = der.as_ref();
+        match parse(der) {
+            Ok(cert) => parsed.entries.push(ChainEntry::Parsed(cert)),
+            Err(e) => {
+                parsed.findings.push(
+                    Finding::new(
+                        "cert.unparseable",
+                        Severity::Crit,
+                        format!("Certificate #{i} of the chain cannot be parsed"),
+                    )
+                    .with_detail(e.to_string()),
+                );
+                parsed.entries.push(ChainEntry::Unparseable(UnparseableCertificate {
+                    error: e.to_string(),
+                    fingerprints: fingerprints(der),
+                }));
             }
-            Err(e) => parsed.findings.push(
-                Finding::new(
-                    "cert.unparseable",
-                    Severity::Crit,
-                    format!("Certificate #{i} of the chain cannot be parsed"),
-                )
-                .with_detail(e.to_string()),
-            ),
         }
     }
     parsed
+}
+
+fn fingerprints(der: &[u8]) -> Fingerprints {
+    Fingerprints {
+        sha256: fingerprint(&digest::SHA256, der),
+        sha1: fingerprint(&digest::SHA1_FOR_LEGACY_USE_ONLY, der),
+    }
 }
 
 fn datetime(timestamp: i64) -> Result<OffsetDateTime, ParseError> {
@@ -205,6 +220,15 @@ pub(crate) fn oid_name(oid: &Oid<'_>) -> String {
         return "ecdsa-with-SHA1".to_owned();
     }
     REGISTRY.get(oid).map_or_else(|| oid.to_id_string(), |entry| entry.sn().to_owned())
+}
+
+/// Placeholder entry for rule tests.
+#[cfg(test)]
+pub(crate) fn unparseable() -> ChainEntry {
+    ChainEntry::Unparseable(UnparseableCertificate {
+        error: "junk".into(),
+        fingerprints: fingerprints(b"junk"),
+    })
 }
 
 #[cfg(test)]
@@ -419,21 +443,27 @@ mod tests {
 
         let parsed = parse_chain(&chain);
 
-        let serials: Vec<_> = parsed.certificates.iter().map(|c| c.serial.as_str()).collect();
-        assert_eq!(serials, ["01", "02"]);
+        let serials: Vec<_> = parsed.certificates().map(|(i, c)| (i, c.serial.as_str())).collect();
+        assert_eq!(serials, [(0, "01"), (2, "02")]);
+        assert_eq!(parsed.entries.len(), 3);
+        let ChainEntry::Unparseable(placeholder) = &parsed.entries[1] else {
+            panic!("expected a placeholder, got {:?}", parsed.entries[1]);
+        };
+        assert_eq!(placeholder.fingerprints.sha256, super::fingerprint(&aws_lc_rs::digest::SHA256, b"junk"));
         assert_eq!(parsed.findings.len(), 1);
         let finding = &parsed.findings[0];
         assert_eq!(finding.id, "cert.unparseable");
         assert_eq!(finding.severity, Severity::Crit);
         assert_eq!(finding.title, "Certificate #1 of the chain cannot be parsed");
-        assert!(finding.detail.is_some());
+        assert_eq!(finding.detail.as_deref(), Some(placeholder.error.as_str()));
         assert_eq!(parsed.leaf().map(|c| c.serial.as_str()), Some("01"));
     }
 
     #[test]
     fn no_leaf_when_the_first_certificate_is_unparseable() {
         let parsed = parse_chain(&[b"junk".to_vec(), ec_p256()]);
-        assert_eq!(parsed.certificates.len(), 1);
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.certificates().map(|(i, _)| i).collect::<Vec<_>>(), [1]);
         assert_eq!(parsed.leaf(), None);
         assert_eq!(parse_chain::<Vec<u8>>(&[]).leaf(), None);
     }
@@ -441,7 +471,7 @@ mod tests {
     #[test]
     fn clean_chain_has_no_findings() {
         let parsed = parse_chain(&[ec_p256()]);
-        assert_eq!(parsed.certificates.len(), 1);
+        assert_eq!(parsed.certificates().count(), 1);
         assert_eq!(parsed.findings, []);
     }
 }

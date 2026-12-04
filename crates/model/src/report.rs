@@ -127,6 +127,43 @@ pub struct Handshake {
     pub handshake_time: Duration,
 }
 
+/// One entry of the presented chain: a parsed certificate or a placeholder for one that could not be
+/// parsed, so positions in [`Report::chain`] match the order sent (`#i` in findings and output).
+///
+/// JSON: the certificate's fields plus `"status": "parsed"`, or `{"status": "unparseable", "error", "fingerprints"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ChainEntry {
+    Parsed(Certificate),
+    Unparseable(UnparseableCertificate),
+}
+
+impl ChainEntry {
+    /// The parsed certificate, `None` for an unparseable entry.
+    pub fn certificate(&self) -> Option<&Certificate> {
+        match self {
+            Self::Parsed(cert) => Some(cert),
+            Self::Unparseable(_) => None,
+        }
+    }
+
+    /// Digests of the DER as sent (available for unparseable entries too).
+    pub fn fingerprints(&self) -> &Fingerprints {
+        match self {
+            Self::Parsed(cert) => &cert.fingerprints,
+            Self::Unparseable(entry) => &entry.fingerprints,
+        }
+    }
+}
+
+/// A certificate of the presented chain that could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnparseableCertificate {
+    /// Parser message.
+    pub error: String,
+    pub fingerprints: Fingerprints,
+}
+
 /// One certificate of the presented chain, as parsed (not judged).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Certificate {
@@ -249,8 +286,8 @@ pub struct Report {
     pub target: Target,
     pub connection: Option<Connection>,
     pub handshake: Option<Handshake>,
-    /// Presented chain in the order sent by the server (leaf first).
-    pub chain: Vec<Certificate>,
+    /// Presented chain in the order sent by the server (leaf first), unparseable certificates included.
+    pub chain: Vec<ChainEntry>,
     /// One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).
     pub trust: Vec<TrustResult>,
     pub findings: Vec<Finding>,
@@ -422,6 +459,31 @@ mod tests {
     }
 
     #[test]
+    fn chain_entry_accessors_and_json() {
+        let parsed = ChainEntry::Parsed(certificate());
+        assert_eq!(parsed.certificate(), Some(&certificate()));
+        assert_eq!(parsed.fingerprints(), &certificate().fingerprints);
+        let fingerprints = Fingerprints { sha256: "AB:CD".into(), sha1: "EF".into() };
+        let unparseable = ChainEntry::Unparseable(UnparseableCertificate {
+            error: "Parsing Error: junk".into(),
+            fingerprints: fingerprints.clone(),
+        });
+        assert_eq!(unparseable.certificate(), None);
+        assert_eq!(unparseable.fingerprints(), &fingerprints);
+        assert_eq!(
+            serde_json::to_value(&unparseable).unwrap(),
+            serde_json::json!({
+                "status": "unparseable",
+                "error": "Parsing Error: junk",
+                "fingerprints": {"sha256": "AB:CD", "sha1": "EF"}
+            })
+        );
+        let json = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(json["status"], "parsed");
+        assert_eq!(json["subject"], serde_json::to_value(certificate()).unwrap()["subject"]);
+    }
+
+    #[test]
     fn report_serde_round_trip() {
         let mut report = report_with(&[Severity::Warn]);
         report.connection = Some(Connection {
@@ -438,7 +500,11 @@ mod tests {
             sct_count: Some(2),
             handshake_time: Duration::from_millis(30),
         });
-        report.chain.push(certificate());
+        report.chain.push(ChainEntry::Parsed(certificate()));
+        report.chain.push(ChainEntry::Unparseable(UnparseableCertificate {
+            error: "Parsing Error: junk".into(),
+            fingerprints: Fingerprints { sha256: "AB".into(), sha1: "CD".into() },
+        }));
         report.grade = Some(Grade::AMinus);
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(serde_json::from_str::<Report>(&json).unwrap(), report);
