@@ -14,7 +14,7 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 pub use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
-use tls_check_model::Host;
+use tls_check_model::{Finding, Host, Severity};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
@@ -111,6 +111,25 @@ impl Negotiated {
         self.group.map(|group| group.as_str().map_or_else(|| hex(&group.to_array()), str::to_owned))
     }
 
+    /// Findings about the negotiated parameters: `kx.no_pq` (`WARN`) unless the key exchange group is
+    /// post-quantum (hybrid or pure ML-KEM).
+    pub fn findings(&self) -> Vec<Finding> {
+        if self.group.is_some_and(is_post_quantum) {
+            return Vec::new();
+        }
+        let kx = self.group_name().unwrap_or_else(|| "RSA key exchange".to_owned());
+        let version = self.version_name();
+        let advice = if self.version == ProtocolVersion::TLSv1_3 {
+            "enable a hybrid post-quantum group such as X25519MLKEM768"
+        } else {
+            "post-quantum groups require TLS 1.3 and a hybrid group such as X25519MLKEM768"
+        };
+        vec![
+            Finding::new("kx.no_pq", Severity::Warn, "No post-quantum key exchange")
+                .with_detail(format!("Negotiated {kx} over {version}; {advice}")),
+        ]
+    }
+
     /// ALPN protocol ID as text if printable ASCII, otherwise hex.
     pub fn alpn_name(&self) -> Option<String> {
         self.alpn.as_deref().map(|id| match std::str::from_utf8(id) {
@@ -119,6 +138,21 @@ impl Negotiated {
         })
     }
 }
+
+/// ML-KEM based groups: the IETF hybrids and pure ML-KEM.
+fn is_post_quantum(group: NamedGroup) -> bool {
+    matches!(
+        group,
+        NamedGroup::X25519MLKEM768
+            | NamedGroup::secp256r1MLKEM768
+            | NamedGroup::MLKEM512
+            | NamedGroup::MLKEM768
+            | NamedGroup::MLKEM1024
+    ) || group == NamedGroup::Unknown(SECP384R1_MLKEM1024)
+}
+
+/// `SecP384r1MLKEM1024`, not (yet) named by rustls.
+const SECP384R1_MLKEM1024: u16 = 0x11ed;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::from("0x"), |mut out, b| {
@@ -374,6 +408,81 @@ mod tests {
             identity.ocsp = Some(b"fake ocsp response".to_vec());
             let (done, _) = run(identity, versions, &name("example.com")).await;
             assert_eq!(done.negotiated.ocsp_response.as_deref(), Some(&b"fake ocsp response"[..]));
+        }
+    }
+
+    #[tokio::test]
+    async fn offers_x25519mlkem768_first() {
+        let (_, served) = run(testkit::self_signed(&["example.com"]), &[&TLS13], &name("example.com")).await;
+        assert_eq!(
+            served.offered_groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{:?}",
+            served.offered_groups
+        );
+    }
+
+    #[tokio::test]
+    async fn post_quantum_group_yields_no_finding() {
+        let (done, _) = run(testkit::self_signed(&["example.com"]), &[&TLS13], &name("example.com")).await;
+        assert_eq!(done.negotiated.findings(), Vec::<Finding>::new());
+    }
+
+    #[tokio::test]
+    async fn classical_group_warns_no_pq() {
+        let config = testkit::server_config_with_groups(
+            testkit::self_signed(&["example.com"]),
+            &[&TLS13],
+            &[NamedGroup::X25519],
+        );
+        let (client, _server) = testkit::serve(config);
+        let done = handshake(client, &name("example.com"), TIMEOUT).await.unwrap();
+        assert_eq!(done.negotiated.group, Some(NamedGroup::X25519));
+        assert_eq!(
+            done.negotiated.findings(),
+            [Finding::new("kx.no_pq", Severity::Warn, "No post-quantum key exchange").with_detail(
+                "Negotiated X25519 over TLSv1.3; enable a hybrid post-quantum group such as X25519MLKEM768"
+            )]
+        );
+    }
+
+    #[test]
+    fn no_pq_finding_variants() {
+        let base = Negotiated {
+            version: ProtocolVersion::TLSv1_2,
+            cipher_suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+            group: None,
+            alpn: None,
+            ocsp_response: None,
+            handshake_time: Duration::ZERO,
+        };
+        let [finding] = base.findings().try_into().unwrap();
+        assert_eq!(finding.id, "kx.no_pq");
+        assert_eq!(
+            finding.detail.as_deref(),
+            Some(
+                "Negotiated RSA key exchange over TLSv1.2; post-quantum groups require TLS 1.3 \
+                 and a hybrid group such as X25519MLKEM768"
+            )
+        );
+        let tls12 = Negotiated { group: Some(NamedGroup::secp256r1), ..base.clone() };
+        assert_eq!(
+            tls12.findings()[0].detail.as_deref(),
+            Some(
+                "Negotiated secp256r1 over TLSv1.2; post-quantum groups require TLS 1.3 \
+                 and a hybrid group such as X25519MLKEM768"
+            )
+        );
+        for pq in [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::secp256r1MLKEM768,
+            NamedGroup::Unknown(0x11ed), // SecP384r1MLKEM1024
+            NamedGroup::MLKEM512,
+            NamedGroup::MLKEM768,
+            NamedGroup::MLKEM1024,
+        ] {
+            let n = Negotiated { version: ProtocolVersion::TLSv1_3, group: Some(pq), ..base.clone() };
+            assert_eq!(n.findings(), Vec::<Finding>::new(), "{pq:?}");
         }
     }
 

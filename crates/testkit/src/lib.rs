@@ -8,15 +8,15 @@ use std::sync::Arc;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::ServerConfig;
-use rustls::crypto::aws_lc_rs;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{Acceptor, ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
-pub use rustls::ProtocolVersion;
 pub use rustls::version::{TLS12, TLS13};
+pub use rustls::{NamedGroup, ProtocolVersion};
 
 /// Buffer size of the in-memory streams; large enough for any handshake flight.
 const BUFFER: usize = 64 * 1024;
@@ -106,7 +106,34 @@ pub fn server_config(
     identity: Identity,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Arc<ServerConfig> {
-    let provider = Arc::new(aws_lc_rs::default_provider());
+    server_with_provider(identity, versions, aws_lc_rs::default_provider())
+}
+
+/// Like [`server_config`], but the server only supports the key exchange `groups` (in that order).
+pub fn server_config_with_groups(
+    identity: Identity,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    groups: &[NamedGroup],
+) -> Arc<ServerConfig> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = groups
+        .iter()
+        .map(|group| {
+            *aws_lc_rs::ALL_KX_GROUPS
+                .iter()
+                .find(|kx| kx.name() == *group)
+                .unwrap_or_else(|| panic!("unsupported group {group:?}"))
+        })
+        .collect();
+    server_with_provider(identity, versions, provider)
+}
+
+fn server_with_provider(
+    identity: Identity,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    provider: CryptoProvider,
+) -> Arc<ServerConfig> {
+    let provider = Arc::new(provider);
     let signing_key = provider.key_provider.load_private_key(identity.key).unwrap();
     let mut certified = CertifiedKey::new(identity.chain, signing_key);
     certified.ocsp = identity.ocsp;
@@ -124,6 +151,8 @@ pub struct Served {
     /// SNI sent by the client.
     pub sni: Option<String>,
     pub version: ProtocolVersion,
+    /// `supported_groups` offered by the client, in its preference order.
+    pub offered_groups: Vec<NamedGroup>,
 }
 
 /// Starts a rustls server on an in-memory stream; returns the client end and the server task.
@@ -132,11 +161,14 @@ pub struct Served {
 pub fn serve(config: Arc<ServerConfig>) -> (DuplexStream, JoinHandle<std::io::Result<Served>>) {
     let (client, server) = tokio::io::duplex(BUFFER);
     let task = tokio::spawn(async move {
-        let tls = tokio_rustls::TlsAcceptor::from(config).accept(server).await?;
+        let start = tokio_rustls::LazyConfigAcceptor::new(Acceptor::default(), server).await?;
+        let offered_groups = start.client_hello().named_groups().map_or_default(<[_]>::to_vec);
+        let tls = start.into_stream(config).await?;
         let (_, conn) = tls.get_ref();
         let observed = Served {
             sni: conn.server_name().map(ToString::to_string),
             version: conn.protocol_version().unwrap(),
+            offered_groups,
         };
         Ok(observed)
     });
