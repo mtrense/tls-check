@@ -134,6 +134,9 @@ pub struct Certificate {
     pub subject: String,
     pub subject_alt_names: Vec<AltName>,
     pub issuer: String,
+    /// Issued by itself: subject and issuer are the same DER name and, if the certificate carries both key
+    /// identifiers, the authority key identifier equals the subject key identifier (signature not verified).
+    pub self_signed: bool,
     /// Serial number as colon-separated lowercase hex bytes (`04:a3:…`).
     pub serial: String,
     pub fingerprints: Fingerprints,
@@ -313,6 +316,7 @@ mod tests {
                 AltName::Ip("192.0.2.1".parse().unwrap()),
             ],
             issuer: "CN=CA".into(),
+            self_signed: false,
             serial: "01:02".into(),
             fingerprints: Fingerprints { sha256: "AB:CD".into(), sha1: "EF:01".into() },
             public_key: PublicKey {

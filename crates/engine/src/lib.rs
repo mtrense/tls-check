@@ -138,6 +138,7 @@ async fn quick_with<C: Connector>(
     let hostname_finding = chain.leaf().and_then(|leaf| cert::check_hostname(&target.host, leaf));
     let expiry_finding = chain.leaf().and_then(|leaf| cert::check_expiry(leaf, options.expiry, now));
     let strength_findings = cert::check_strength(&chain);
+    let structure_findings = cert::check_structure(&handshaken.chain);
 
     let mut report = Report::new(target.clone());
     report.findings.extend(resolution.findings());
@@ -147,6 +148,7 @@ async fn quick_with<C: Connector>(
     report.findings.extend(hostname_finding);
     report.findings.extend(expiry_finding);
     report.findings.extend(strength_findings);
+    report.findings.extend(structure_findings);
     report.connection = Some(connection);
     report.handshake = Some(handshake_summary(&negotiated));
     report.chain = chain.certificates;
@@ -268,7 +270,7 @@ mod tests {
     #[tokio::test]
     async fn clean_tls13_pq_handshake_has_no_findings() {
         let (client, _server) =
-            testkit::serve(testkit::server_config(testkit::self_signed(&["example.com"]), &[&TLS13]));
+            testkit::serve(testkit::server_config(testkit::with_intermediate(&["example.com"]), &[&TLS13]));
         let dns = dns_v4("192.0.2.1");
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
         let target: Target = "example.com".parse().unwrap();
@@ -295,7 +297,7 @@ mod tests {
         assert_eq!(handshake.sct_count, None);
         assert_eq!(report.findings, []);
         assert_eq!(report.worst_severity(), None);
-        assert_eq!(report.chain.len(), 1);
+        assert_eq!(report.chain.len(), 2);
         assert_eq!(report.chain[0].subject_alt_names, [AltName::Dns("example.com".into())]);
         assert_eq!(report.grade, None);
     }
@@ -319,7 +321,7 @@ mod tests {
     #[tokio::test]
     async fn hostname_mismatch_is_critical() {
         let (client, _server) =
-            testkit::serve(testkit::server_config(testkit::self_signed(&["other.example"]), &[&TLS13]));
+            testkit::serve(testkit::server_config(testkit::with_intermediate(&["other.example"]), &[&TLS13]));
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report =
@@ -386,7 +388,7 @@ mod tests {
     #[tokio::test]
     async fn ip_target_matches_ip_san() {
         let (client, _server) =
-            testkit::serve(testkit::server_config(testkit::self_signed(&["192.0.2.1"]), &[&TLS13]));
+            testkit::serve(testkit::server_config(testkit::with_intermediate(&["192.0.2.1"]), &[&TLS13]));
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
 
         let report =
@@ -415,7 +417,7 @@ mod tests {
 
     #[tokio::test]
     async fn unparseable_certificate_is_a_finding() {
-        let mut identity = testkit::self_signed(&["example.com"]);
+        let mut identity = testkit::with_intermediate(&["example.com"]);
         identity.chain.push(rustls::pki_types::CertificateDer::from(b"junk".to_vec()));
         let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
@@ -425,7 +427,7 @@ mod tests {
                 .await
                 .unwrap();
 
-        assert_eq!(report.chain.len(), 1);
+        assert_eq!(report.chain.len(), 2);
         assert_eq!(ids(&report), ["cert.unparseable"]);
         assert_eq!(report.worst_severity(), Some(Severity::Crit));
     }
@@ -445,9 +447,12 @@ mod tests {
 
         let report = quick_with(&dns, &connector, &target, &options(), now()).await.unwrap();
 
-        assert_eq!(ids(&report), ["dns.partial_failure", "tcp.unreachable_address", "kx.no_pq"]);
+        assert_eq!(
+            ids(&report),
+            ["dns.partial_failure", "tcp.unreachable_address", "kx.no_pq", "cert.self_signed"]
+        );
         assert_eq!(report.chain.len(), 1);
-        assert_eq!(report.worst_severity(), Some(Severity::Warn));
+        assert_eq!(report.worst_severity(), Some(Severity::Crit));
         assert_eq!(connector.asked().1, 8443);
         let connection = report.connection.as_ref().unwrap();
         assert_eq!(connection.addresses.len(), 2);
@@ -456,6 +461,54 @@ mod tests {
         assert_eq!(handshake.version, CodePoint::new(0x0303, "TLSv1.2"));
         assert_eq!(handshake.key_exchange_group, Some(CodePoint::new(0x001d, "X25519")));
         assert!(handshake.ocsp_stapled);
+    }
+
+    #[tokio::test]
+    async fn chain_structure_findings_follow_the_strength_findings() {
+        let pki = testkit::Pki::new(&["example.com"]);
+        let mut identity = pki.identity(&[&pki.leaf, &pki.root, &pki.intermediate]);
+        identity.chain[0] = testkit::small_rsa_key(&["example.com"]).chain.swap_remove(0);
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
+                .await
+                .unwrap();
+
+        // The small-key leaf comes from another test PKI without key identifiers in the leaf, so the
+        // intermediate of the same name counts as its issuer.
+        assert_eq!(ids(&report), ["cert.weak_key", "cert.chain_order", "cert.root_sent"]);
+    }
+
+    #[tokio::test]
+    async fn sent_root_and_wrong_order_are_reported() {
+        let pki = testkit::Pki::new(&["example.com"]);
+        let identity = pki.identity(&[&pki.leaf, &pki.root, &pki.intermediate]);
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
+                .await
+                .unwrap();
+
+        assert_eq!(ids(&report), ["cert.chain_order", "cert.root_sent"]);
+        assert_eq!(report.worst_severity(), Some(Severity::Warn));
+    }
+
+    #[tokio::test]
+    async fn leaf_without_intermediate_is_left_to_trust_validation() {
+        let pki = testkit::Pki::new(&["example.com"]);
+        let (client, _server) = testkit::serve(testkit::server_config(pki.identity(&[&pki.leaf]), &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report =
+            quick_with(&dns_v4("192.0.2.1"), &connector, &"example.com".parse().unwrap(), &options(), now())
+                .await
+                .unwrap();
+
+        assert_eq!(report.findings, []);
     }
 
     #[tokio::test]
@@ -524,7 +577,7 @@ mod tests {
     fn loopback_server() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let config = testkit::server_config(testkit::self_signed(&["127.0.0.1"]), &[&TLS13]);
+        let config = testkit::server_config(testkit::with_intermediate(&["127.0.0.1"]), &[&TLS13]);
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(async move {

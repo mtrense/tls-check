@@ -15,6 +15,8 @@ use x509_parser::oid_registry::{self, OidRegistry};
 use x509_parser::prelude::FromDer;
 use x509_parser::x509::SubjectPublicKeyInfo;
 
+use crate::structure::is_self_signed;
+
 /// A certificate could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError(String);
@@ -64,6 +66,7 @@ pub fn parse(der: &[u8]) -> Result<Certificate, ParseError> {
         subject: x509.subject().to_string(),
         subject_alt_names,
         issuer: x509.issuer().to_string(),
+        self_signed: is_self_signed(&x509),
         serial: x509.raw_serial_as_string(),
         fingerprints: Fingerprints {
             sha256: fingerprint(&digest::SHA256, der),
@@ -246,6 +249,7 @@ mod tests {
         assert_eq!(cert.subject, "CN=example.com, O=Example Org");
         // self-signed: issuer = subject
         assert_eq!(cert.issuer, cert.subject);
+        assert!(cert.self_signed);
         assert_eq!(cert.serial, "04:a3:ff");
         assert_eq!(
             cert.subject_alt_names,
@@ -260,6 +264,21 @@ mod tests {
         );
         assert_eq!(cert.validity.not_before, rcgen::date_time_ymd(2026, 1, 1));
         assert_eq!(cert.validity.not_after, rcgen::date_time_ymd(2026, 4, 1));
+    }
+
+    #[test]
+    fn issued_certificate_is_not_self_signed() {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params.distinguished_name.push(DnType::CommonName, "Example CA");
+        let ca = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf = CertificateParams::new(vec!["example.com".to_owned()])
+            .unwrap()
+            .signed_by(&KeyPair::generate().unwrap(), &ca)
+            .unwrap();
+        let cert = parse(leaf.der()).unwrap();
+        assert_eq!(cert.issuer, "CN=Example CA");
+        assert!(!cert.self_signed);
     }
 
     #[test]

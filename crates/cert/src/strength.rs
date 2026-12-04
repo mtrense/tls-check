@@ -24,12 +24,12 @@ const COMMON_CURVES: [&str; 3] = ["secp256r1", "secp384r1", "secp521r1"];
 ///
 /// Self-signed certificates sent after the leaf (roots) are skipped: clients take roots from their trust
 /// store, so neither their key nor their signature matters. The signature of a self-signed leaf is not
-/// judged either (it proves nothing), only its key. Self-signed means subject equals issuer here.
+/// judged either (it proves nothing), only its key. Self-signed as in [`Certificate::self_signed`].
 pub fn check_strength(chain: &ParsedChain) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (i, cert) in chain.certificates.iter().enumerate() {
         let is_leaf = i == 0 && chain.leaf_parsed;
-        let self_signed = cert.subject == cert.issuer;
+        let self_signed = cert.self_signed;
         if self_signed && !is_leaf {
             continue;
         }
@@ -117,6 +117,7 @@ mod tests {
         let mut cert = parse(params.self_signed(&key).unwrap().der()).unwrap();
         cert.subject = subject.to_owned();
         cert.issuer = issuer.to_owned();
+        cert.self_signed = subject == issuer;
         cert
     }
 

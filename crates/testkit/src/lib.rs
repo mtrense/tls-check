@@ -57,31 +57,77 @@ pub fn self_signed(names: &[&str]) -> Identity {
     Identity { chain: vec![cert.der().clone()], key: pkcs8(&key), ocsp: None }
 }
 
-/// Self-signed leaf for `names` that expired on 2001-01-01.
+/// Leaf for `names` that expired on 2001-01-01, issued by an intermediate; the chain is
+/// `[leaf, intermediate]`.
 pub fn expired(names: &[&str]) -> Identity {
     let key = KeyPair::generate().unwrap();
     let mut params = leaf_params(names);
     params.not_before = rcgen::date_time_ymd(2000, 1, 1);
     params.not_after = rcgen::date_time_ymd(2001, 1, 1);
-    let cert = params.self_signed(&key).unwrap();
-    Identity { chain: vec![cert.der().clone()], key: pkcs8(&key), ocsp: None }
+    let ca = Ca::new();
+    let leaf = params.signed_by(&key, &ca.intermediate_issuer).unwrap();
+    Identity { chain: vec![leaf.der().clone(), ca.intermediate], key: pkcs8(&key), ocsp: None }
+}
+
+/// Root and intermediate CA certificates of a test PKI.
+struct Ca {
+    root: CertificateDer<'static>,
+    intermediate: CertificateDer<'static>,
+    intermediate_issuer: Issuer<'static, KeyPair>,
+}
+
+impl Ca {
+    fn new() -> Self {
+        let root_key = KeyPair::generate().unwrap();
+        let root_params = ca_params("Test Root");
+        let root = root_params.self_signed(&root_key).unwrap().der().clone();
+        let root_issuer = Issuer::new(root_params, root_key);
+        let intermediate_key = KeyPair::generate().unwrap();
+        let intermediate_params = ca_params("Test Intermediate");
+        let intermediate =
+            intermediate_params.signed_by(&intermediate_key, &root_issuer).unwrap().der().clone();
+        Ca { root, intermediate, intermediate_issuer: Issuer::new(intermediate_params, intermediate_key) }
+    }
+}
+
+/// A test PKI: leaf for some names, issued by `CN=Test Intermediate`, issued by the self-signed
+/// `CN=Test Root`. [`Pki::identity`] serves any arrangement of its certificates.
+pub struct Pki {
+    pub root: CertificateDer<'static>,
+    pub intermediate: CertificateDer<'static>,
+    pub leaf: CertificateDer<'static>,
+    leaf_key: KeyPair,
+}
+
+impl fmt::Debug for Pki {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pki").finish_non_exhaustive()
+    }
+}
+
+impl Pki {
+    /// New PKI with a leaf for `names` (DNS names or IP literals).
+    pub fn new(names: &[&str]) -> Self {
+        let ca = Ca::new();
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf = leaf_params(names).signed_by(&leaf_key, &ca.intermediate_issuer).unwrap().der().clone();
+        Pki { root: ca.root, intermediate: ca.intermediate, leaf, leaf_key }
+    }
+
+    /// Serves `chain` (any certificates, in the order given) with the leaf's key.
+    pub fn identity(&self, chain: &[&CertificateDer<'static>]) -> Identity {
+        Identity {
+            chain: chain.iter().map(|&cert| cert.clone()).collect(),
+            key: pkcs8(&self.leaf_key),
+            ocsp: None,
+        }
+    }
 }
 
 /// Leaf for `names` issued by an intermediate issued by a root; the chain is `[leaf, intermediate]`.
 pub fn with_intermediate(names: &[&str]) -> Identity {
-    let root_key = KeyPair::generate().unwrap();
-    let root = Issuer::new(ca_params("Test Root"), root_key);
-    let intermediate_key = KeyPair::generate().unwrap();
-    let intermediate_params = ca_params("Test Intermediate");
-    let intermediate = intermediate_params.signed_by(&intermediate_key, &root).unwrap();
-    let intermediate_issuer = Issuer::new(intermediate_params, intermediate_key);
-    let leaf_key = KeyPair::generate().unwrap();
-    let leaf = leaf_params(names).signed_by(&leaf_key, &intermediate_issuer).unwrap();
-    Identity {
-        chain: vec![leaf.der().clone(), intermediate.der().clone()],
-        key: pkcs8(&leaf_key),
-        ocsp: None,
-    }
+    let pki = Pki::new(names);
+    pki.identity(&[&pki.leaf, &pki.intermediate])
 }
 
 /// Self-signed leaf for `names`, but the server signs the handshake with an unrelated key.
@@ -91,16 +137,17 @@ pub fn mismatched_key(names: &[&str]) -> Identity {
     Identity { chain, key: pkcs8(&other), ocsp: None }
 }
 
-/// Self-signed leaf for `names` with a 1024-bit RSA key; the server signs the handshake with an unrelated
-/// ECDSA key (aws-lc-rs cannot sign with RSA keys below 2048 bits, so the certificate carries a fake key
-/// and a meaningless signature).
+/// Leaf for `names` with a 1024-bit RSA key, issued by an intermediate (chain `[leaf, intermediate]`); the
+/// server signs the handshake with an unrelated ECDSA key (aws-lc-rs cannot sign with RSA keys below 2048
+/// bits, so the certificate carries a fake public key without a private key).
 pub fn small_rsa_key(names: &[&str]) -> Identity {
-    let cert = leaf_params(names).self_signed(&FakeRsa1024::new()).unwrap();
+    let ca = Ca::new();
+    let leaf = leaf_params(names).signed_by(&FakeRsa1024::new(), &ca.intermediate_issuer).unwrap();
     let other = KeyPair::generate().unwrap();
-    Identity { chain: vec![cert.der().clone()], key: pkcs8(&other), ocsp: None }
+    Identity { chain: vec![leaf.der().clone(), ca.intermediate], key: pkcs8(&other), ocsp: None }
 }
 
-/// RSA public key with a 1024-bit modulus that "signs" with zero bytes.
+/// RSA public key with a 1024-bit modulus (no private key).
 struct FakeRsa1024(Vec<u8>);
 
 impl FakeRsa1024 {
@@ -120,12 +167,6 @@ impl rcgen::PublicKeyData for FakeRsa1024 {
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
         &rcgen::PKCS_RSA_SHA256
-    }
-}
-
-impl rcgen::SigningKey for FakeRsa1024 {
-    fn sign(&self, _msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        Ok(vec![0; 128])
     }
 }
 

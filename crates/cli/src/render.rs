@@ -169,6 +169,7 @@ mod tests {
             subject: subject.into(),
             subject_alt_names: dns_names.iter().map(|n| AltName::Dns((*n).into())).collect(),
             issuer: issuer.into(),
+            self_signed: subject == issuer,
             serial: "04:a3".into(),
             fingerprints: Fingerprints { sha256: "AB:CD:EF".into(), sha1: "01:23".into() },
             public_key: PublicKey {
