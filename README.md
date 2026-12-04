@@ -158,7 +158,9 @@ Each finding carries a stable machine-readable ID (e.g. `cert.expired`, `kx.no_p
 
 ### JSON output
 
-`--json` prints the complete report as one pretty-printed JSON document on stdout (never colored); the exit code is the same as without `--json`. If the check cannot be performed (exit code `3`), stdout carries `{"target": …, "error": "<message>"}` instead and the message is also printed to stderr. Usage errors (exit code `4`) print nothing on stdout.
+`--json` prints the complete report as one pretty-printed JSON document on stdout (never colored); the exit code is the same as without `--json`. If the check cannot be performed (exit code `3`), stdout carries `{"schema_version": 1, "target": …, "error": {"kind": "dns"|"connect"|"handshake"|"trust_store"|"runtime", "message": "<message>"}}` instead and the message is also printed to stderr. Usage errors (exit code `4`) print nothing on stdout.
+
+Both documents start with `schema_version` (currently `1`), which is incremented on incompatible changes; new fields and new finding IDs do not change it. The formats are described by JSON Schemas (draft 2020-12) generated from the code: [`schema/report.schema.json`](schema/report.schema.json) and [`schema/error.schema.json`](schema/error.schema.json) (finding IDs with their descriptions included). Durations are fractional milliseconds (`connect_time_ms`, `handshake_time_ms`), timestamps RFC 3339 strings, TLS code points `{"id": <decimal>, "name": …}`.
 
 ## Grade (full mode only)
 

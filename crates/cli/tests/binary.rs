@@ -88,7 +88,10 @@ fn json_report_on_stdout() {
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert_eq!(out.stderr, b"");
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
+    assert_eq!(report["schema_version"], 1);
     assert_eq!(report["target"]["host"]["value"], "127.0.0.1");
+    assert!(report["connection"]["connect_time_ms"].is_f64(), "{report}");
+    assert!(report["handshake"]["handshake_time_ms"].is_f64(), "{report}");
     assert_eq!(report["handshake"]["version"]["name"], "TLSv1.3");
     assert_eq!(report["chain"].as_array().map(Vec::len), Some(3));
     assert_eq!(report["trust"][0]["store"], "custom");
@@ -101,7 +104,10 @@ fn json_check_error_exits_3_with_error_object() {
     let out = tls_check(&["--json", "--timeout", "2s", "127.0.0.1:1"]);
     assert_eq!(out.status.code(), Some(3));
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
-    assert!(value["error"].as_str().is_some_and(|e| e.starts_with("connect: 127.0.0.1:1: ")), "{value}");
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["error"]["kind"], "connect");
+    let message = value["error"]["message"].as_str();
+    assert!(message.is_some_and(|e| e.starts_with("connect: 127.0.0.1:1: ")), "{value}");
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: connect: "));
 }
 

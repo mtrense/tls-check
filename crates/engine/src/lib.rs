@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use tls_check_cert as cert;
 use tls_check_cert::TrustStores;
 pub use tls_check_cert::{ExpiryThresholds, TrustStoreError};
-use tls_check_model::{CodePoint, Connection, Handshake, Report, Target};
+use tls_check_model::{CodePoint, Connection, ErrorKind, Handshake, Report, Target};
 use tls_check_net::{
     self as net, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated, SystemResolver,
 };
@@ -44,6 +44,19 @@ pub enum CheckError {
     Dns(DnsError),
     Connect(ConnectError),
     Handshake(HandshakeError),
+}
+
+impl CheckError {
+    /// Stable category for the JSON error object.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            CheckError::Runtime(_) => ErrorKind::Runtime,
+            CheckError::TrustStore(_) => ErrorKind::TrustStore,
+            CheckError::Dns(_) => ErrorKind::Dns,
+            CheckError::Connect(_) => ErrorKind::Connect,
+            CheckError::Handshake(_) => ErrorKind::Handshake,
+        }
+    }
 }
 
 impl fmt::Display for CheckError {
@@ -865,6 +878,28 @@ mod tests {
 
         assert!(matches!(err, CheckError::TrustStore(TrustStoreError::File { .. })), "{err:?}");
         assert!(err.to_string().starts_with("--ca-file /nonexistent/ca.pem: "), "{err}");
+    }
+
+    #[test]
+    fn check_error_kinds() {
+        let errors = [
+            CheckError::Runtime(io::Error::other("x")),
+            CheckError::TrustStore(TrustStoreError::NoCertificates { path: "ca.pem".into() }),
+            CheckError::Dns(DnsError::NxDomain { name: "x".into() }),
+            CheckError::Connect(ConnectError::NoAddresses),
+            CheckError::Handshake(HandshakeError::Timeout(TIMEOUT)),
+        ];
+        let kinds: Vec<_> = errors.iter().map(CheckError::kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ErrorKind::Runtime,
+                ErrorKind::TrustStore,
+                ErrorKind::Dns,
+                ErrorKind::Connect,
+                ErrorKind::Handshake
+            ]
+        );
     }
 
     #[test]

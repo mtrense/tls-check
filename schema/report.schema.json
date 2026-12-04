@@ -1,0 +1,686 @@
+{
+  "$defs": {
+    "AltName": {
+      "description": "A subject alternative name entry.",
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "const": "dns",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "ip",
+              "type": "string"
+            },
+            "value": {
+              "format": "ip",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "email",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "uri",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Any other kind (directory name, other name, …), described as text.",
+          "properties": {
+            "type": {
+              "const": "other",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Certificate": {
+      "description": "One certificate of the presented chain, as parsed (not judged).",
+      "properties": {
+        "fingerprints": {
+          "$ref": "#/$defs/Fingerprints"
+        },
+        "issuer": {
+          "type": "string"
+        },
+        "public_key": {
+          "$ref": "#/$defs/PublicKey"
+        },
+        "self_signed": {
+          "description": "Issued by itself: subject and issuer are the same DER name and, if the certificate carries both key\nidentifiers, the authority key identifier equals the subject key identifier (signature not verified).",
+          "type": "boolean"
+        },
+        "serial": {
+          "description": "Serial number as colon-separated lowercase hex bytes (`04:a3:…`).",
+          "type": "string"
+        },
+        "signature_algorithm": {
+          "description": "Signature algorithm name (e.g. `sha256WithRSAEncryption`, `ecdsa-with-SHA256`), dotted OID if unknown.",
+          "type": "string"
+        },
+        "subject": {
+          "description": "Distinguished name, RFC 4514 style (e.g. `CN=example.com, O=Example`).",
+          "type": "string"
+        },
+        "subject_alt_names": {
+          "items": {
+            "$ref": "#/$defs/AltName"
+          },
+          "type": "array"
+        },
+        "validity": {
+          "$ref": "#/$defs/Validity"
+        }
+      },
+      "required": [
+        "subject",
+        "subject_alt_names",
+        "issuer",
+        "self_signed",
+        "serial",
+        "fingerprints",
+        "public_key",
+        "signature_algorithm",
+        "validity"
+      ],
+      "type": "object"
+    },
+    "ChainEntry": {
+      "description": "One entry of the presented chain: a parsed certificate or a placeholder for one that could not be\nparsed, so positions in the chain match the order sent (`#i` in findings and output).\n\nJSON: the certificate's fields plus `\"status\": \"parsed\"`, or `{\"status\": \"unparseable\", \"error\", \"fingerprints\"}`.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Certificate",
+          "properties": {
+            "status": {
+              "const": "parsed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/UnparseableCertificate",
+          "properties": {
+            "status": {
+              "const": "unparseable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CodePoint": {
+      "description": "A TLS registry value: IANA code point plus display name (hex code point if unnamed).\n\nDisplays as its name. Placeholder until the M7 registry types exist.",
+      "properties": {
+        "id": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "Connection": {
+      "description": "How the target was reached.",
+      "properties": {
+        "addresses": {
+          "description": "All addresses the hostname resolved to.",
+          "items": {
+            "format": "ip",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "connect_time_ms": {
+          "description": "Duration of the successful TCP connect, in milliseconds.",
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "peer": {
+          "description": "Address actually connected to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "addresses",
+        "peer",
+        "connect_time_ms"
+      ],
+      "type": "object"
+    },
+    "Finding": {
+      "description": "A single check result.",
+      "properties": {
+        "detail": {
+          "description": "Optional explanation or remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/FindingId",
+          "description": "Stable machine-readable identifier, serialized as e.g. `cert.expired`."
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "title": {
+          "description": "One-line human-readable summary.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "severity",
+        "title"
+      ],
+      "type": "object"
+    },
+    "FindingId": {
+      "description": "Stable machine-readable identifier of a finding.",
+      "oneOf": [
+        {
+          "const": "dns.partial_failure",
+          "description": "`INFO`: one address family's DNS query failed while the other returned addresses."
+        },
+        {
+          "const": "tcp.unreachable_address",
+          "description": "`INFO`: some addresses could not be connected to before one succeeded."
+        },
+        {
+          "const": "kx.no_pq",
+          "description": "`WARN`: no post-quantum (ML-KEM based) key exchange group negotiated."
+        },
+        {
+          "const": "tls.bad_signature",
+          "description": "`CRIT`: the server's handshake signature does not verify against the leaf certificate's key."
+        },
+        {
+          "const": "cert.unparseable",
+          "description": "`CRIT`: a certificate of the presented chain could not be parsed."
+        },
+        {
+          "const": "cert.hostname_mismatch",
+          "description": "`CRIT`: the leaf certificate's SANs do not cover the target host."
+        },
+        {
+          "const": "cert.expired",
+          "description": "`CRIT`: the leaf certificate has expired."
+        },
+        {
+          "const": "cert.not_yet_valid",
+          "description": "`CRIT`: the leaf certificate is not valid yet."
+        },
+        {
+          "const": "cert.expires_soon",
+          "description": "`WARN` or `CRIT` (depending on the threshold crossed): the leaf certificate expires soon."
+        },
+        {
+          "const": "cert.weak_key",
+          "description": "`CRIT`: RSA/DSA key below 2048 bit or EC key below 256 bit."
+        },
+        {
+          "const": "cert.uncommon_curve",
+          "description": "`WARN`: EC key on a curve other than P-256, P-384 or P-521."
+        },
+        {
+          "const": "cert.weak_signature",
+          "description": "`CRIT`: certificate signed with SHA-1, MD5 or MD2."
+        },
+        {
+          "const": "cert.self_signed",
+          "description": "`CRIT` (`INFO` when the leaf is installed as a trust anchor): the leaf certificate is self-signed."
+        },
+        {
+          "const": "cert.chain_order",
+          "description": "`WARN`: the chain is not sent in issuing order."
+        },
+        {
+          "const": "cert.chain_extra",
+          "description": "`WARN`: a certificate sent does not belong to the chain."
+        },
+        {
+          "const": "cert.chain_duplicate",
+          "description": "`INFO`: a certificate is sent more than once."
+        },
+        {
+          "const": "cert.root_sent",
+          "description": "`INFO`: the root certificate is sent (unnecessary)."
+        },
+        {
+          "const": "cert.intermediate_expired",
+          "description": "`CRIT`: an intermediate or root certificate sent has expired."
+        },
+        {
+          "const": "cert.intermediate_not_yet_valid",
+          "description": "`CRIT`: an intermediate or root certificate sent is not valid yet."
+        },
+        {
+          "const": "cert.system_store_unavailable",
+          "description": "`INFO`: the system trust store could not be loaded; only the Mozilla roots were used."
+        },
+        {
+          "const": "cert.trust_mismatch",
+          "description": "`WARN`: some trust stores trust the chain, others do not."
+        },
+        {
+          "const": "cert.chain_incomplete",
+          "description": "`CRIT`: the issuer of the topmost certificate sent is missing (no path to a trusted root)."
+        },
+        {
+          "const": "cert.untrusted",
+          "description": "`CRIT`: the chain is not trusted by any trust store used."
+        }
+      ],
+      "type": "string"
+    },
+    "Fingerprints": {
+      "description": "Digests of the DER encoding, colon-separated uppercase hex (`AB:CD:…`).",
+      "properties": {
+        "sha1": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sha256",
+        "sha1"
+      ],
+      "type": "object"
+    },
+    "Grade": {
+      "description": "Overall letter grade (full mode only), ordered from best to worst.",
+      "enum": [
+        "A+",
+        "A",
+        "A-",
+        "B",
+        "C",
+        "F"
+      ],
+      "type": "string"
+    },
+    "Handshake": {
+      "description": "Negotiated handshake parameters.",
+      "properties": {
+        "alpn": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cipher_suite": {
+          "$ref": "#/$defs/CodePoint",
+          "description": "IANA cipher suite, e.g. `0x1301` `TLS_AES_128_GCM_SHA256`."
+        },
+        "handshake_time_ms": {
+          "description": "From sending the `ClientHello` to the completed handshake, in milliseconds.",
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "key_exchange_group": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodePoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Key exchange group, e.g. `0x11ec` `X25519MLKEM768`; `None` for TLS 1.2 RSA key exchange."
+        },
+        "ocsp_stapled": {
+          "type": "boolean"
+        },
+        "sct_count": {
+          "description": "Signed certificate timestamps seen; `None` while they are not counted.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "version": {
+          "$ref": "#/$defs/CodePoint",
+          "description": "Protocol version, e.g. `0x0304` `TLSv1.3`."
+        }
+      },
+      "required": [
+        "version",
+        "cipher_suite",
+        "ocsp_stapled",
+        "handshake_time_ms"
+      ],
+      "type": "object"
+    },
+    "Host": {
+      "description": "Host part of a target.",
+      "oneOf": [
+        {
+          "description": "DNS name, normalized to lowercase without trailing dot.",
+          "properties": {
+            "type": {
+              "const": "name",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "IPv4 or IPv6 literal.",
+          "properties": {
+            "type": {
+              "const": "ip",
+              "type": "string"
+            },
+            "value": {
+              "format": "ip",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PublicKey": {
+      "description": "Subject public key.",
+      "properties": {
+        "algorithm": {
+          "description": "`RSA`, `RSASSA-PSS`, `EC`, `Ed25519`, `Ed448`, `DSA`, or the dotted OID if unknown.",
+          "type": "string"
+        },
+        "bits": {
+          "description": "Key size in bits, `None` if unknown.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "curve": {
+          "description": "Named curve for EC keys (e.g. `secp256r1`, dotted OID if unknown).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "algorithm"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "description": "Severity of a finding, ordered from harmless to critical.",
+      "enum": [
+        "ok",
+        "info",
+        "warn",
+        "crit"
+      ],
+      "type": "string"
+    },
+    "Target": {
+      "description": "What to connect to: host and port.",
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/Host"
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "host",
+        "port"
+      ],
+      "type": "object"
+    },
+    "TrustResult": {
+      "description": "Outcome of validating the presented chain against one trust store.",
+      "properties": {
+        "anchor": {
+          "description": "Subject of the trust anchor the validated path ends in (only when trusted).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "description": "Why validation failed (only when not trusted).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "store": {
+          "$ref": "#/$defs/TrustStoreKind"
+        },
+        "trusted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "store",
+        "trusted"
+      ],
+      "type": "object"
+    },
+    "TrustStoreKind": {
+      "description": "A set of trust anchors the presented chain is validated against.",
+      "oneOf": [
+        {
+          "const": "system",
+          "description": "The operating system's trust store.",
+          "type": "string"
+        },
+        {
+          "const": "mozilla",
+          "description": "The bundled Mozilla root set.",
+          "type": "string"
+        },
+        {
+          "const": "custom",
+          "description": "The roots from `--ca-file` (replaces both others).",
+          "type": "string"
+        }
+      ]
+    },
+    "UnparseableCertificate": {
+      "description": "A certificate of the presented chain that could not be parsed.",
+      "properties": {
+        "error": {
+          "description": "Parser message.",
+          "type": "string"
+        },
+        "fingerprints": {
+          "$ref": "#/$defs/Fingerprints"
+        }
+      },
+      "required": [
+        "error",
+        "fingerprints"
+      ],
+      "type": "object"
+    },
+    "Validity": {
+      "description": "Validity period (UTC), serialized as RFC 3339.",
+      "properties": {
+        "not_after": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "not_before": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "not_before",
+        "not_after"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Complete result of a check run (the `--json` output).",
+  "properties": {
+    "chain": {
+      "description": "Presented chain in the order sent by the server (leaf first), unparseable certificates included.",
+      "items": {
+        "$ref": "#/$defs/ChainEntry"
+      },
+      "type": "array"
+    },
+    "connection": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Connection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "type": "array"
+    },
+    "grade": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Grade"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only set in full mode."
+    },
+    "handshake": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Handshake"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "schema_version": {
+      "const": 1,
+      "description": "Version of the JSON format (`SCHEMA_VERSION` in the model); incremented on incompatible changes.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "target": {
+      "$ref": "#/$defs/Target"
+    },
+    "trust": {
+      "description": "One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).",
+      "items": {
+        "$ref": "#/$defs/TrustResult"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "target",
+    "chain",
+    "trust",
+    "findings"
+  ],
+  "title": "Report",
+  "type": "object"
+}

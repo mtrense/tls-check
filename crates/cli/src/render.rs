@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
-use tls_check_model::{ChainEntry, Report, Severity, Target};
+use tls_check_engine::CheckError;
+use tls_check_model::{ChainEntry, ErrorReport, Report, Severity, Target};
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
 pub(crate) fn json(report: &Report, out: &mut impl Write) -> io::Result<()> {
@@ -15,11 +16,12 @@ pub(crate) fn json(report: &Report, out: &mut impl Write) -> io::Result<()> {
     writeln!(out)
 }
 
-/// Writes a failed check as pretty-printed JSON `{"target": …, "error": "<message>"}` plus a newline, so
-/// `--json` consumers get a parseable document on stdout even when the check could not be performed.
-pub(crate) fn json_error(target: &Target, error: &impl Display, out: &mut impl Write) -> io::Result<()> {
-    let value = serde_json::json!({ "target": target, "error": error.to_string() });
-    serde_json::to_writer_pretty(&mut *out, &value)?;
+/// Writes a failed check as a pretty-printed [`ErrorReport`] (`{"schema_version", "target", "error": {"kind",
+/// "message"}}`) plus a newline, so `--json` consumers get a parseable document on stdout even when the check
+/// could not be performed.
+pub(crate) fn json_error(target: &Target, error: &CheckError, out: &mut impl Write) -> io::Result<()> {
+    let report = ErrorReport::new(target.clone(), error.kind(), error.to_string());
+    serde_json::to_writer_pretty(&mut *out, &report)?;
     writeln!(out)
 }
 

@@ -290,8 +290,9 @@ mod tests {
         assert_eq!(
             json(&out),
             serde_json::json!({
+                "schema_version": 1,
                 "target": {"host": {"type": "name", "value": "nope.example"}, "port": 8443},
-                "error": "DNS: 'nope.example' does not exist (NXDOMAIN)"
+                "error": {"kind": "dns", "message": "DNS: 'nope.example' does not exist (NXDOMAIN)"}
             })
         );
     }

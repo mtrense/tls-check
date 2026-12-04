@@ -2,11 +2,13 @@
 
 pub mod finding_id;
 pub mod report;
+pub mod schema;
 pub mod target;
 
 pub use finding_id::{FindingId, UnknownFindingId};
 pub use report::{
-    AltName, Certificate, ChainEntry, CodePoint, Connection, Finding, Fingerprints, Grade, Handshake,
-    PublicKey, Report, Severity, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
+    AltName, Certificate, ChainEntry, CodePoint, Connection, ErrorInfo, ErrorKind, ErrorReport, Finding,
+    Fingerprints, Grade, Handshake, PublicKey, Report, SCHEMA_VERSION, Severity, TrustResult, TrustStoreKind,
+    UnparseableCertificate, Validity,
 };
 pub use target::{DEFAULT_PORT, Host, Target, TargetError};

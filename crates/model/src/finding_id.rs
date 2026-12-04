@@ -4,8 +4,11 @@
 //! existing finding; new findings get a new variant. Severities given in the docs are the ones the rule
 //! currently assigns.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -26,6 +29,13 @@ macro_rules! finding_ids {
             pub const fn as_str(self) -> &'static str {
                 match self {
                     $(FindingId::$variant => $id,)*
+                }
+            }
+
+            /// The doc comment of the variant (severity and meaning), used in the JSON Schema.
+            pub fn description(self) -> &'static str {
+                match self {
+                    $(FindingId::$variant => concat!($($doc, "\n",)*).trim(),)*
                 }
             }
         }
@@ -125,9 +135,27 @@ impl Serialize for FindingId {
     }
 }
 
+impl JsonSchema for FindingId {
+    fn schema_name() -> Cow<'static, str> {
+        "FindingId".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let variants: Vec<_> = FindingId::ALL
+            .iter()
+            .map(|id| serde_json::json!({"const": id.as_str(), "description": id.description()}))
+            .collect();
+        json_schema!({
+            "description": "Stable machine-readable identifier of a finding.",
+            "type": "string",
+            "oneOf": variants,
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for FindingId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        let s = <Cow<'de, str>>::deserialize(deserializer)?;
         s.parse().map_err(serde::de::Error::custom)
     }
 }

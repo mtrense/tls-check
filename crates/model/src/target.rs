@@ -4,6 +4,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Port used when the target does not specify one.
@@ -14,8 +15,8 @@ const MAX_HOSTNAME_LEN: usize = 253;
 /// Maximum length of a single DNS label.
 const MAX_LABEL_LEN: usize = 63;
 
-/// Host part of a [`Target`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Host part of a target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum Host {
     /// DNS name, normalized to lowercase without trailing dot.
@@ -34,7 +35,7 @@ impl fmt::Display for Host {
 }
 
 /// What to connect to: host and port.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct Target {
     pub host: Host,
     pub port: u16,

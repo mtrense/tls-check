@@ -1,0 +1,134 @@
+{
+  "$defs": {
+    "ErrorInfo": {
+      "description": "Why the check failed.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ErrorKind"
+        },
+        "message": {
+          "description": "Human-readable message (same as printed to stderr).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Why a check could not be performed.",
+      "oneOf": [
+        {
+          "const": "runtime",
+          "description": "Internal: the async runtime could not be started.",
+          "type": "string"
+        },
+        {
+          "const": "trust_store",
+          "description": "The `--ca-file` trust store cannot be used.",
+          "type": "string"
+        },
+        {
+          "const": "dns",
+          "description": "The hostname could not be resolved.",
+          "type": "string"
+        },
+        {
+          "const": "connect",
+          "description": "No address could be connected to.",
+          "type": "string"
+        },
+        {
+          "const": "handshake",
+          "description": "The TLS handshake failed.",
+          "type": "string"
+        }
+      ]
+    },
+    "Host": {
+      "description": "Host part of a target.",
+      "oneOf": [
+        {
+          "description": "DNS name, normalized to lowercase without trailing dot.",
+          "properties": {
+            "type": {
+              "const": "name",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "IPv4 or IPv6 literal.",
+          "properties": {
+            "type": {
+              "const": "ip",
+              "type": "string"
+            },
+            "value": {
+              "format": "ip",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Target": {
+      "description": "What to connect to: host and port.",
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/Host"
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "host",
+        "port"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The `--json` output when the check could not be performed (exit code 3).",
+  "properties": {
+    "error": {
+      "$ref": "#/$defs/ErrorInfo"
+    },
+    "schema_version": {
+      "const": 1,
+      "description": "Version of the JSON format (`SCHEMA_VERSION` in the model).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "target": {
+      "$ref": "#/$defs/Target"
+    }
+  },
+  "required": [
+    "schema_version",
+    "target",
+    "error"
+  ],
+  "title": "ErrorReport",
+  "type": "object"
+}

@@ -4,14 +4,21 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::finding_id::FindingId;
 use crate::target::Target;
 
-/// Severity of a [`Finding`], ordered from harmless to critical.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Version of the JSON format, the `schema_version` field of [`Report`] and [`ErrorReport`].
+///
+/// Incremented on incompatible changes (fields removed, renamed or retyped); new fields and new finding ids
+/// do not change it.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Severity of a finding, ordered from harmless to critical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Ok,
@@ -32,7 +39,7 @@ impl fmt::Display for Severity {
 }
 
 /// Overall letter grade (full mode only), ordered from best to worst.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum Grade {
     #[serde(rename = "A+")]
     APlus,
@@ -58,7 +65,7 @@ impl fmt::Display for Grade {
 }
 
 /// A single check result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Finding {
     /// Stable machine-readable identifier, serialized as e.g. `cert.expired`.
     pub id: FindingId,
@@ -82,19 +89,22 @@ impl Finding {
 }
 
 /// How the target was reached.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Connection {
     /// All addresses the hostname resolved to.
     pub addresses: Vec<IpAddr>,
     /// Address actually connected to.
     pub peer: SocketAddr,
+    /// Duration of the successful TCP connect, in milliseconds.
+    #[serde(rename = "connect_time_ms", with = "millis")]
+    #[schemars(rename = "connect_time_ms", with = "millis::Millis")]
     pub connect_time: Duration,
 }
 
 /// A TLS registry value: IANA code point plus display name (hex code point if unnamed).
 ///
 /// Displays as its name. Placeholder until the M7 registry types exist.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct CodePoint {
     pub id: u16,
     pub name: String,
@@ -113,7 +123,7 @@ impl fmt::Display for CodePoint {
 }
 
 /// Negotiated handshake parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Handshake {
     /// Protocol version, e.g. `0x0304` `TLSv1.3`.
     pub version: CodePoint,
@@ -125,14 +135,17 @@ pub struct Handshake {
     pub ocsp_stapled: bool,
     /// Signed certificate timestamps seen; `None` while they are not counted.
     pub sct_count: Option<usize>,
+    /// From sending the `ClientHello` to the completed handshake, in milliseconds.
+    #[serde(rename = "handshake_time_ms", with = "millis")]
+    #[schemars(rename = "handshake_time_ms", with = "millis::Millis")]
     pub handshake_time: Duration,
 }
 
 /// One entry of the presented chain: a parsed certificate or a placeholder for one that could not be
-/// parsed, so positions in [`Report::chain`] match the order sent (`#i` in findings and output).
+/// parsed, so positions in the chain match the order sent (`#i` in findings and output).
 ///
 /// JSON: the certificate's fields plus `"status": "parsed"`, or `{"status": "unparseable", "error", "fingerprints"}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum ChainEntry {
     Parsed(Certificate),
@@ -158,7 +171,7 @@ impl ChainEntry {
 }
 
 /// A certificate of the presented chain that could not be parsed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnparseableCertificate {
     /// Parser message.
     pub error: String,
@@ -166,7 +179,7 @@ pub struct UnparseableCertificate {
 }
 
 /// One certificate of the presented chain, as parsed (not judged).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Certificate {
     /// Distinguished name, RFC 4514 style (e.g. `CN=example.com, O=Example`).
     pub subject: String,
@@ -185,7 +198,7 @@ pub struct Certificate {
 }
 
 /// A subject alternative name entry.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "value", rename_all = "lowercase")]
 pub enum AltName {
     Dns(String),
@@ -209,14 +222,14 @@ impl fmt::Display for AltName {
 }
 
 /// Digests of the DER encoding, colon-separated uppercase hex (`AB:CD:…`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Fingerprints {
     pub sha256: String,
     pub sha1: String,
 }
 
 /// Subject public key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PublicKey {
     /// `RSA`, `RSASSA-PSS`, `EC`, `Ed25519`, `Ed448`, `DSA`, or the dotted OID if unknown.
     pub algorithm: String,
@@ -240,16 +253,18 @@ impl fmt::Display for PublicKey {
 }
 
 /// Validity period (UTC), serialized as RFC 3339.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Validity {
     #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "Rfc3339")]
     pub not_before: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "Rfc3339")]
     pub not_after: OffsetDateTime,
 }
 
 /// A set of trust anchors the presented chain is validated against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TrustStoreKind {
     /// The operating system's trust store.
@@ -271,7 +286,7 @@ impl fmt::Display for TrustStoreKind {
 }
 
 /// Outcome of validating the presented chain against one trust store.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TrustResult {
     pub store: TrustStoreKind,
     pub trusted: bool,
@@ -281,9 +296,12 @@ pub struct TrustResult {
     pub error: Option<String>,
 }
 
-/// Complete result of a check run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Complete result of a check run (the `--json` output).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Report {
+    /// Version of the JSON format (`SCHEMA_VERSION` in the model); incremented on incompatible changes.
+    #[schemars(extend("const" = SCHEMA_VERSION))]
+    pub schema_version: u32,
     pub target: Target,
     pub connection: Option<Connection>,
     pub handshake: Option<Handshake>,
@@ -300,6 +318,7 @@ impl Report {
     /// Empty report for `target`.
     pub fn new(target: Target) -> Self {
         Report {
+            schema_version: SCHEMA_VERSION,
             target,
             connection: None,
             handshake: None,
@@ -313,6 +332,114 @@ impl Report {
     /// Highest severity among all findings, `None` if there are none.
     pub fn worst_severity(&self) -> Option<Severity> {
         self.findings.iter().map(|f| f.severity).max()
+    }
+}
+
+/// Why a check could not be performed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// Internal: the async runtime could not be started.
+    Runtime,
+    /// The `--ca-file` trust store cannot be used.
+    TrustStore,
+    /// The hostname could not be resolved.
+    Dns,
+    /// No address could be connected to.
+    Connect,
+    /// The TLS handshake failed.
+    Handshake,
+}
+
+/// Why the check failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ErrorInfo {
+    pub kind: ErrorKind,
+    /// Human-readable message (same as printed to stderr).
+    pub message: String,
+}
+
+/// The `--json` output when the check could not be performed (exit code 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ErrorReport {
+    /// Version of the JSON format (`SCHEMA_VERSION` in the model).
+    #[schemars(extend("const" = SCHEMA_VERSION))]
+    pub schema_version: u32,
+    pub target: Target,
+    pub error: ErrorInfo,
+}
+
+impl ErrorReport {
+    pub fn new(target: Target, kind: ErrorKind, message: impl Into<String>) -> Self {
+        ErrorReport {
+            schema_version: SCHEMA_VERSION,
+            target,
+            error: ErrorInfo { kind, message: message.into() },
+        }
+    }
+}
+
+/// Schema of an RFC 3339 timestamp string.
+struct Rfc3339;
+
+impl JsonSchema for Rfc3339 {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Rfc3339".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": "string", "format": "date-time"})
+    }
+}
+
+/// [`Duration`] as fractional milliseconds (`12.4`), exact to the nanosecond.
+mod millis {
+    use std::time::Duration;
+
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    const NANOS_PER_MILLI: f64 = 1_000_000.0;
+
+    #[allow(clippy::cast_precision_loss, reason = "exact below 2^53 ns (104 days)")]
+    pub(super) fn serialize<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(duration.as_nanos() as f64 / NANOS_PER_MILLI)
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "range checked before the cast"
+    )]
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+        let ms = f64::deserialize(deserializer)?;
+        let nanos = (ms * NANOS_PER_MILLI).round();
+        if !(0.0..=u64::MAX as f64).contains(&nanos) {
+            return Err(de::Error::custom(format!("invalid duration {ms} ms")));
+        }
+        Ok(Duration::from_nanos(nanos as u64))
+    }
+
+    /// Schema of the milliseconds number.
+    pub(super) struct Millis;
+
+    impl JsonSchema for Millis {
+        fn inline_schema() -> bool {
+            true
+        }
+
+        fn schema_name() -> std::borrow::Cow<'static, str> {
+            "Milliseconds".into()
+        }
+
+        fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            schemars::json_schema!({"type": "number", "minimum": 0.0})
+        }
     }
 }
 
@@ -482,6 +609,65 @@ mod tests {
         let json = serde_json::to_value(&parsed).unwrap();
         assert_eq!(json["status"], "parsed");
         assert_eq!(json["subject"], serde_json::to_value(certificate()).unwrap()["subject"]);
+    }
+
+    #[test]
+    fn report_starts_with_schema_version() {
+        let json = serde_json::to_string(&report_with(&[])).unwrap();
+        assert!(json.starts_with(&format!(r#"{{"schema_version":{SCHEMA_VERSION},"#)), "{json}");
+        assert_eq!(SCHEMA_VERSION, 1);
+    }
+
+    #[test]
+    fn durations_serialize_as_float_milliseconds() {
+        let connection = Connection {
+            addresses: vec![],
+            peer: "192.0.2.1:443".parse().unwrap(),
+            connect_time: Duration::from_micros(12_400),
+        };
+        let json = serde_json::to_value(&connection).unwrap();
+        assert_eq!(json["connect_time_ms"], 12.4);
+        assert!(json.get("connect_time").is_none());
+        let back: Connection = serde_json::from_value(json).unwrap();
+        assert_eq!(back.connect_time, Duration::from_micros(12_400));
+
+        let nanos = Connection { connect_time: Duration::new(3, 1), ..connection.clone() };
+        let back: Connection = serde_json::from_value(serde_json::to_value(&nanos).unwrap()).unwrap();
+        assert_eq!(back, nanos);
+
+        for bad in [serde_json::json!(-1.0), serde_json::json!("12")] {
+            let mut json = serde_json::to_value(&connection).unwrap();
+            json["connect_time_ms"] = bad;
+            assert!(serde_json::from_value::<Connection>(json).is_err());
+        }
+    }
+
+    #[test]
+    fn error_report_json() {
+        let report = ErrorReport::new(
+            "nope.example:8443".parse().unwrap(),
+            ErrorKind::Dns,
+            "DNS: 'nope.example' does not exist (NXDOMAIN)",
+        );
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "target": {"host": {"type": "name", "value": "nope.example"}, "port": 8443},
+                "error": {"kind": "dns", "message": "DNS: 'nope.example' does not exist (NXDOMAIN)"}
+            })
+        );
+        let kinds = [
+            ErrorKind::Runtime,
+            ErrorKind::TrustStore,
+            ErrorKind::Dns,
+            ErrorKind::Connect,
+            ErrorKind::Handshake,
+        ];
+        assert_eq!(
+            serde_json::to_string(&kinds).unwrap(),
+            r#"["runtime","trust_store","dns","connect","handshake"]"#
+        );
     }
 
     #[test]

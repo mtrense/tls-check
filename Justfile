@@ -30,6 +30,10 @@ deny:
 test:
     cargo test --workspace
 
+# Regenerate the JSON Schemas of the --json output in schema/ from the model
+schema:
+    UPDATE_SCHEMA=1 cargo test -p tls-check-model --test schema schema_files_are_up_to_date
+
 # Run only the tests that need live hosts on the internet
 test-live:
     cargo test --workspace -- --ignored
