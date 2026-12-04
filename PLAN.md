@@ -114,12 +114,12 @@ Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `jus
 - [x] `net`: rustls handshake with a permissive "capture everything" verifier (validation is done separately in M2 so broken certs are still reported)
 - [x] `net`: record negotiated version, cipher suite, key exchange group, ALPN, stapled OCSP presence, SCT presence, handshake time (SCTs: not available from rustls, see notes)
 - [x] `net`: offer `X25519MLKEM768` first; finding `WARN` when not negotiated
-- [ ] `engine`: quick-run pipeline (resolve → connect → handshake → report); replace the "not yet implemented" branch in `cli::run` (`crates/cli/src/lib.rs`) with the engine call and map `Report::worst_severity()` via `Exit::from_worst_severity`; append `Resolution::findings()` (`dns.partial_failure`) and `Negotiated::findings()` (`kx.no_pq`) to `Report::findings` and use `Resolution::addresses` for `Connection::addresses`; call `net::connect(&addresses, port, timeout)` with `--timeout`, use `Connected::{peer, connect_time}` for `Connection` and append `Connected::findings()` (`tcp.unreachable_address`); hand `Connected::stream` to `net::handshake(stream, &target.host, timeout)`; build `model::Handshake` from `Handshaken::negotiated` via `version_name()`, `cipher_suite_name()`, `group_name()`, `alpn_name()`, `ocsp_response.is_some()`, `handshake_time`; `sct_count` stays 0 until M2/M6 count embedded/stapled SCTs
-- [ ] Wire the internal crate dependencies (`cli → engine → net/…`) and add them to `[workspace.dependencies]` as they are first used
+- [x] `engine`: quick-run pipeline (resolve → connect → handshake → report); replace the "not yet implemented" branch in `cli::run` (`crates/cli/src/lib.rs`) with the engine call and map `Report::worst_severity()` via `Exit::from_worst_severity`; append `Resolution::findings()` (`dns.partial_failure`) and `Negotiated::findings()` (`kx.no_pq`) to `Report::findings` and use `Resolution::addresses` for `Connection::addresses`; call `net::connect(&addresses, port, timeout)` with `--timeout`, use `Connected::{peer, connect_time}` for `Connection` and append `Connected::findings()` (`tcp.unreachable_address`); hand `Connected::stream` to `net::handshake(stream, &target.host, timeout)`; build `model::Handshake` from `Handshaken::negotiated` via `version_name()`, `cipher_suite_name()`, `group_name()`, `alpn_name()`, `ocsp_response.is_some()`, `handshake_time`; `sct_count` stays 0 until M2/M6 count embedded/stapled SCTs
+- [x] Wire the internal crate dependencies (`cli → engine → net/…`) and add them to `[workspace.dependencies]` as they are first used (`cli → engine → net → model` done; `cert`/`probe`/`online` get wired in M2/M6/M7 when first used)
 - [ ] `cargo deny`: rustls/aws-lc-rs/hickory/tokio likely introduce duplicate crate versions; add targeted `[bans] skip` entries with a reason rather than relaxing `multiple-versions`
 - [ ] `model`: `Handshake` fields are plain strings for now (version, cipher suite, group); switch to registry types once M7 adds them, or keep strings and add IDs (`net::Negotiated` keeps the rustls code points, so IDs are available); `sct_count: usize` cannot distinguish "0 SCTs" from "not counted yet" — consider `Option<usize>` or filling it in M2
-- [ ] `cli`: human renderer: sectioned output (Connection / Handshake / Certificate / Findings), colors, TTY detection, `NO_COLOR`, `--no-color`
-- [ ] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages (`net::DnsError` already has `Display` messages prefixed `DNS:`; NXDOMAIN, no A/AAAA, query failure and resolver config errors are distinct variants; `net::ConnectError` has messages prefixed `connect:` listing every failed address with its reason; `net::HandshakeError` messages are prefixed `TLS handshake:`)
+- [ ] `cli`: human renderer: sectioned output (Connection / Handshake / Certificate / Findings), colors, TTY detection, `NO_COLOR`, `--no-color` (replaces the interim plain renderer `crates/cli/src/render.rs`, which prints aligned `Label value` lines + findings `SEV title (id)` and is already tested; `--no-color` is currently accepted and has nothing to disable)
+- [x] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages (`net::DnsError` already has `Display` messages prefixed `DNS:`; NXDOMAIN, no A/AAAA, query failure and resolver config errors are distinct variants; `net::ConnectError` has messages prefixed `connect:` listing every failed address with its reason; `net::HandshakeError` messages are prefixed `TLS handshake:`)
 
 Notes:
 
@@ -142,27 +142,31 @@ Notes:
 - PQ key exchange (`crates/net/src/tls.rs`): `Negotiated::findings()` yields `kx.no_pq` (`WARN`, "No post-quantum key exchange") unless the group is ML-KEM based (`X25519MLKEM768`, `secp256r1MLKEM768`, `SecP384r1MLKEM1024` = `0x11ed` (unnamed in rustls), pure `MLKEM512/768/1024`); obsolete Kyber drafts count as not PQ. Detail names the negotiated group (or "RSA key exchange") and version; for TLS 1.2 it says PQ needs TLS 1.3. The client's offer order is asserted end-to-end (`offers_x25519mlkem768_first`), no reordering code needed.
 - `testkit::serve` now uses `LazyConfigAcceptor` and records the client's `supported_groups` in `Served::offered_groups` (usable later for asserting other ClientHello contents, e.g. ALPN in M4); `testkit::server_config_with_groups(identity, versions, &[NamedGroup])` restricts the server's groups.
 - Happy Eyeballs task left open on purpose: it is conditional ("if the sequential fallback turns out too slow").
+- Engine (`crates/engine/src/lib.rs`): `quick(&Target, &Options) -> Result<Report, CheckError>` plus `quick_blocking` (fresh current-thread tokio runtime, so `cli` needs no tokio). Internally `quick_with(lookup, connector, …)` generic over `net::Lookup` and a private `Connector` trait (`Tcp` → `net::connect`; tests use a fake returning `Connected<DuplexStream>` from `testkit::serve`). Findings order: `dns.*`, `tcp.*`, `kx.*`. `Options { timeout }` only. `CheckError::{Runtime, Dns, Connect, Handshake}`, `Display` delegates to the `net` messages (already prefixed `DNS:`/`connect:`/`TLS handshake:`).
+- After the handshake the engine drops the TLS stream without sending `close_notify` (servers see a reset/broken pipe; harmless, revisit if a polite shutdown matters, e.g. for `--full` probing many connections).
+- `cli::run` delegates to `run_with(…, check)` with the check injected, so exit-code/error mapping is tested without network. Errors print `error: <message>` to stderr, exit 3.
+- Options parsed but not implemented yet make the run fail with `error: <option> is not yet implemented` (exit 3) before any network access: `Args::unimplemented_option()` in `crates/cli/src/args.rs` lists `--full`, `--json`, `--all-ips`, `-4`, `-6`, `--ip`, `--sni`, `--no-sni`, `--starttls`, `--no-starttls`, `--alpn`, `--client-cert`, `--ca-file`; remove each entry (and its test case) when implementing it. `--quick`, `--online`, `--offline` (nothing but the target is contacted yet), `--timeout`, `--no-color`, `--warn-days`/`--crit-days` are accepted (the latter two have no effect until M2).
 
 Demo: `tls-check example.com` shows connection and handshake details; `tls-check 127.0.0.1:1` exits 3.
 
 ## M2 – Certificate analysis and trust
 
-- [ ] `model`: `Certificate` is a placeholder (subject, issuer only) — extend with the fields below
+- [ ] `model`: `Certificate` is a placeholder (subject, issuer only) — extend with the fields below; `Report::chain` is still empty: the engine (`quick_with`) discards `Handshaken::chain` and `Handshaken::signature` — fill the chain from there
 - [ ] `cert`: parse chain with `x509-parser`: subject, SANs, issuer, serial, fingerprints, key type/size, signature algorithm, validity
 - [ ] `cert`: hostname match (incl. wildcards, IP SANs), finding `CRIT` on mismatch
-- [ ] `cert`: expiry rules: expired / not yet valid → `CRIT`; < 3 days → `CRIT`; < ⅓ lifetime → `WARN`; `--warn-days`/`--crit-days` overrides
+- [ ] `cert`: expiry rules: expired / not yet valid → `CRIT`; < 3 days → `CRIT`; < ⅓ lifetime → `WARN`; `--warn-days`/`--crit-days` overrides (currently parsed but not passed on: add them to `engine::Options`)
 - [ ] `cert`: key and signature rules: RSA < 2048, SHA-1 on non-root, weak EC curves
 - [ ] `cert`: chain structure: order, missing intermediates, self-signed leaf, unnecessary root sent
-- [ ] `cert`: validation against OS store and Mozilla roots separately; report both results and disagreement; `--ca-file` replaces both
+- [ ] `cert`: validation against OS store and Mozilla roots separately; report both results and disagreement; `--ca-file` replaces both (remove `--ca-file` from `Args::unimplemented_option`)
 - [ ] `cert`/`engine`: finding for `net::SignatureCheck::Failed` (server's handshake signature does not verify against the leaf key → `CRIT`; distinguish an unsupported algorithm/key size such as RSA < 2048, which the key-size rule already reports, from a genuinely bad signature via the `rustls::Error` variant)
-- [ ] `engine` + `cli`: severity aggregation → exit codes 0/1/2
+- [ ] `engine` + `cli`: severity aggregation → exit codes 0/1/2 (already wired in M1: `cli::run_with` maps `Report::worst_severity()` via `Exit::from_worst_severity`, tested; this task reduces to checking that the M2 findings flow through)
 - [ ] `testkit`: local rustls test server with `rcgen`-generated chains (expired, wrong host, self-signed, missing intermediate, SHA-1, small key) — `testkit` already has `self_signed`, `expired`, `with_intermediate`, `mismatched_key` and the duplex `serve`; add the missing ones (SHA-1, small RSA key, leaf without intermediate, root sent)
 
 Demo: `tls-check expired.badssl.com`, `wrong.host.badssl.com`, `self-signed.badssl.com`, `incomplete-chain.badssl.com` each produce the expected `CRIT`/`WARN` and exit code.
 
 ## M3 – JSON output
 
-- [ ] `cli`: `--json` renderer serializing the full `Report`, findings with stable string IDs (e.g. `cert.expired`, `kx.no_pq`, `dns.partial_failure`); consider a central list of finding IDs so they stay stable/documented
+- [ ] `cli`: `--json` renderer serializing the full `Report` (remove `--json` from `Args::unimplemented_option`), findings with stable string IDs (e.g. `cert.expired`, `kx.no_pq`, `dns.partial_failure`); consider a central list of finding IDs so they stay stable/documented
 - [ ] `model`: document the JSON schema (versioned field `schema_version`); decide serialization of `Duration` (serde default is `{secs, nanos}`, probably milliseconds is nicer) and of `Host` (currently `{"type": "name"|"ip", "value": …}`)
 - [ ] `cli`: snapshot tests (`insta`) for human and JSON output against local fixtures
 
@@ -179,13 +183,15 @@ Demo: `tls-check --json example.com | jq .findings`.
 - [ ] `net`: `--timeout <dur>` applied to DNS, connect and handshake (`net::connect` already takes it, per address attempt, `net::handshake` for the whole handshake; parser in `crates/cli/src/duration.rs` accepts integer `ms`/`s`/`m` only); `SystemResolver::new()` takes no options yet — set hickory `ResolverOpts::timeout`/`attempts` or wrap `resolve()` in `tokio::time::timeout`
 - [ ] `model`: internationalized hostnames: convert U-labels to punycode (e.g. `idna` crate) instead of rejecting them
 
+Note: each option implemented here must be removed from `Args::unimplemented_option` (`crates/cli/src/args.rs`) and passed through `engine::Options`; `--all-ips` can reuse the engine's private `Connector` trait/fakes.
+
 Demo: `tls-check --all-ips` on a multi-IP host; `tls-check --no-sni <ip>` shows the default certificate; `client.badssl.com` with and without a client certificate.
 
 ## M5 – STARTTLS
 
 - [ ] `net`: STARTTLS abstraction: plaintext pre-handshake dialog returning the upgraded stream
 - [ ] `net`: protocols SMTP (EHLO/STARTTLS), IMAP, POP3 (STLS), FTP (AUTH TLS), XMPP, LDAP (StartTLS extended op), PostgreSQL (SSLRequest)
-- [ ] `engine`: auto-selection by well-known port, `--starttls` / `--no-starttls` override; move the `StartTls` enum from `crates/cli/src/args.rs` to `model` so the engine can use it
+- [ ] `engine`: auto-selection by well-known port, `--starttls` / `--no-starttls` override (until then the quick run attempts direct TLS on any port, so e.g. `:25` fails with a `TLS handshake:` error; remove both options from `Args::unimplemented_option`); move the `StartTls` enum from `crates/cli/src/args.rs` to `model` so the engine can use it
 - [ ] `net`: finding when the server does not offer STARTTLS (`CRIT`)
 - [ ] `testkit` fake STARTTLS servers for unit tests; integration tests against containerized servers (e.g. Postfix, Dovecot, PostgreSQL)
 
@@ -223,7 +229,7 @@ Demo: `tls-check --full tls-v1-0.badssl.com:1010`, `rc4.badssl.com`, `3des.badss
 - [ ] `engine`: config-derived risk findings: POODLE, BEAST, SWEET32, FREAK, Logjam, CRIME, insecure renegotiation, no forward secrecy, no TLS 1.3
 - [ ] `engine`: `--full` implies `--all-ips` (unless `--ip` pins one address); per-IP consistency findings
 - [ ] `net` (request) + `engine` (finding): HSTS: single `HEAD /` for HTTP targets (ALPN or HTTPS port), parse `max-age`, `includeSubDomains`, `preload`
-- [ ] `engine`: grade calculation as documented in the README, with the reason for the cap shown
+- [ ] `engine`: grade calculation as documented in the README (`--full` is rejected by `Args::unimplemented_option` until the full mode exists — remove it there), with the reason for the cap shown
 - [ ] `cli`: grade in human and JSON output (full mode only)
 
 Demo: `tls-check --full example.com` shows a grade with explanation; a legacy fixture shows `C`/`F`.

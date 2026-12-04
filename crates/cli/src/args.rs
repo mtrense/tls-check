@@ -138,6 +138,26 @@ impl Args {
         }
         Ok(())
     }
+
+    /// The first given option that is accepted by the parser but not implemented yet.
+    pub fn unimplemented_option(&self) -> Option<&'static str> {
+        let given = [
+            (self.full, "--full"),
+            (self.json, "--json"),
+            (self.all_ips, "--all-ips"),
+            (self.ipv4, "-4"),
+            (self.ipv6, "-6"),
+            (self.ip.is_some(), "--ip"),
+            (self.sni.is_some(), "--sni"),
+            (self.no_sni, "--no-sni"),
+            (self.starttls.is_some(), "--starttls"),
+            (self.no_starttls, "--no-starttls"),
+            (self.alpn.is_some(), "--alpn"),
+            (self.client_cert.is_some(), "--client-cert"),
+            (self.ca_file.is_some(), "--ca-file"),
+        ];
+        given.into_iter().find_map(|(set, name)| set.then_some(name))
+    }
 }
 
 #[cfg(test)]
@@ -283,5 +303,34 @@ mod tests {
         let a = parse(&["--warn-days", "3", "x"]).unwrap();
         assert_eq!(a.validate().unwrap_err(), "--warn-days (3) must be greater than --crit-days (3)");
         assert!(parse(&["--warn-days", "4", "x"]).unwrap().validate().is_ok());
+    }
+
+    #[test]
+    fn unimplemented_options() {
+        for args in [
+            &["x"][..],
+            &["--quick", "--online", "--timeout", "1s", "--warn-days", "30", "--no-color", "x"],
+            &["--offline", "x"],
+        ] {
+            assert_eq!(parse(args).unwrap().unimplemented_option(), None, "{args:?}");
+        }
+        for (args, name) in [
+            (&["--full", "x"][..], "--full"),
+            (&["--json", "x"], "--json"),
+            (&["--all-ips", "x"], "--all-ips"),
+            (&["-4", "x"], "-4"),
+            (&["-6", "x"], "-6"),
+            (&["--ip", "192.0.2.1", "x"], "--ip"),
+            (&["--sni", "a", "x"], "--sni"),
+            (&["--no-sni", "x"], "--no-sni"),
+            (&["--starttls", "smtp", "x"], "--starttls"),
+            (&["--no-starttls", "x"], "--no-starttls"),
+            (&["--alpn", "h2", "x"], "--alpn"),
+            (&["--client-cert", "c", "--client-key", "k", "x"], "--client-cert"),
+            (&["--ca-file", "ca.pem", "x"], "--ca-file"),
+            (&["--json", "--full", "x"], "--full"),
+        ] {
+            assert_eq!(parse(args).unwrap().unimplemented_option(), Some(name), "{args:?}");
+        }
     }
 }

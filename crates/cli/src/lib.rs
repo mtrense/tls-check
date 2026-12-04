@@ -7,10 +7,13 @@ use std::io::Write;
 
 use clap::Parser;
 use clap::error::ErrorKind;
+use tls_check_engine::{CheckError, Options};
+use tls_check_model::{Report, Target};
 
 pub mod args;
 mod duration;
 pub mod exit;
+mod render;
 
 pub use args::Args;
 pub use exit::Exit;
@@ -18,6 +21,20 @@ pub use exit::Exit;
 /// Runs `tls-check` with the given command line (including the program name),
 /// writing regular output to `out` and diagnostics to `err`.
 pub fn run<I, T>(command_line: I, out: &mut impl Write, err: &mut impl Write) -> Exit
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    run_with(command_line, out, err, tls_check_engine::quick_blocking)
+}
+
+/// [`run`] with the check itself injected, so tests need no network.
+fn run_with<I, T>(
+    command_line: I,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    check: impl FnOnce(&Target, &Options) -> Result<Report, CheckError>,
+) -> Exit
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -40,12 +57,31 @@ where
         return Exit::Usage;
     }
 
-    let _ = writeln!(err, "error: checking {} is not yet implemented", args.target);
-    Exit::CheckFailed
+    if let Some(option) = args.unimplemented_option() {
+        let _ = writeln!(err, "error: {option} is not yet implemented");
+        return Exit::CheckFailed;
+    }
+
+    let options = Options { timeout: args.timeout };
+    match check(&args.target, &options) {
+        Ok(report) => {
+            let _ = render::plain(&report, out);
+            Exit::from_worst_severity(report.worst_severity())
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            Exit::CheckFailed
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tls_check_model::{Finding, Severity};
+    use tls_check_net::DnsError;
+
     use super::*;
 
     fn run_capture(args: &[&str]) -> (Exit, String, String) {
@@ -97,10 +133,70 @@ mod tests {
     }
 
     #[test]
-    fn valid_invocation_is_not_yet_implemented() {
-        let (exit, out, err) = run_capture(&["example.com"]);
+    fn unimplemented_options_exit_3() {
+        let (exit, out, err) = run_capture(&["--json", "example.com"]);
         assert_eq!(exit, Exit::CheckFailed);
         assert_eq!(out, "");
-        assert_eq!(err.trim(), "error: checking example.com:443 is not yet implemented");
+        assert_eq!(err.trim(), "error: --json is not yet implemented");
+    }
+
+    fn check_capture(
+        args: &[&str],
+        check: impl FnOnce(&Target, &Options) -> Result<Report, CheckError>,
+    ) -> (Exit, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let command_line = std::iter::once("tls-check").chain(args.iter().copied());
+        let exit = run_with(command_line, &mut out, &mut err, check);
+        (exit, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn report_with(severities: &[Severity]) -> Report {
+        let mut report = Report::new("example.com".parse().unwrap());
+        report.findings = severities.iter().map(|&s| Finding::new("test.id", s, "Test finding")).collect();
+        report
+    }
+
+    #[test]
+    fn passes_target_and_timeout_to_the_check() {
+        let (exit, out, err) =
+            check_capture(&["--timeout", "750ms", "example.com:8443"], |target, options| {
+                assert_eq!(*target, "example.com:8443".parse().unwrap());
+                assert_eq!(options.timeout, Duration::from_millis(750));
+                Ok(report_with(&[]))
+            });
+        assert_eq!(exit, Exit::Ok);
+        assert_eq!(out, "Target     example.com:443\nNo findings\n");
+        assert_eq!(err, "");
+    }
+
+    #[test]
+    fn exit_code_follows_worst_severity() {
+        for (severities, expected) in [
+            (&[Severity::Ok, Severity::Info][..], Exit::Ok),
+            (&[Severity::Info, Severity::Warn], Exit::Warn),
+            (&[Severity::Crit, Severity::Warn], Exit::Crit),
+        ] {
+            let (exit, out, _) = check_capture(&["example.com"], |_, _| Ok(report_with(severities)));
+            assert_eq!(exit, expected, "{severities:?}");
+            assert!(out.contains("Test finding (test.id)"), "{out}");
+        }
+    }
+
+    #[test]
+    fn check_errors_exit_3_with_message() {
+        let (exit, out, err) = check_capture(&["nope.example"], |_, _| {
+            Err(CheckError::Dns(DnsError::NxDomain { name: "nope.example".into() }))
+        });
+        assert_eq!(exit, Exit::CheckFailed);
+        assert_eq!(out, "");
+        assert_eq!(err, "error: DNS: 'nope.example' does not exist (NXDOMAIN)\n");
+    }
+
+    #[test]
+    fn usage_errors_do_not_run_the_check() {
+        let (exit, _, _) = check_capture(&["--json", "x"], |_, _| panic!("must not run"));
+        assert_eq!(exit, Exit::CheckFailed);
+        let (exit, _, _) = check_capture(&["--warn-days", "1", "x"], |_, _| panic!("must not run"));
+        assert_eq!(exit, Exit::Usage);
     }
 }

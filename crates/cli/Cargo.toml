@@ -13,7 +13,11 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+tls-check-engine.workspace = true
 tls-check-model.workspace = true
+
+[dev-dependencies]
+tls-check-net.workspace = true
 
 [lints]
 workspace = true

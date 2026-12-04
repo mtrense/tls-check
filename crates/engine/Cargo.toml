@@ -8,6 +8,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+tls-check-model.workspace = true
+tls-check-net.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+
+[dev-dependencies]
+tls-check-testkit.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

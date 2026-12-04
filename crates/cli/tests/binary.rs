@@ -23,7 +23,28 @@ fn invalid_port_exits_4_with_clear_message() {
 }
 
 #[test]
-fn not_yet_implemented_exits_3() {
-    let out = tls_check(&["example.com"]);
+fn unreachable_target_exits_3() {
+    // Port 1 (tcpmux) is closed on any sane test machine.
+    let out = tls_check(&["--timeout", "2s", "127.0.0.1:1"]);
     assert_eq!(out.status.code(), Some(3));
+    assert_eq!(out.stdout, b"");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("error: connect: 127.0.0.1:1: "), "{err}");
+}
+
+#[test]
+fn unimplemented_option_exits_3() {
+    let out = tls_check(&["--full", "example.com"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "error: --full is not yet implemented");
+}
+
+#[test]
+#[ignore = "needs internet access"]
+fn live_quick_check() {
+    let out = tls_check(&["example.com"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(matches!(out.status.code(), Some(0..=2)), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.starts_with("Target     example.com:443\n"), "{stdout}");
+    assert!(stdout.contains("\nVersion    TLSv1."), "{stdout}");
 }

@@ -1381,7 +1381,9 @@ name = "tls-check"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "tls-check-engine",
  "tls-check-model",
+ "tls-check-net",
 ]
 
 [[package]]
@@ -1391,6 +1393,14 @@ version = "0.1.0"
 [[package]]
 name = "tls-check-engine"
 version = "0.1.0"
+dependencies = [
+ "rustls",
+ "tls-check-model",
+ "tls-check-net",
+ "tls-check-testkit",
+ "tokio",
+ "tokio-rustls",
+]
 
 [[package]]
 name = "tls-check-model"
