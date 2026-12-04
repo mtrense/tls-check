@@ -4,6 +4,16 @@ expression: "render(&report_with_unparseable(), false)"
 ---
 Connection
   Target       example.com:443
+  Connected    192.0.2.1:443 (12 ms)
+
+Handshake
+  SNI          example.com
+  Version      TLSv1.2
+  Cipher       TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+  Group        X25519
+  ALPN         -
+  OCSP         stapled
+  Time         31 ms
 
 Certificate
   #0 Subject   CN=example.com
@@ -22,6 +32,8 @@ Certificate
      Key       EC secp256r1 (256 bit)
      Signature ecdsa-with-SHA256
      SHA-256   AB:CD:EF
+  Trust        system store: not trusted (no path to a trusted root)
+               Mozilla roots: trusted (CN=Example Root)
 
 Findings
   No findings

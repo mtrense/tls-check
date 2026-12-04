@@ -169,6 +169,53 @@
         }
       ]
     },
+    "CheckedEndpoint": {
+      "description": "Result of the handshake with one address.",
+      "properties": {
+        "chain": {
+          "description": "Presented chain in the order sent by the server (leaf first), unparseable certificates included.",
+          "items": {
+            "$ref": "#/$defs/ChainEntry"
+          },
+          "type": "array"
+        },
+        "connect_time_ms": {
+          "description": "Duration of the successful TCP connect, in milliseconds.",
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "findings": {
+          "description": "Findings about this endpoint's handshake and certificate chain.",
+          "items": {
+            "$ref": "#/$defs/Finding"
+          },
+          "type": "array"
+        },
+        "handshake": {
+          "$ref": "#/$defs/Handshake"
+        },
+        "peer": {
+          "description": "Address and port connected to.",
+          "type": "string"
+        },
+        "trust": {
+          "description": "One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).",
+          "items": {
+            "$ref": "#/$defs/TrustResult"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "peer",
+        "connect_time_ms",
+        "handshake",
+        "chain",
+        "trust",
+        "findings"
+      ],
+      "type": "object"
+    },
     "CodePoint": {
       "description": "A TLS registry value: IANA code point plus display name (hex code point if unnamed).\n\nDisplays as its name. Placeholder until the M7 registry types exist.",
       "properties": {
@@ -188,31 +235,98 @@
       ],
       "type": "object"
     },
-    "Connection": {
-      "description": "How the target was reached.",
-      "properties": {
-        "addresses": {
-          "description": "All addresses the hostname resolved to.",
-          "items": {
-            "format": "ip",
-            "type": "string"
+    "Endpoint": {
+      "description": "One address of the target that was checked: either the full result of the handshake with it, or why\nthe check of that address failed.\n\nJSON: the result's fields plus `\"status\": \"checked\"`, or `{\"status\": \"failed\", \"peer\", \"error\"}`.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/CheckedEndpoint",
+          "properties": {
+            "status": {
+              "const": "checked",
+              "type": "string"
+            }
           },
-          "type": "array"
+          "required": [
+            "status"
+          ],
+          "type": "object"
         },
-        "connect_time_ms": {
-          "description": "Duration of the successful TCP connect, in milliseconds.",
-          "minimum": 0.0,
-          "type": "number"
+        {
+          "$ref": "#/$defs/FailedEndpoint",
+          "properties": {
+            "status": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ErrorInfo": {
+      "description": "Why the check failed.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ErrorKind"
         },
-        "peer": {
-          "description": "Address actually connected to.",
+        "message": {
+          "description": "Human-readable message (same as printed to stderr).",
           "type": "string"
         }
       },
       "required": [
-        "addresses",
+        "kind",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Why a check could not be performed.",
+      "oneOf": [
+        {
+          "const": "runtime",
+          "description": "Internal: the async runtime could not be started.",
+          "type": "string"
+        },
+        {
+          "const": "trust_store",
+          "description": "The `--ca-file` trust store cannot be used.",
+          "type": "string"
+        },
+        {
+          "const": "dns",
+          "description": "The hostname could not be resolved.",
+          "type": "string"
+        },
+        {
+          "const": "connect",
+          "description": "No address could be connected to.",
+          "type": "string"
+        },
+        {
+          "const": "handshake",
+          "description": "The TLS handshake failed.",
+          "type": "string"
+        }
+      ]
+    },
+    "FailedEndpoint": {
+      "description": "An address that could not be checked (only with `--all-ips`; reported as an `ip.failed` finding too).",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorInfo"
+        },
+        "peer": {
+          "description": "Address and port tried.",
+          "type": "string"
+        }
+      },
+      "required": [
         "peer",
-        "connect_time_ms"
+        "error"
       ],
       "type": "object"
     },
@@ -255,6 +369,22 @@
         {
           "const": "tcp.unreachable_address",
           "description": "`INFO`: some addresses could not be connected to before one succeeded."
+        },
+        {
+          "const": "ip.failed",
+          "description": "`WARN`: with `--all-ips`, an address could not be checked (connect or handshake failed) while others\n could."
+        },
+        {
+          "const": "ip.version_mismatch",
+          "description": "`WARN`: with `--all-ips`, addresses negotiate different protocol versions."
+        },
+        {
+          "const": "ip.cipher_mismatch",
+          "description": "`INFO`: with `--all-ips`, addresses negotiate different cipher suites."
+        },
+        {
+          "const": "ip.leaf_mismatch",
+          "description": "`INFO`: with `--all-ips`, addresses present different leaf certificates."
         },
         {
           "const": "kx.no_pq",
@@ -619,24 +749,23 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Complete result of a check run (the `--json` output).",
   "properties": {
-    "chain": {
-      "description": "Presented chain in the order sent by the server (leaf first), unparseable certificates included.",
+    "addresses": {
+      "description": "Addresses of the target: all the hostname resolved to (after `-4`/`-6`), the IP-literal target or the\n`--ip` address.",
       "items": {
-        "$ref": "#/$defs/ChainEntry"
+        "format": "ip",
+        "type": "string"
       },
       "type": "array"
     },
-    "connection": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/Connection"
-        },
-        {
-          "type": "null"
-        }
-      ]
+    "endpoints": {
+      "description": "Checked addresses: the first reachable one, or every address with `--all-ips` (in `addresses` order).",
+      "items": {
+        "$ref": "#/$defs/Endpoint"
+      },
+      "type": "array"
     },
     "findings": {
+      "description": "Findings not tied to a single endpoint: DNS, skipped addresses, trust stores, failed addresses and\ndifferences between addresses. Each endpoint's own findings are in its `findings`.",
       "items": {
         "$ref": "#/$defs/Finding"
       },
@@ -653,16 +782,6 @@
       ],
       "description": "Only set in full mode."
     },
-    "handshake": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/Handshake"
-        },
-        {
-          "type": "null"
-        }
-      ]
-    },
     "schema_version": {
       "const": 1,
       "description": "Version of the JSON format (`SCHEMA_VERSION` in the model); incremented on incompatible changes.",
@@ -672,20 +791,13 @@
     },
     "target": {
       "$ref": "#/$defs/Target"
-    },
-    "trust": {
-      "description": "One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).",
-      "items": {
-        "$ref": "#/$defs/TrustResult"
-      },
-      "type": "array"
     }
   },
   "required": [
     "schema_version",
     "target",
-    "chain",
-    "trust",
+    "addresses",
+    "endpoints",
     "findings"
   ],
   "title": "Report",

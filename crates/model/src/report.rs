@@ -88,19 +88,6 @@ impl Finding {
     }
 }
 
-/// How the target was reached.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Connection {
-    /// All addresses the hostname resolved to.
-    pub addresses: Vec<IpAddr>,
-    /// Address actually connected to.
-    pub peer: SocketAddr,
-    /// Duration of the successful TCP connect, in milliseconds.
-    #[serde(rename = "connect_time_ms", with = "millis")]
-    #[schemars(rename = "connect_time_ms", with = "millis::Millis")]
-    pub connect_time: Duration,
-}
-
 /// A TLS registry value: IANA code point plus display name (hex code point if unnamed).
 ///
 /// Displays as its name. Placeholder until the M7 registry types exist.
@@ -298,6 +285,70 @@ pub struct TrustResult {
     pub error: Option<String>,
 }
 
+/// One address of the target that was checked: either the full result of the handshake with it, or why
+/// the check of that address failed.
+///
+/// JSON: the result's fields plus `"status": "checked"`, or `{"status": "failed", "peer", "error"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "lowercase")]
+#[expect(clippy::large_enum_variant, reason = "a handful per report; failed endpoints are rare")]
+pub enum Endpoint {
+    Checked(CheckedEndpoint),
+    Failed(FailedEndpoint),
+}
+
+impl Endpoint {
+    /// Address and port of the endpoint.
+    pub fn peer(&self) -> SocketAddr {
+        match self {
+            Self::Checked(endpoint) => endpoint.peer,
+            Self::Failed(endpoint) => endpoint.peer,
+        }
+    }
+
+    /// The checked result, `None` for a failed endpoint.
+    pub fn checked(&self) -> Option<&CheckedEndpoint> {
+        match self {
+            Self::Checked(endpoint) => Some(endpoint),
+            Self::Failed(_) => None,
+        }
+    }
+
+    /// Findings about this endpoint (none for a failed one; its failure is a finding of the report).
+    pub fn findings(&self) -> &[Finding] {
+        match self {
+            Self::Checked(endpoint) => &endpoint.findings,
+            Self::Failed(_) => &[],
+        }
+    }
+}
+
+/// Result of the handshake with one address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckedEndpoint {
+    /// Address and port connected to.
+    pub peer: SocketAddr,
+    /// Duration of the successful TCP connect, in milliseconds.
+    #[serde(rename = "connect_time_ms", with = "millis")]
+    #[schemars(rename = "connect_time_ms", with = "millis::Millis")]
+    pub connect_time: Duration,
+    pub handshake: Handshake,
+    /// Presented chain in the order sent by the server (leaf first), unparseable certificates included.
+    pub chain: Vec<ChainEntry>,
+    /// One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).
+    pub trust: Vec<TrustResult>,
+    /// Findings about this endpoint's handshake and certificate chain.
+    pub findings: Vec<Finding>,
+}
+
+/// An address that could not be checked (only with `--all-ips`; reported as an `ip.failed` finding too).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FailedEndpoint {
+    /// Address and port tried.
+    pub peer: SocketAddr,
+    pub error: ErrorInfo,
+}
+
 /// Complete result of a check run (the `--json` output).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Report {
@@ -305,12 +356,13 @@ pub struct Report {
     #[schemars(extend("const" = SCHEMA_VERSION))]
     pub schema_version: u32,
     pub target: Target,
-    pub connection: Option<Connection>,
-    pub handshake: Option<Handshake>,
-    /// Presented chain in the order sent by the server (leaf first), unparseable certificates included.
-    pub chain: Vec<ChainEntry>,
-    /// One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).
-    pub trust: Vec<TrustResult>,
+    /// Addresses of the target: all the hostname resolved to (after `-4`/`-6`), the IP-literal target or the
+    /// `--ip` address.
+    pub addresses: Vec<IpAddr>,
+    /// Checked addresses: the first reachable one, or every address with `--all-ips` (in `addresses` order).
+    pub endpoints: Vec<Endpoint>,
+    /// Findings not tied to a single endpoint: DNS, skipped addresses, trust stores, failed addresses and
+    /// differences between addresses. Each endpoint's own findings are in its `findings`.
     pub findings: Vec<Finding>,
     /// Only set in full mode.
     pub grade: Option<Grade>,
@@ -322,18 +374,21 @@ impl Report {
         Report {
             schema_version: SCHEMA_VERSION,
             target,
-            connection: None,
-            handshake: None,
-            chain: Vec::new(),
-            trust: Vec::new(),
+            addresses: Vec::new(),
+            endpoints: Vec::new(),
             findings: Vec::new(),
             grade: None,
         }
     }
 
-    /// Highest severity among all findings, `None` if there are none.
+    /// The report's own findings followed by each endpoint's findings, in endpoint order.
+    pub fn all_findings(&self) -> impl Iterator<Item = &Finding> {
+        self.findings.iter().chain(self.endpoints.iter().flat_map(Endpoint::findings))
+    }
+
+    /// Highest severity among all findings (endpoints included), `None` if there are none.
     pub fn worst_severity(&self) -> Option<Severity> {
-        self.findings.iter().map(|f| f.severity).max()
+        self.all_findings().map(|f| f.severity).max()
     }
 }
 
@@ -620,28 +675,97 @@ mod tests {
         assert_eq!(SCHEMA_VERSION, 1);
     }
 
+    fn handshake() -> Handshake {
+        Handshake {
+            sni: Some("example.com".into()),
+            version: CodePoint::new(0x0304, "TLSv1.3"),
+            cipher_suite: CodePoint::new(0x1301, "TLS_AES_128_GCM_SHA256"),
+            key_exchange_group: Some(CodePoint::new(0x11ec, "X25519MLKEM768")),
+            alpn: Some("h2".into()),
+            ocsp_stapled: false,
+            sct_count: Some(2),
+            handshake_time: Duration::from_millis(30),
+        }
+    }
+
+    fn checked(peer: &str, severities: &[Severity]) -> CheckedEndpoint {
+        CheckedEndpoint {
+            peer: peer.parse().unwrap(),
+            connect_time: Duration::from_micros(12_400),
+            handshake: handshake(),
+            chain: vec![ChainEntry::Parsed(certificate())],
+            trust: Vec::new(),
+            findings: severities.iter().map(|&s| Finding::new(FindingId::CertExpired, s, "title")).collect(),
+        }
+    }
+
+    fn failed(peer: &str) -> FailedEndpoint {
+        FailedEndpoint {
+            peer: peer.parse().unwrap(),
+            error: ErrorInfo { kind: ErrorKind::Connect, message: "connect: refused".into() },
+        }
+    }
+
     #[test]
     fn durations_serialize_as_float_milliseconds() {
-        let connection = Connection {
-            addresses: vec![],
-            peer: "192.0.2.1:443".parse().unwrap(),
-            connect_time: Duration::from_micros(12_400),
-        };
-        let json = serde_json::to_value(&connection).unwrap();
+        let endpoint = checked("192.0.2.1:443", &[]);
+        let json = serde_json::to_value(&endpoint).unwrap();
         assert_eq!(json["connect_time_ms"], 12.4);
         assert!(json.get("connect_time").is_none());
-        let back: Connection = serde_json::from_value(json).unwrap();
+        let back: CheckedEndpoint = serde_json::from_value(json).unwrap();
         assert_eq!(back.connect_time, Duration::from_micros(12_400));
 
-        let nanos = Connection { connect_time: Duration::new(3, 1), ..connection.clone() };
-        let back: Connection = serde_json::from_value(serde_json::to_value(&nanos).unwrap()).unwrap();
+        let nanos = CheckedEndpoint { connect_time: Duration::new(3, 1), ..endpoint.clone() };
+        let back: CheckedEndpoint = serde_json::from_value(serde_json::to_value(&nanos).unwrap()).unwrap();
         assert_eq!(back, nanos);
 
         for bad in [serde_json::json!(-1.0), serde_json::json!("12")] {
-            let mut json = serde_json::to_value(&connection).unwrap();
+            let mut json = serde_json::to_value(&endpoint).unwrap();
             json["connect_time_ms"] = bad;
-            assert!(serde_json::from_value::<Connection>(json).is_err());
+            assert!(serde_json::from_value::<CheckedEndpoint>(json).is_err());
         }
+    }
+
+    #[test]
+    fn endpoint_accessors_and_json() {
+        let ok = Endpoint::Checked(checked("192.0.2.1:443", &[Severity::Warn]));
+        assert_eq!(ok.peer(), "192.0.2.1:443".parse().unwrap());
+        assert_eq!(ok.checked(), Some(&checked("192.0.2.1:443", &[Severity::Warn])));
+        assert_eq!(ok.findings().len(), 1);
+        let json = serde_json::to_value(&ok).unwrap();
+        assert_eq!(json["status"], "checked");
+        assert_eq!(json["peer"], "192.0.2.1:443");
+        assert_eq!(json["handshake"]["version"]["name"], "TLSv1.3");
+
+        let bad = Endpoint::Failed(failed("[2001:db8::1]:443"));
+        assert_eq!(bad.peer(), "[2001:db8::1]:443".parse().unwrap());
+        assert_eq!(bad.checked(), None);
+        assert_eq!(bad.findings(), []);
+        assert_eq!(
+            serde_json::to_value(&bad).unwrap(),
+            serde_json::json!({
+                "status": "failed",
+                "peer": "[2001:db8::1]:443",
+                "error": {"kind": "connect", "message": "connect: refused"}
+            })
+        );
+    }
+
+    #[test]
+    fn all_findings_and_worst_severity_include_endpoints() {
+        let mut report = report_with(&[Severity::Info]);
+        report.endpoints = vec![
+            Endpoint::Checked(checked("192.0.2.1:443", &[Severity::Ok])),
+            Endpoint::Failed(failed("192.0.2.2:443")),
+            Endpoint::Checked(checked("192.0.2.3:443", &[Severity::Crit, Severity::Warn])),
+        ];
+        let severities: Vec<_> = report.all_findings().map(|f| f.severity).collect();
+        assert_eq!(severities, [Severity::Info, Severity::Ok, Severity::Crit, Severity::Warn]);
+        assert_eq!(report.worst_severity(), Some(Severity::Crit));
+
+        let mut endpoint_only = report_with(&[]);
+        endpoint_only.endpoints = vec![Endpoint::Checked(checked("192.0.2.1:443", &[Severity::Warn]))];
+        assert_eq!(endpoint_only.worst_severity(), Some(Severity::Warn));
     }
 
     #[test]
@@ -675,26 +799,13 @@ mod tests {
     #[test]
     fn report_serde_round_trip() {
         let mut report = report_with(&[Severity::Warn]);
-        report.connection = Some(Connection {
-            addresses: vec!["192.0.2.1".parse().unwrap()],
-            peer: "192.0.2.1:443".parse().unwrap(),
-            connect_time: Duration::from_millis(12),
-        });
-        report.handshake = Some(Handshake {
-            sni: Some("example.com".into()),
-            version: CodePoint::new(0x0304, "TLSv1.3"),
-            cipher_suite: CodePoint::new(0x1301, "TLS_AES_128_GCM_SHA256"),
-            key_exchange_group: Some(CodePoint::new(0x11ec, "X25519MLKEM768")),
-            alpn: Some("h2".into()),
-            ocsp_stapled: false,
-            sct_count: Some(2),
-            handshake_time: Duration::from_millis(30),
-        });
-        report.chain.push(ChainEntry::Parsed(certificate()));
-        report.chain.push(ChainEntry::Unparseable(UnparseableCertificate {
+        report.addresses = vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        let mut endpoint = checked("192.0.2.1:443", &[Severity::Info]);
+        endpoint.chain.push(ChainEntry::Unparseable(UnparseableCertificate {
             error: "Parsing Error: junk".into(),
             fingerprints: Fingerprints { sha256: "AB".into(), sha1: "CD".into() },
         }));
+        report.endpoints = vec![Endpoint::Checked(endpoint), Endpoint::Failed(failed("[2001:db8::1]:443"))];
         report.grade = Some(Grade::AMinus);
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(serde_json::from_str::<Report>(&json).unwrap(), report);

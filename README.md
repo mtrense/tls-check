@@ -64,7 +64,7 @@ The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1
 | `--online` | Allow third-party lookups: OCSP, CRL, AIA, CT, CAA, DANE (default) |
 | `--offline` | Only contact the target host |
 | `--json` | Machine-readable JSON output instead of human-readable text |
-| `--all-ips` | Check all resolved IPs (implied by `--full`) |
+| `--all-ips` | Check all resolved IPs concurrently and report each one plus differences between them (implied by `--full`); an address that fails is a `WARN`, the check fails only if every address fails |
 | `-4` / `-6` | Only use IPv4 / IPv6 addresses |
 | `--ip <addr>` | Connect to this IP instead of resolving the hostname (hostname is still used for SNI and validation) |
 | `--sni <name>` | Send this server name instead of the hostname; the certificate is then verified against it |
@@ -118,7 +118,7 @@ tls-check --no-sni example.com
 tls-check --offline --ca-file ca.pem --client-cert me.pem --client-key me.key api.internal:8443
 
 # Monitoring / CI
-tls-check --json example.com | jq '.findings[] | select(.severity != "ok")'
+tls-check --json example.com | jq '.findings[], .endpoints[].findings[]? | select(.severity != "ok")'
 ```
 
 ## Findings and severities
@@ -160,6 +160,8 @@ Each finding carries a stable machine-readable ID (e.g. `cert.expired`, `kx.no_p
 
 `--json` prints the complete report as one pretty-printed JSON document on stdout (never colored); the exit code is the same as without `--json`. If the check cannot be performed (exit code `3`), stdout carries `{"schema_version": 1, "target": …, "error": {"kind": "dns"|"connect"|"handshake"|"trust_store"|"runtime", "message": "<message>"}}` instead and the message is also printed to stderr. Usage errors (exit code `4`) print nothing on stdout.
 
+The report lists the target's `addresses` and one entry per checked address in `endpoints` (only the address connected to, or every address with `--all-ips`): `{"status": "checked", "peer", "connect_time_ms", "handshake", "chain", "trust", "findings"}` or `{"status": "failed", "peer", "error": {"kind", "message"}}`. Findings about one endpoint's handshake and certificates are in its `findings`; the top-level `findings` hold the rest (DNS, skipped or failed addresses, trust stores, differences between addresses). The exit code reflects all of them.
+
 Both documents start with `schema_version` (currently `1`), which is incremented on incompatible changes; new fields and new finding IDs do not change it. The formats are described by JSON Schemas (draft 2020-12) generated from the code: [`schema/report.schema.json`](schema/report.schema.json) and [`schema/error.schema.json`](schema/error.schema.json) (finding IDs with their descriptions included). Durations are fractional milliseconds (`connect_time_ms`, `handshake_time_ms`), timestamps RFC 3339 strings, TLS code points `{"id": <decimal>, "name": …}`.
 
 ## Grade (full mode only)
@@ -182,7 +184,7 @@ The grade starts at `A` and is capped by the worst finding:
 | `0` | Only `OK`/`INFO` findings |
 | `1` | At least one `WARN` finding |
 | `2` | At least one `CRIT` finding |
-| `3` | The check could not be performed (DNS failure, connection refused, timeout, handshake failure) |
+| `3` | The check could not be performed (DNS failure, connection refused, timeout, handshake failure; with `--all-ips` only if every address fails) |
 | `4` | Invalid usage |
 
 ## Installation

@@ -48,9 +48,9 @@ fn report_schema_matches_custom_serializations() {
     let report = schema::report();
     let defs = &report["$defs"];
     assert_eq!(report["properties"]["schema_version"]["const"], 1);
-    assert_eq!(defs["Connection"]["properties"]["connect_time_ms"]["type"], "number");
-    assert_eq!(defs["Connection"]["properties"]["connect_time_ms"]["minimum"], 0.0);
-    assert!(defs["Connection"]["properties"].get("connect_time").is_none());
+    assert_eq!(defs["CheckedEndpoint"]["properties"]["connect_time_ms"]["type"], "number");
+    assert_eq!(defs["CheckedEndpoint"]["properties"]["connect_time_ms"]["minimum"], 0.0);
+    assert!(defs["CheckedEndpoint"]["properties"].get("connect_time").is_none());
     assert_eq!(defs["Handshake"]["properties"]["handshake_time_ms"]["type"], "number");
     assert_eq!(defs["Validity"]["properties"]["not_after"]["type"], "string");
     assert_eq!(defs["Validity"]["properties"]["not_after"]["format"], "date-time");

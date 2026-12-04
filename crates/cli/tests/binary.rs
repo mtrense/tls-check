@@ -118,8 +118,39 @@ fn ipv4_only_resolves_localhost_to_the_ipv4_loopback() {
 
     assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
     let report: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON report");
-    assert_eq!(report["connection"]["addresses"], serde_json::json!(["127.0.0.1"]));
+    assert_eq!(report["addresses"], serde_json::json!(["127.0.0.1"]));
     assert_eq!(report["findings"], serde_json::json!([]));
+}
+
+#[test]
+fn all_ips_checks_every_address_of_localhost() {
+    // Nothing listens on `::1` (if `localhost` resolves to it): that address fails, 127.0.0.1 is checked.
+    let identity = testkit::with_intermediate(&["localhost"]);
+    let ca_file = testkit::temp_file("all-ips.pem", testkit::pem(identity.root.as_ref().unwrap()).as_bytes());
+    let port = testkit::serve_loopback(testkit::server_config(identity, &[&TLS13]));
+
+    let out = tls_check(&[
+        "--all-ips",
+        "--json",
+        "--timeout",
+        "2s",
+        "--ca-file",
+        ca_file.to_str().expect("UTF-8 temp path"),
+        &format!("localhost:{port}"),
+    ]);
+
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON report");
+    let addresses = report["addresses"].as_array().expect("addresses");
+    let endpoints = report["endpoints"].as_array().expect("endpoints");
+    assert_eq!(endpoints.len(), addresses.len(), "{report}");
+    for (endpoint, address) in endpoints.iter().zip(addresses) {
+        let expected = if address == "127.0.0.1" { "checked" } else { "failed" };
+        assert_eq!(endpoint["status"], expected, "{report}");
+    }
+    let failed = endpoints.len() - 1;
+    let ids: Vec<_> = report["findings"].as_array().unwrap().iter().map(|f| f["id"].clone()).collect();
+    assert_eq!(ids, vec![serde_json::json!("ip.failed"); failed], "{report}");
+    assert_eq!(out.status.code(), Some(i32::from(failed > 0)), "{report}");
 }
 
 #[test]
@@ -145,13 +176,17 @@ fn json_report_on_stdout() {
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["target"]["host"]["value"], "127.0.0.1");
-    assert!(report["connection"]["connect_time_ms"].is_f64(), "{report}");
-    assert!(report["handshake"]["handshake_time_ms"].is_f64(), "{report}");
-    assert_eq!(report["handshake"]["version"]["name"], "TLSv1.3");
-    assert_eq!(report["chain"].as_array().map(Vec::len), Some(3));
-    assert_eq!(report["trust"][0]["store"], "custom");
-    assert_eq!(report["findings"][0]["id"], "cert.root_sent");
-    assert_eq!(report["findings"][0]["severity"], "info");
+    assert_eq!(report["addresses"], serde_json::json!(["127.0.0.1"]));
+    let endpoint = &report["endpoints"][0];
+    assert_eq!(endpoint["status"], "checked");
+    assert!(endpoint["connect_time_ms"].is_f64(), "{report}");
+    assert!(endpoint["handshake"]["handshake_time_ms"].is_f64(), "{report}");
+    assert_eq!(endpoint["handshake"]["version"]["name"], "TLSv1.3");
+    assert_eq!(endpoint["chain"].as_array().map(Vec::len), Some(3));
+    assert_eq!(endpoint["trust"][0]["store"], "custom");
+    assert_eq!(report["findings"], serde_json::json!([]));
+    assert_eq!(endpoint["findings"][0]["id"], "cert.root_sent");
+    assert_eq!(endpoint["findings"][0]["severity"], "info");
 }
 
 #[test]

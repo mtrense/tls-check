@@ -171,7 +171,6 @@ impl Args {
     pub fn unimplemented_option(&self) -> Option<&'static str> {
         let given = [
             (self.full, "--full"),
-            (self.all_ips, "--all-ips"),
             (self.starttls.is_some(), "--starttls"),
             (self.no_starttls, "--no-starttls"),
             (self.alpn.is_some(), "--alpn"),
@@ -384,12 +383,12 @@ mod tests {
             &["--ip", "192.0.2.1", "x"],
             &["-4", "x"],
             &["-6", "x"],
+            &["--all-ips", "x"],
         ] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), None, "{args:?}");
         }
         for (args, name) in [
             (&["--full", "x"][..], "--full"),
-            (&["--all-ips", "x"], "--all-ips"),
             (&["--starttls", "smtp", "x"], "--starttls"),
             (&["--no-starttls", "x"], "--no-starttls"),
             (&["--alpn", "h2", "x"], "--alpn"),

@@ -1,0 +1,65 @@
+---
+source: crates/cli/src/render.rs
+expression: "render(&all_ips_report(), false)"
+---
+Connection
+  Target       example.com:443
+  Addresses    2001:db8::1, 192.0.2.1, 192.0.2.2
+  Failed       [2001:db8::1]:443 (connect: [2001:db8::1]:443: timed out after 10s)
+  Connected    192.0.2.1:443 (12 ms)
+  Connected    192.0.2.2:443 (12 ms)
+
+Handshake 192.0.2.1:443
+  SNI          example.com
+  Version      TLSv1.2
+  Cipher       TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+  Group        X25519
+  ALPN         -
+  OCSP         stapled
+  Time         31 ms
+
+Certificate 192.0.2.1:443
+  #0 Subject   CN=example.com
+     SANs      example.com
+     Issuer    CN=Example CA
+     Serial    04:a3
+     Valid     2026-01-01 00:00:00 UTC to 2026-04-01 12:30:05 UTC
+     Key       EC secp256r1 (256 bit)
+     Signature ecdsa-with-SHA256
+     SHA-256   AB:CD:EF
+  Trust        system store: not trusted (no path to a trusted root)
+               Mozilla roots: trusted (CN=Example Root)
+
+Findings 192.0.2.1:443
+  WARN  No post-quantum key exchange (kx.no_pq)
+        Negotiated X25519 with TLSv1.2
+
+Handshake 192.0.2.2:443
+  SNI          example.com
+  Version      TLSv1.3
+  Cipher       TLS_AES_128_GCM_SHA256
+  Group        X25519MLKEM768
+  ALPN         -
+  OCSP         stapled
+  Time         31 ms
+
+Certificate 192.0.2.2:443
+  #0 Subject   CN=example.com
+     SANs      example.com
+     Issuer    CN=Example CA
+     Serial    04:a3
+     Valid     2026-01-01 00:00:00 UTC to 2026-04-01 12:30:05 UTC
+     Key       EC secp256r1 (256 bit)
+     Signature ecdsa-with-SHA256
+     SHA-256   AB:CD:EF
+  Trust        system store: not trusted (no path to a trusted root)
+               Mozilla roots: trusted (CN=Example Root)
+
+Findings 192.0.2.2:443
+  No findings
+
+Findings
+  WARN  [2001:db8::1]:443 could not be checked (ip.failed)
+        connect: [2001:db8::1]:443: timed out after 10s; clients using this address cannot connect
+  WARN  Addresses negotiate different protocol versions (ip.version_mismatch)
+        TLSv1.2: 192.0.2.1:443; TLSv1.3: 192.0.2.2:443

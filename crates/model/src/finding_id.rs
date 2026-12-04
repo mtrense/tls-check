@@ -47,6 +47,15 @@ finding_ids! {
     DnsPartialFailure = "dns.partial_failure",
     /// `INFO`: some addresses could not be connected to before one succeeded.
     TcpUnreachableAddress = "tcp.unreachable_address",
+    /// `WARN`: with `--all-ips`, an address could not be checked (connect or handshake failed) while others
+    /// could.
+    IpFailed = "ip.failed",
+    /// `WARN`: with `--all-ips`, addresses negotiate different protocol versions.
+    IpVersionMismatch = "ip.version_mismatch",
+    /// `INFO`: with `--all-ips`, addresses negotiate different cipher suites.
+    IpCipherMismatch = "ip.cipher_mismatch",
+    /// `INFO`: with `--all-ips`, addresses present different leaf certificates.
+    IpLeafMismatch = "ip.leaf_mismatch",
     /// `WARN`: no post-quantum (ML-KEM based) key exchange group negotiated.
     KxNoPq = "kx.no_pq",
     /// `CRIT`: the server's handshake signature does not verify against the leaf certificate's key.
@@ -172,7 +181,7 @@ mod tests {
         assert_eq!(strings.len(), FindingId::ALL.len());
         for id in FindingId::ALL {
             let (prefix, name) = id.as_str().split_once('.').unwrap();
-            assert!(["dns", "tcp", "kx", "tls", "cert"].contains(&prefix), "{id}");
+            assert!(["dns", "tcp", "ip", "kx", "tls", "cert"].contains(&prefix), "{id}");
             assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{id}");
         }
     }

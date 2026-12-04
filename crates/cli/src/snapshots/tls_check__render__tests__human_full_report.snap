@@ -36,6 +36,6 @@ Certificate
                Mozilla roots: trusted (CN=Example Root)
 
 Findings
+  INFO  1 of 2 addresses unreachable (tcp.unreachable_address)
   WARN  No post-quantum key exchange (kx.no_pq)
         Negotiated X25519 with TLSv1.2
-  INFO  1 of 2 addresses unreachable (tcp.unreachable_address)

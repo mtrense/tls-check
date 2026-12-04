@@ -8,7 +8,9 @@ use std::time::Duration;
 use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
-use tls_check_model::{ChainEntry, ErrorReport, Report, Severity, Target};
+use tls_check_model::{
+    ChainEntry, CheckedEndpoint, Endpoint, ErrorReport, Finding, Report, Severity, Target,
+};
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
 pub(crate) fn json(report: &Report, out: &mut impl Write) -> io::Result<()> {
@@ -32,81 +34,124 @@ const LABEL_WIDTH: usize = 12;
 ///
 /// With `color`, headings, severities and finding ids are styled with ANSI escapes; without, the output
 /// is plain text. Sections without data are omitted (Connection and Findings are always shown). The
-/// Certificate section lists the chain as sent (`#i`, unparseable certificates as a placeholder with their
-/// fingerprint) and ends with one `Trust` line per trust store.
+/// Connection section has one `Connected` / `Failed` line per endpoint. The Certificate section lists the
+/// chain as sent (`#i`, unparseable certificates as a placeholder with their fingerprint) and ends with one
+/// `Trust` line per trust store.
+///
+/// With one endpoint, its sections are unnamed and the Findings section lists the report's findings followed
+/// by the endpoint's. With several (`--all-ips`), each checked endpoint gets its own `Handshake <peer>`,
+/// `Certificate <peer>` and `Findings <peer>` sections, and the final Findings section holds only the
+/// report's own findings (DNS, failed addresses, differences between addresses, …).
 pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::Result<()> {
     let p = Painter { color };
 
     p.heading(out, "Connection")?;
     row(out, "Target", &report.target)?;
-    if let Some(conn) = &report.connection {
-        let addresses: Vec<_> = conn.addresses.iter().map(ToString::to_string).collect();
+    if !report.addresses.is_empty() {
+        let addresses: Vec<_> = report.addresses.iter().map(ToString::to_string).collect();
         row(out, "Addresses", addresses.join(", "))?;
-        row(out, "Connected", format_args!("{} ({})", conn.peer, millis(conn.connect_time)))?;
     }
-
-    if let Some(hs) = &report.handshake {
-        writeln!(out)?;
-        p.heading(out, "Handshake")?;
-        row(out, "SNI", hs.sni.as_deref().unwrap_or("-"))?;
-        row(out, "Version", &hs.version)?;
-        row(out, "Cipher", &hs.cipher_suite)?;
-        row(out, "Group", hs.key_exchange_group.as_ref().map_or("-", |g| g.name.as_str()))?;
-        row(out, "ALPN", hs.alpn.as_deref().unwrap_or("-"))?;
-        row(out, "OCSP", if hs.ocsp_stapled { "stapled" } else { "not stapled" })?;
-        if let Some(count) = hs.sct_count {
-            row(out, "SCTs", count)?;
-        }
-        row(out, "Time", millis(hs.handshake_time))?;
-    }
-
-    if !report.chain.is_empty() {
-        writeln!(out)?;
-        p.heading(out, "Certificate")?;
-        for (i, entry) in report.chain.iter().enumerate() {
-            let index = format!("#{i}");
-            let indent = " ".repeat(index.len());
-            let cert = match entry {
-                ChainEntry::Parsed(cert) => cert,
-                ChainEntry::Unparseable(entry) => {
-                    row(out, &index, format_args!("(unparseable: {})", entry.error))?;
-                    row(out, format_args!("{indent} SHA-256"), &entry.fingerprints.sha256)?;
-                    continue;
-                }
-            };
-            row(out, format_args!("{index} Subject"), &cert.subject)?;
-            if !cert.subject_alt_names.is_empty() {
-                let names: Vec<_> = cert.subject_alt_names.iter().map(ToString::to_string).collect();
-                row(out, format_args!("{indent} SANs"), names.join(", "))?;
+    for endpoint in &report.endpoints {
+        match endpoint {
+            Endpoint::Checked(e) => {
+                row(out, "Connected", format_args!("{} ({})", e.peer, millis(e.connect_time)))
             }
-            row(out, format_args!("{indent} Issuer"), &cert.issuer)?;
-            row(out, format_args!("{indent} Serial"), &cert.serial)?;
-            let validity = &cert.validity;
-            row(
-                out,
-                format_args!("{indent} Valid"),
-                format_args!("{} to {}", utc(validity.not_before), utc(validity.not_after)),
-            )?;
-            row(out, format_args!("{indent} Key"), &cert.public_key)?;
-            row(out, format_args!("{indent} Signature"), &cert.signature_algorithm)?;
-            row(out, format_args!("{indent} SHA-256"), &cert.fingerprints.sha256)?;
-        }
-        for (i, result) in report.trust.iter().enumerate() {
-            let status = if result.trusted {
-                format!("trusted ({})", result.anchor.as_deref().unwrap_or("-"))
-            } else {
-                format!("not trusted ({})", result.error.as_deref().unwrap_or("-"))
-            };
-            row(out, if i == 0 { "Trust" } else { "" }, format_args!("{}: {status}", result.store))?;
+            Endpoint::Failed(e) => row(out, "Failed", format_args!("{} ({})", e.peer, e.error.message)),
+        }?;
+    }
+
+    let single = report.endpoints.len() == 1;
+    for endpoint in report.endpoints.iter().filter_map(Endpoint::checked) {
+        let suffix = if single { String::new() } else { format!(" {}", endpoint.peer) };
+        endpoint_sections(&p, endpoint, &suffix, out)?;
+        if !single {
+            writeln!(out)?;
+            p.heading(out, &format!("Findings{suffix}"))?;
+            findings(&p, &endpoint.findings, out)?;
         }
     }
 
     writeln!(out)?;
     p.heading(out, "Findings")?;
-    if report.findings.is_empty() {
+    if single {
+        let all: Vec<_> = report.all_findings().cloned().collect();
+        findings(&p, &all, out)
+    } else {
+        findings(&p, &report.findings, out)
+    }
+}
+
+/// Handshake and Certificate sections of one endpoint, headings followed by `suffix`.
+fn endpoint_sections(
+    p: &Painter,
+    endpoint: &CheckedEndpoint,
+    suffix: &str,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let hs = &endpoint.handshake;
+    writeln!(out)?;
+    p.heading(out, &format!("Handshake{suffix}"))?;
+    row(out, "SNI", hs.sni.as_deref().unwrap_or("-"))?;
+    row(out, "Version", &hs.version)?;
+    row(out, "Cipher", &hs.cipher_suite)?;
+    row(out, "Group", hs.key_exchange_group.as_ref().map_or("-", |g| g.name.as_str()))?;
+    row(out, "ALPN", hs.alpn.as_deref().unwrap_or("-"))?;
+    row(out, "OCSP", if hs.ocsp_stapled { "stapled" } else { "not stapled" })?;
+    if let Some(count) = hs.sct_count {
+        row(out, "SCTs", count)?;
+    }
+    row(out, "Time", millis(hs.handshake_time))?;
+
+    if endpoint.chain.is_empty() {
+        return Ok(());
+    }
+    writeln!(out)?;
+    p.heading(out, &format!("Certificate{suffix}"))?;
+    for (i, entry) in endpoint.chain.iter().enumerate() {
+        let index = format!("#{i}");
+        let indent = " ".repeat(index.len());
+        let cert = match entry {
+            ChainEntry::Parsed(cert) => cert,
+            ChainEntry::Unparseable(entry) => {
+                row(out, &index, format_args!("(unparseable: {})", entry.error))?;
+                row(out, format_args!("{indent} SHA-256"), &entry.fingerprints.sha256)?;
+                continue;
+            }
+        };
+        row(out, format_args!("{index} Subject"), &cert.subject)?;
+        if !cert.subject_alt_names.is_empty() {
+            let names: Vec<_> = cert.subject_alt_names.iter().map(ToString::to_string).collect();
+            row(out, format_args!("{indent} SANs"), names.join(", "))?;
+        }
+        row(out, format_args!("{indent} Issuer"), &cert.issuer)?;
+        row(out, format_args!("{indent} Serial"), &cert.serial)?;
+        let validity = &cert.validity;
+        row(
+            out,
+            format_args!("{indent} Valid"),
+            format_args!("{} to {}", utc(validity.not_before), utc(validity.not_after)),
+        )?;
+        row(out, format_args!("{indent} Key"), &cert.public_key)?;
+        row(out, format_args!("{indent} Signature"), &cert.signature_algorithm)?;
+        row(out, format_args!("{indent} SHA-256"), &cert.fingerprints.sha256)?;
+    }
+    for (i, result) in endpoint.trust.iter().enumerate() {
+        let status = if result.trusted {
+            format!("trusted ({})", result.anchor.as_deref().unwrap_or("-"))
+        } else {
+            format!("not trusted ({})", result.error.as_deref().unwrap_or("-"))
+        };
+        row(out, if i == 0 { "Trust" } else { "" }, format_args!("{}: {status}", result.store))?;
+    }
+    Ok(())
+}
+
+/// Finding lines (`SEVERITY  title (id)` plus an indented detail line), or `No findings`.
+fn findings(p: &Painter, findings: &[Finding], out: &mut impl Write) -> io::Result<()> {
+    if findings.is_empty() {
         writeln!(out, "  No findings")?;
     }
-    for finding in &report.findings {
+    for finding in findings {
         let severity = format!("{:<4}", finding.severity);
         let id = format!("({})", finding.id);
         writeln!(
@@ -176,8 +221,8 @@ mod tests {
 
     use time::OffsetDateTime;
     use tls_check_model::{
-        AltName, Certificate, ChainEntry, CodePoint, Connection, Finding, FindingId, Fingerprints, Handshake,
-        PublicKey, Severity, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
+        AltName, Certificate, CodePoint, ErrorInfo, ErrorKind, FailedEndpoint, FindingId, Fingerprints,
+        Handshake, PublicKey, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
     };
     use tls_check_net::DnsError;
 
@@ -224,23 +269,8 @@ mod tests {
         }
     }
 
-    fn full_report() -> Report {
-        let mut report = Report::new("example.com".parse().unwrap());
-        report.connection = Some(Connection {
-            addresses: vec!["2001:db8::1".parse().unwrap(), "192.0.2.1".parse().unwrap()],
-            peer: "192.0.2.1:443".parse().unwrap(),
-            connect_time: Duration::from_micros(12_400),
-        });
-        report.handshake = Some(handshake());
-        report.chain = vec![
-            ChainEntry::Parsed(certificate(
-                "CN=example.com",
-                "CN=Example CA",
-                &["example.com", "www.example.com"],
-            )),
-            ChainEntry::Parsed(certificate("CN=Example CA", "CN=Example Root", &[])),
-        ];
-        report.trust = vec![
+    fn trust() -> Vec<TrustResult> {
+        vec![
             TrustResult {
                 store: TrustStoreKind::System,
                 trusted: false,
@@ -253,11 +283,74 @@ mod tests {
                 anchor: Some("CN=Example Root".into()),
                 error: None,
             },
+        ]
+    }
+
+    fn checked(peer: &str, handshake: Handshake, chain: Vec<ChainEntry>, findings: Vec<Finding>) -> Endpoint {
+        Endpoint::Checked(CheckedEndpoint {
+            peer: peer.parse().unwrap(),
+            connect_time: Duration::from_micros(12_400),
+            handshake,
+            trust: if chain.is_empty() { Vec::new() } else { trust() },
+            chain,
+            findings,
+        })
+    }
+
+    fn no_pq() -> Finding {
+        Finding::new(FindingId::KxNoPq, Severity::Warn, "No post-quantum key exchange")
+            .with_detail("Negotiated X25519 with TLSv1.2")
+    }
+
+    fn full_report() -> Report {
+        let mut report = Report::new("example.com".parse().unwrap());
+        report.addresses = vec!["2001:db8::1".parse().unwrap(), "192.0.2.1".parse().unwrap()];
+        let chain = vec![
+            ChainEntry::Parsed(certificate(
+                "CN=example.com",
+                "CN=Example CA",
+                &["example.com", "www.example.com"],
+            )),
+            ChainEntry::Parsed(certificate("CN=Example CA", "CN=Example Root", &[])),
+        ];
+        report.endpoints = vec![checked("192.0.2.1:443", handshake(), chain, vec![no_pq()])];
+        report.findings = vec![Finding::new(
+            FindingId::TcpUnreachableAddress,
+            Severity::Info,
+            "1 of 2 addresses unreachable",
+        )];
+        report
+    }
+
+    /// `--all-ips` with a failed address and two differing checked ones.
+    fn all_ips_report() -> Report {
+        let mut report = Report::new("example.com".parse().unwrap());
+        report.addresses =
+            ["2001:db8::1", "192.0.2.1", "192.0.2.2"].iter().map(|a| a.parse().unwrap()).collect();
+        let tls13 = Handshake {
+            version: CodePoint::new(0x0304, "TLSv1.3"),
+            cipher_suite: CodePoint::new(0x1301, "TLS_AES_128_GCM_SHA256"),
+            key_exchange_group: Some(CodePoint::new(0x11ec, "X25519MLKEM768")),
+            ..handshake()
+        };
+        let leaf =
+            || vec![ChainEntry::Parsed(certificate("CN=example.com", "CN=Example CA", &["example.com"]))];
+        report.endpoints = vec![
+            Endpoint::Failed(FailedEndpoint {
+                peer: "[2001:db8::1]:443".parse().unwrap(),
+                error: ErrorInfo {
+                    kind: ErrorKind::Connect,
+                    message: "connect: [2001:db8::1]:443: timed out after 10s".into(),
+                },
+            }),
+            checked("192.0.2.1:443", handshake(), leaf(), vec![no_pq()]),
+            checked("192.0.2.2:443", tls13, leaf(), Vec::new()),
         ];
         report.findings = vec![
-            Finding::new(FindingId::KxNoPq, Severity::Warn, "No post-quantum key exchange")
-                .with_detail("Negotiated X25519 with TLSv1.2"),
-            Finding::new(FindingId::TcpUnreachableAddress, Severity::Info, "1 of 2 addresses unreachable"),
+            Finding::new(FindingId::IpFailed, Severity::Warn, "[2001:db8::1]:443 could not be checked")
+                .with_detail("connect: [2001:db8::1]:443: timed out after 10s; clients using this address cannot connect"),
+            Finding::new(FindingId::IpVersionMismatch, Severity::Warn, "Addresses negotiate different protocol versions")
+                .with_detail("TLSv1.2: 192.0.2.1:443; TLSv1.3: 192.0.2.2:443"),
         ];
         report
     }
@@ -270,7 +363,8 @@ mod tests {
 
     fn minimal_report() -> Report {
         let mut report = Report::new("192.0.2.1:8443".parse().unwrap());
-        report.handshake = Some(Handshake {
+        report.addresses = vec!["192.0.2.1".parse().unwrap()];
+        let handshake = Handshake {
             sni: None,
             version: CodePoint::new(0x0304, "TLSv1.3"),
             cipher_suite: CodePoint::new(0x1302, "TLS_AES_256_GCM_SHA384"),
@@ -279,13 +373,14 @@ mod tests {
             ocsp_stapled: false,
             sct_count: None,
             handshake_time: Duration::ZERO,
-        });
+        };
+        report.endpoints = vec![checked("192.0.2.1:8443", handshake, Vec::new(), Vec::new())];
         report
     }
 
     fn report_with_unparseable() -> Report {
         let mut report = Report::new("example.com".parse().unwrap());
-        report.chain = vec![
+        let chain = vec![
             ChainEntry::Parsed(certificate("CN=example.com", "CN=Example CA", &[])),
             ChainEntry::Unparseable(UnparseableCertificate {
                 error: "Parsing Error: junk".into(),
@@ -293,6 +388,7 @@ mod tests {
             }),
             ChainEntry::Parsed(certificate("CN=Example Root", "CN=Example Root", &[])),
         ];
+        report.endpoints = vec![checked("192.0.2.1:443", handshake(), chain, Vec::new())];
         report
     }
 
@@ -309,6 +405,16 @@ mod tests {
     #[test]
     fn human_unparseable_certificate_keeps_its_index() {
         insta::assert_snapshot!(render(&report_with_unparseable(), false));
+    }
+
+    #[test]
+    fn human_all_ips_report_has_sections_per_endpoint() {
+        insta::assert_snapshot!(render(&all_ips_report(), false));
+    }
+
+    #[test]
+    fn json_all_ips_report() {
+        insta::assert_snapshot!(render_json(&all_ips_report()));
     }
 
     #[test]
@@ -344,7 +450,8 @@ mod tests {
     #[test]
     fn sct_count_shown_once_counted() {
         let mut report = Report::new("example.com".parse().unwrap());
-        report.handshake = Some(Handshake { sct_count: Some(2), ..handshake() });
+        let handshake = Handshake { sct_count: Some(2), ..handshake() };
+        report.endpoints = vec![checked("192.0.2.1:443", handshake, Vec::new(), Vec::new())];
         let out = render(&report, false);
         assert!(out.contains("  OCSP         stapled\n  SCTs         2\n  Time         31 ms\n"), "{out}");
     }
@@ -354,12 +461,14 @@ mod tests {
         let out = render(&full_report(), false);
         assert!(!out.contains('\x1b'), "{out:?}");
         // snapshots ignore trailing newlines
-        assert!(out.ends_with("(tcp.unreachable_address)\n"), "{out:?}");
+        assert!(out.ends_with("        Negotiated X25519 with TLSv1.2\n"), "{out:?}");
     }
 
     #[test]
     fn colored_headings_and_severities() {
         let mut report = full_report();
+        let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { panic!() };
+        endpoint.findings.clear();
         report.findings = [Severity::Ok, Severity::Info, Severity::Warn, Severity::Crit]
             .into_iter()
             .map(|s| Finding::new(FindingId::KxNoPq, s, "Title"))

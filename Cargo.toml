@@ -26,6 +26,8 @@ serde_json = "1"
 schemars = "1"
 hickory-resolver = "0.26"
 tokio = "1"
+# join_all for the concurrent per-address checks of --all-ips (already pulled in by hickory)
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 time = "0.3"
 x509-parser = "0.18"
 # digests (fingerprints); same backend as rustls

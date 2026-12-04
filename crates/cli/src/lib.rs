@@ -78,6 +78,7 @@ where
         },
         ip: args.ip,
         family: args.family(),
+        all_ips: args.all_ips,
     };
     match check(&args.target, &options) {
         Ok(report) => {
@@ -277,6 +278,17 @@ mod tests {
         ] {
             let (exit, _, err) = check_capture(args, |_, options| {
                 assert_eq!(options.family, expected);
+                Ok(report_with(&[]))
+            });
+            assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn passes_all_ips_to_the_check() {
+        for (args, expected) in [(&["example.com"][..], false), (&["--all-ips", "-4", "example.com"], true)] {
+            let (exit, _, err) = check_capture(args, |_, options| {
+                assert_eq!(options.all_ips, expected);
                 Ok(report_with(&[]))
             });
             assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "{args:?}");

@@ -4,6 +4,8 @@ expression: "render(&minimal_report(), false)"
 ---
 Connection
   Target       192.0.2.1:8443
+  Addresses    192.0.2.1
+  Connected    192.0.2.1:8443 (12 ms)
 
 Handshake
   SNI          -

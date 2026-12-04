@@ -1,22 +1,27 @@
 //! Orchestration of quick/full/online runs, multi-IP handling, cross-cutting findings and grading.
 //!
-//! Currently only the quick run (trust stores → resolve → connect → handshake → report) exists, see
-//! [`quick`].
+//! Currently only the quick run (trust stores → resolve → connect → handshake → report, once or per address
+//! with `--all-ips`) exists, see [`quick`].
 
+mod consistency;
 mod signature;
 
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use time::OffsetDateTime;
 use tls_check_cert as cert;
 use tls_check_cert::TrustStores;
 pub use tls_check_cert::{ExpiryThresholds, TrustStoreError};
-use tls_check_model::{CodePoint, Connection, ErrorKind, Handshake, Host, Report, Target};
+use tls_check_model::{
+    CheckedEndpoint, CodePoint, Endpoint, ErrorInfo, ErrorKind, FailedEndpoint, Finding, FindingId,
+    Handshake, Host, Report, Severity, Target,
+};
 pub use tls_check_net::Family;
 use tls_check_net::{
     self as net, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated, Resolution,
@@ -42,6 +47,8 @@ pub struct Options {
     /// `-4` / `-6`: resolve (and so connect to) addresses of this family only. Not applied to IP-literal
     /// targets or `--ip`; the CLI rejects a literal target of the other family.
     pub family: Option<Family>,
+    /// `--all-ips`: check every address (concurrently) instead of the first reachable one.
+    pub all_ips: bool,
 }
 
 /// Server name indication sent in the handshake.
@@ -132,10 +139,12 @@ pub fn quick_blocking(target: &Target, options: &Options) -> Result<Report, Chec
 }
 
 /// Quick run: load the trust stores, resolve the host (unless pinned by `--ip`), connect to the first
-/// reachable address, perform one handshake and judge the certificate chain.
+/// reachable address (to every address with `--all-ips`), perform one handshake and judge the certificate
+/// chain.
 ///
 /// # Errors
 ///
+/// With `--all-ips`, connection and handshake errors abort only if every address fails.
 /// [`CheckError`] if `--ca-file` cannot be used, or resolution, connection or handshake fails.
 pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckError> {
     let stores = TrustStores::load(options.ca_file.as_deref())?;
@@ -183,53 +192,123 @@ async fn quick_with<C: Connector, L: Lookup>(
         (Some(ip), _) | (None, &Host::Ip(ip)) => Resolution { addresses: vec![ip], partial_failure: None },
         (None, host @ Host::Name(_)) => net::resolve(&make_lookup()?, host, options.family).await?,
     };
-    let connected = connector.connect(&resolution.addresses, target.port, options.timeout).await?;
-    let connection_findings = connected.findings();
-    let connection = Connection {
-        addresses: resolution.addresses.clone(),
-        peer: connected.peer,
-        connect_time: connected.connect_time,
-    };
-    let server_name = match &options.sni {
-        Sni::Name(name) => Host::Name(name.clone()),
-        Sni::Target | Sni::None => target.host.clone(),
-    };
-    let handshake_options = net::HandshakeOptions {
-        server_name: server_name.clone(),
-        send_sni: options.sni != Sni::None,
-        timeout: options.timeout,
-    };
-    let handshaken = net::handshake(connected.stream, &handshake_options).await?;
-    // The connection is not used any further; dropping it closes the socket.
-    let negotiated = handshaken.negotiated;
-    let chain = cert::parse_chain(&handshaken.chain);
-    let signature_finding = signature::check(&handshaken.signature, &chain);
-    let hostname_finding = chain.leaf().and_then(|leaf| cert::check_hostname(&server_name, leaf));
-    let expiry_finding = chain.leaf().and_then(|leaf| cert::check_expiry(leaf, options.expiry, now));
-    let strength_findings = cert::check_strength(&chain);
-    let mut structure_findings = cert::check_structure(&handshaken.chain);
-    let validity_findings = cert::check_chain_validity(&chain, now);
-    let trust = cert::check_trust(&handshaken.chain, &stores.stores, now);
-    cert::relax_self_signed(&mut structure_findings, &trust);
+    let check = EndpointCheck { connector, target, options, stores, now };
 
     let mut report = Report::new(target.clone());
     report.findings.extend(resolution.findings());
-    report.findings.extend(connection_findings);
-    report.findings.extend(negotiated.findings());
-    report.findings.extend(signature_finding);
-    report.findings.extend(chain.findings);
-    report.findings.extend(hostname_finding);
-    report.findings.extend(expiry_finding);
-    report.findings.extend(strength_findings);
-    report.findings.extend(structure_findings);
-    report.findings.extend(validity_findings);
+    if options.all_ips {
+        let results =
+            join_all(resolution.addresses.iter().map(|ip| check.run(std::slice::from_ref(ip)))).await;
+        if results.iter().all(Result::is_err) {
+            return Err(all_failed(results.into_iter().filter_map(Result::err).collect()));
+        }
+        for (result, &ip) in results.into_iter().zip(&resolution.addresses) {
+            report.endpoints.push(match result {
+                Ok((endpoint, _)) => Endpoint::Checked(endpoint),
+                Err(error) => {
+                    let peer = SocketAddr::new(ip, target.port);
+                    report.findings.push(failed_finding(peer, &error));
+                    Endpoint::Failed(FailedEndpoint {
+                        peer,
+                        error: ErrorInfo { kind: error.kind(), message: error.to_string() },
+                    })
+                }
+            });
+        }
+        report.findings.extend(consistency::check(&report.endpoints));
+    } else {
+        let (endpoint, connection_findings) = check.run(&resolution.addresses).await?;
+        report.findings.extend(connection_findings);
+        report.endpoints.push(Endpoint::Checked(endpoint));
+    }
     report.findings.extend(stores.findings.iter().cloned());
-    report.findings.extend(trust.findings);
-    report.connection = Some(connection);
-    report.handshake = Some(handshake_summary(handshaken.sni, &negotiated));
-    report.chain = chain.entries;
-    report.trust = trust.results;
+    report.addresses = resolution.addresses;
     Ok(report)
+}
+
+/// The error of a run where every address failed: one [`ConnectError`] listing all attempts if every address
+/// was unreachable (as without `--all-ips`), otherwise the first error.
+fn all_failed(errors: Vec<CheckError>) -> CheckError {
+    let mut attempts = Vec::new();
+    for error in &errors {
+        match error {
+            CheckError::Connect(ConnectError::AllFailed(failed)) => attempts.extend(failed.iter().cloned()),
+            _ => return errors.into_iter().next().unwrap_or(CheckError::Connect(ConnectError::NoAddresses)),
+        }
+    }
+    CheckError::Connect(if attempts.is_empty() {
+        ConnectError::NoAddresses
+    } else {
+        ConnectError::AllFailed(attempts)
+    })
+}
+
+/// `ip.failed` (`WARN`) for an address that could not be checked with `--all-ips`.
+fn failed_finding(peer: SocketAddr, error: &CheckError) -> Finding {
+    Finding::new(FindingId::IpFailed, Severity::Warn, format!("{peer} could not be checked"))
+        .with_detail(format!("{error}; clients using this address cannot connect"))
+}
+
+/// Everything needed to check one endpoint.
+struct EndpointCheck<'a, C> {
+    connector: &'a C,
+    target: &'a Target,
+    options: &'a Options,
+    stores: &'a TrustStores,
+    now: OffsetDateTime,
+}
+
+impl<C: Connector> EndpointCheck<'_, C> {
+    /// Connects to the first reachable of `addresses`, performs one handshake and judges the chain.
+    ///
+    /// Returns the endpoint and the connection findings (`tcp.unreachable_address`), which belong to the
+    /// report rather than the endpoint.
+    async fn run(&self, addresses: &[IpAddr]) -> Result<(CheckedEndpoint, Vec<Finding>), CheckError> {
+        let (target, options, now) = (self.target, self.options, self.now);
+        let connected = self.connector.connect(addresses, target.port, options.timeout).await?;
+        let connection_findings = connected.findings();
+        let (peer, connect_time) = (connected.peer, connected.connect_time);
+        let server_name = match &options.sni {
+            Sni::Name(name) => Host::Name(name.clone()),
+            Sni::Target | Sni::None => target.host.clone(),
+        };
+        let handshake_options = net::HandshakeOptions {
+            server_name: server_name.clone(),
+            send_sni: options.sni != Sni::None,
+            timeout: options.timeout,
+        };
+        let handshaken = net::handshake(connected.stream, &handshake_options).await?;
+        // The connection is not used any further; dropping it closes the socket.
+        let negotiated = handshaken.negotiated;
+        let chain = cert::parse_chain(&handshaken.chain);
+        let signature_finding = signature::check(&handshaken.signature, &chain);
+        let hostname_finding = chain.leaf().and_then(|leaf| cert::check_hostname(&server_name, leaf));
+        let expiry_finding = chain.leaf().and_then(|leaf| cert::check_expiry(leaf, options.expiry, now));
+        let strength_findings = cert::check_strength(&chain);
+        let mut structure_findings = cert::check_structure(&handshaken.chain);
+        let validity_findings = cert::check_chain_validity(&chain, now);
+        let trust = cert::check_trust(&handshaken.chain, &self.stores.stores, now);
+        cert::relax_self_signed(&mut structure_findings, &trust);
+
+        let mut findings = negotiated.findings();
+        findings.extend(signature_finding);
+        findings.extend(chain.findings);
+        findings.extend(hostname_finding);
+        findings.extend(expiry_finding);
+        findings.extend(strength_findings);
+        findings.extend(structure_findings);
+        findings.extend(validity_findings);
+        findings.extend(trust.findings);
+        let endpoint = CheckedEndpoint {
+            peer,
+            connect_time,
+            handshake: handshake_summary(handshaken.sni, &negotiated),
+            chain: chain.entries,
+            trust: trust.results,
+            findings,
+        };
+        Ok((endpoint, connection_findings))
+    }
 }
 
 fn handshake_summary(sni: Option<String>, negotiated: &Negotiated) -> Handshake {
@@ -276,6 +355,7 @@ mod tests {
             sni: Sni::Target,
             ip: None,
             family: None,
+            all_ips: false,
         }
     }
 
@@ -366,12 +446,93 @@ mod tests {
         }
     }
 
+    /// All findings: the report's own, then the endpoints'.
+    fn findings(report: &Report) -> Vec<Finding> {
+        report.all_findings().cloned().collect()
+    }
+
+    type ConnectResult = Result<Connected<DuplexStream>, ConnectError>;
+
+    /// Hands out one prepared result per address (`--all-ips` connects to one address at a time).
+    struct PerAddressConnector {
+        results: Mutex<Vec<(IpAddr, ConnectResult)>>,
+        asked: Mutex<Vec<Vec<IpAddr>>>,
+    }
+
+    impl PerAddressConnector {
+        fn new() -> Self {
+            PerAddressConnector { results: Mutex::new(Vec::new()), asked: Mutex::new(Vec::new()) }
+        }
+
+        fn serving(self, addr: &str, stream: DuplexStream) -> Self {
+            let peer = SocketAddr::new(addr.parse().unwrap(), 443);
+            let connected = Connected {
+                stream,
+                peer,
+                connect_time: Duration::from_millis(3),
+                failed_attempts: Vec::new(),
+            };
+            self.results.lock().unwrap().push((peer.ip(), Ok(connected)));
+            self
+        }
+
+        fn unreachable(self, addr: &str) -> Self {
+            let ip: IpAddr = addr.parse().unwrap();
+            let failed =
+                FailedAttempt { addr: SocketAddr::new(ip, 443), error: AttemptError::Timeout(TIMEOUT) };
+            self.results.lock().unwrap().push((ip, Err(ConnectError::AllFailed(vec![failed]))));
+            self
+        }
+
+        fn asked(&self) -> Vec<Vec<IpAddr>> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "fakes answer immediately")]
+    impl Connector for PerAddressConnector {
+        type Stream = DuplexStream;
+
+        async fn connect(
+            &self,
+            addresses: &[IpAddr],
+            _port: u16,
+            _timeout: Duration,
+        ) -> Result<Connected<DuplexStream>, ConnectError> {
+            self.asked.lock().unwrap().push(addresses.to_vec());
+            let mut results = self.results.lock().unwrap();
+            let index = results.iter().position(|(ip, _)| addresses == [*ip]).expect("prepared address");
+            results.remove(index).1
+        }
+    }
+
+    fn all_ips() -> Options {
+        Options { all_ips: true, ..options() }
+    }
+
+    fn dns(v4: &[&str], v6: &[&str]) -> FakeDns {
+        FakeDns {
+            v4: Ok(v4.iter().map(|a| a.parse().unwrap()).collect()),
+            v6: Ok(v6.iter().map(|a| a.parse().unwrap()).collect()),
+        }
+    }
+
+    fn status(report: &Report) -> Vec<(String, bool)> {
+        report.endpoints.iter().map(|e| (e.peer().to_string(), e.checked().is_some())).collect()
+    }
+
     fn ids(report: &Report) -> Vec<&str> {
-        report.findings.iter().map(|f| f.id.as_str()).collect()
+        report.all_findings().map(|f| f.id.as_str()).collect()
+    }
+
+    /// The only endpoint, checked.
+    fn endpoint(report: &Report) -> &CheckedEndpoint {
+        assert_eq!(report.endpoints.len(), 1, "{:?}", report.endpoints);
+        report.endpoints[0].checked().expect("checked endpoint")
     }
 
     fn cert(report: &Report, index: usize) -> &Certificate {
-        report.chain[index].certificate().expect("parsed certificate")
+        endpoint(report).chain[index].certificate().expect("parsed certificate")
     }
 
     #[tokio::test]
@@ -387,15 +548,10 @@ mod tests {
 
         assert_eq!(connector.asked(), (vec!["192.0.2.1".parse().unwrap()], 443, TIMEOUT));
         assert_eq!(report.target, target);
-        assert_eq!(
-            report.connection,
-            Some(Connection {
-                addresses: vec!["192.0.2.1".parse().unwrap()],
-                peer: "192.0.2.1:443".parse().unwrap(),
-                connect_time: Duration::from_millis(7),
-            })
-        );
-        let handshake = report.handshake.as_ref().unwrap();
+        assert_eq!(report.addresses, ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(endpoint(&report).peer, "192.0.2.1:443".parse().unwrap());
+        assert_eq!(endpoint(&report).connect_time, Duration::from_millis(7));
+        let handshake = &endpoint(&report).handshake;
         assert_eq!(handshake.version, CodePoint::new(0x0304, "TLSv1.3"));
         assert!(handshake.cipher_suite.name.starts_with("TLS_"), "{}", handshake.cipher_suite);
         assert_eq!(handshake.cipher_suite.id >> 8, 0x13, "{:#06x}", handshake.cipher_suite.id);
@@ -404,9 +560,9 @@ mod tests {
         assert_eq!(handshake.alpn, None);
         assert!(!handshake.ocsp_stapled);
         assert_eq!(handshake.sct_count, None);
-        assert_eq!(report.findings, []);
+        assert_eq!(findings(&report), []);
         assert_eq!(report.worst_severity(), None);
-        assert_eq!(report.chain.len(), 2);
+        assert_eq!(endpoint(&report).chain.len(), 2);
         assert_eq!(cert(&report, 0).subject_alt_names, [AltName::Dns("example.com".into())]);
         assert_eq!(report.grade, None);
     }
@@ -429,7 +585,8 @@ mod tests {
         .await
         .unwrap();
 
-        let issuers: Vec<_> = report.chain.iter().map(|c| c.certificate().unwrap().issuer.as_str()).collect();
+        let issuers: Vec<_> =
+            endpoint(&report).chain.iter().map(|c| c.certificate().unwrap().issuer.as_str()).collect();
         assert_eq!(issuers, ["CN=Test Intermediate", "CN=Test Root"]);
         assert_eq!(cert(&report, 1).subject, "CN=Test Intermediate");
     }
@@ -497,7 +654,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(ids(&report), ["cert.hostname_mismatch", "cert.weak_key"]);
-        assert_eq!(report.findings[1].title, "Leaf certificate has a weak RSA key (1024 bit)");
+        assert_eq!(findings(&report)[1].title, "Leaf certificate has a weak RSA key (1024 bit)");
         assert_eq!(cert(&report, 0).public_key.to_string(), "RSA (1024 bit)");
     }
 
@@ -522,7 +679,10 @@ mod tests {
         assert_eq!(cert(&report, 0).signature_algorithm, "sha1WithRSAEncryption");
         assert_eq!(cert(&report, 1).public_key.to_string(), "RSA (2048 bit)");
         assert_eq!(ids(&report), ["cert.weak_signature", "cert.untrusted"]);
-        assert_eq!(report.findings[0].title, "Leaf certificate is signed with SHA-1 (sha1WithRSAEncryption)");
+        assert_eq!(
+            findings(&report)[0].title,
+            "Leaf certificate is signed with SHA-1 (sha1WithRSAEncryption)"
+        );
     }
 
     #[tokio::test]
@@ -549,8 +709,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(ids(&report), ["cert.hostname_mismatch", "cert.expires_soon"]);
-        assert_eq!(report.findings[1].severity, Severity::Warn);
-        assert_eq!(report.findings[1].title, "Certificate expires in 31 days");
+        assert_eq!(findings(&report)[1].severity, Severity::Warn);
+        assert_eq!(findings(&report)[1].title, "Certificate expires in 31 days");
     }
 
     #[tokio::test]
@@ -571,7 +731,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report.findings, []);
+        assert_eq!(findings(&report), []);
     }
 
     /// Quick run against a server presenting a certificate for `names`, with `sni`.
@@ -598,8 +758,8 @@ mod tests {
     async fn target_name_is_sent_as_sni_by_default() {
         let (report, sent) = check_sni("example.com", &["example.com"], Sni::Target).await;
         assert_eq!(sent.as_deref(), Some("example.com"));
-        assert_eq!(report.handshake.as_ref().unwrap().sni.as_deref(), Some("example.com"));
-        assert_eq!(report.findings, []);
+        assert_eq!(endpoint(&report).handshake.sni.as_deref(), Some("example.com"));
+        assert_eq!(findings(&report), []);
     }
 
     #[tokio::test]
@@ -607,12 +767,12 @@ mod tests {
         let sni = Sni::Name("internal.example".into());
         let (report, sent) = check_sni("example.com", &["internal.example"], sni.clone()).await;
         assert_eq!(sent.as_deref(), Some("internal.example"));
-        assert_eq!(report.handshake.as_ref().unwrap().sni.as_deref(), Some("internal.example"));
-        assert_eq!(report.findings, []);
+        assert_eq!(endpoint(&report).handshake.sni.as_deref(), Some("internal.example"));
+        assert_eq!(findings(&report), []);
 
         let (report, _) = check_sni("example.com", &["example.com"], sni).await;
         assert_eq!(ids(&report), ["cert.hostname_mismatch"]);
-        assert_eq!(report.findings[0].title, "Certificate is not valid for internal.example");
+        assert_eq!(findings(&report)[0].title, "Certificate is not valid for internal.example");
     }
 
     #[tokio::test]
@@ -620,16 +780,16 @@ mod tests {
         let sni = Sni::Name("example.com".into());
         let (report, sent) = check_sni("192.0.2.1", &["example.com"], sni).await;
         assert_eq!(sent.as_deref(), Some("example.com"));
-        assert_eq!(report.findings, []);
+        assert_eq!(findings(&report), []);
     }
 
     #[tokio::test]
     async fn no_sni_still_verifies_the_target_name() {
         let (report, sent) = check_sni("example.com", &["default.example"], Sni::None).await;
         assert_eq!(sent, None);
-        assert_eq!(report.handshake.as_ref().unwrap().sni, None);
+        assert_eq!(endpoint(&report).handshake.sni, None);
         assert_eq!(ids(&report), ["cert.hostname_mismatch"]);
-        assert_eq!(report.findings[0].title, "Certificate is not valid for example.com");
+        assert_eq!(findings(&report)[0].title, "Certificate is not valid for example.com");
     }
 
     #[tokio::test]
@@ -653,7 +813,7 @@ mod tests {
 
         // The intermediate (chain[1]) must not be mistaken for the leaf.
         assert_eq!(ids(&report), ["cert.unparseable"]);
-        assert!(matches!(report.chain[0], ChainEntry::Unparseable(_)));
+        assert!(matches!(endpoint(&report).chain[0], ChainEntry::Unparseable(_)));
         assert_eq!(cert(&report, 1).subject, "CN=Test Intermediate");
     }
 
@@ -676,8 +836,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report.chain.len(), 3);
-        assert!(matches!(report.chain[2], ChainEntry::Unparseable(_)));
+        assert_eq!(endpoint(&report).chain.len(), 3);
+        assert!(matches!(endpoint(&report).chain[2], ChainEntry::Unparseable(_)));
         assert_eq!(ids(&report), ["cert.unparseable"]);
         assert_eq!(report.worst_severity(), Some(Severity::Crit));
     }
@@ -702,13 +862,12 @@ mod tests {
             ids(&report),
             ["dns.partial_failure", "tcp.unreachable_address", "kx.no_pq", "cert.self_signed"]
         );
-        assert_eq!(report.chain.len(), 1);
+        assert_eq!(endpoint(&report).chain.len(), 1);
         assert_eq!(report.worst_severity(), Some(Severity::Crit));
         assert_eq!(connector.asked().1, 8443);
-        let connection = report.connection.as_ref().unwrap();
-        assert_eq!(connection.addresses.len(), 2);
-        assert_eq!(connection.peer, "192.0.2.2:8443".parse::<SocketAddr>().unwrap());
-        let handshake = report.handshake.as_ref().unwrap();
+        assert_eq!(report.addresses.len(), 2);
+        assert_eq!(endpoint(&report).peer, "192.0.2.2:8443".parse::<SocketAddr>().unwrap());
+        let handshake = &endpoint(&report).handshake;
         assert_eq!(handshake.version, CodePoint::new(0x0303, "TLSv1.2"));
         assert_eq!(handshake.key_exchange_group, Some(CodePoint::new(0x001d, "X25519")));
         assert!(handshake.ocsp_stapled);
@@ -734,8 +893,8 @@ mod tests {
 
         let v4: IpAddr = "192.0.2.1".parse().unwrap();
         assert_eq!(connector.asked().0, [v4]);
-        assert_eq!(report.connection.unwrap().addresses, [v4]);
-        assert_eq!(report.findings, []);
+        assert_eq!(report.addresses, [v4]);
+        assert_eq!(findings(&report), []);
     }
 
     #[tokio::test]
@@ -773,7 +932,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(ids(&report), ["kx.no_pq", "tls.bad_signature", "cert.self_signed"]);
-        assert_eq!(report.findings[1].severity, Severity::Crit);
+        assert_eq!(findings(&report)[1].severity, Severity::Crit);
     }
 
     #[tokio::test]
@@ -845,7 +1004,7 @@ mod tests {
 
         assert_eq!(ids(&report), ["cert.chain_incomplete"]);
         assert_eq!(report.worst_severity(), Some(Severity::Crit));
-        assert!(report.trust.iter().all(|r| !r.trusted));
+        assert!(endpoint(&report).trust.iter().all(|r| !r.trusted));
     }
 
     /// Runs a quick check of `example.com` against a server presenting `identity`.
@@ -864,7 +1023,7 @@ mod tests {
         let report = check(identity, &stores).await;
 
         assert_eq!(
-            report.trust,
+            endpoint(&report).trust,
             [TrustStoreKind::System, TrustStoreKind::Mozilla].map(|store| TrustResult {
                 store,
                 trusted: true,
@@ -875,7 +1034,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_findings_and_trust_findings_follow_the_structure_findings() {
+    async fn store_findings_belong_to_the_report_trust_findings_to_the_endpoint() {
         let pki = testkit::Pki::new(&["example.com"]);
         let identity = pki.identity(&[&pki.leaf, &pki.root, &pki.intermediate]);
         let unavailable = Finding::new(FindingId::CertSystemStoreUnavailable, Severity::Info, "unavailable");
@@ -891,8 +1050,9 @@ mod tests {
 
         assert_eq!(
             ids(&report),
-            ["cert.chain_order", "cert.root_sent", "cert.system_store_unavailable", "cert.trust_mismatch"]
+            ["cert.system_store_unavailable", "cert.chain_order", "cert.root_sent", "cert.trust_mismatch"]
         );
+        assert_eq!(report.findings.len(), 1);
         assert_eq!(report.worst_severity(), Some(Severity::Warn));
     }
 
@@ -905,8 +1065,8 @@ mod tests {
         let report = check(identity, &stores).await;
 
         assert_eq!(ids(&report), ["cert.intermediate_expired"]);
-        assert_eq!(report.findings[0].severity, Severity::Crit);
-        assert!(report.trust.iter().all(|r| !r.trusted));
+        assert_eq!(findings(&report)[0].severity, Severity::Crit);
+        assert!(endpoint(&report).trust.iter().all(|r| !r.trusted));
     }
 
     #[tokio::test]
@@ -921,7 +1081,7 @@ mod tests {
 
         assert_eq!(ids(&report), ["cert.self_signed"]);
         assert_eq!(report.worst_severity(), Some(Severity::Info));
-        assert!(report.trust[0].trusted);
+        assert!(endpoint(&report).trust[0].trusted);
     }
 
     #[tokio::test]
@@ -936,7 +1096,7 @@ mod tests {
                 .await
                 .unwrap();
 
-        assert_eq!(report.connection.unwrap().addresses, ["192.0.2.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(report.addresses, ["192.0.2.9".parse::<IpAddr>().unwrap()]);
     }
 
     /// Resolver factory for runs that must not resolve anything (not even create a resolver).
@@ -958,11 +1118,11 @@ mod tests {
         let pinned: IpAddr = "192.0.2.7".parse().unwrap();
         assert_eq!(connector.asked(), (vec![pinned], 8443, TIMEOUT));
         assert_eq!(report.target, target);
-        assert_eq!(report.connection.unwrap().addresses, [pinned]);
-        assert_eq!(report.handshake.unwrap().sni.as_deref(), Some("example.com"));
+        assert_eq!(report.addresses, [pinned]);
+        assert_eq!(endpoint(&report).handshake.sni.as_deref(), Some("example.com"));
         assert_eq!(server.await.unwrap().unwrap().sni.as_deref(), Some("example.com"));
         // Verified against the hostname: the certificate matches, nothing to report.
-        assert_eq!(report.findings, []);
+        assert_eq!(findings(&report), []);
     }
 
     #[tokio::test]
@@ -979,7 +1139,7 @@ mod tests {
                 .unwrap();
 
         assert_eq!(ids(&report), ["cert.hostname_mismatch"]);
-        assert!(report.findings[0].title.contains("example.com"), "{}", report.findings[0].title);
+        assert!(findings(&report)[0].title.contains("example.com"), "{}", findings(&report)[0].title);
     }
 
     #[tokio::test]
@@ -1001,7 +1161,7 @@ mod tests {
 
         assert_eq!(connector.asked().0, ["2001:db8::7".parse::<IpAddr>().unwrap()]);
         assert_eq!(server.await.unwrap().unwrap().sni.as_deref(), Some("internal.example"));
-        assert_eq!(report.findings, []);
+        assert_eq!(findings(&report), []);
     }
 
     #[tokio::test]
@@ -1058,6 +1218,120 @@ mod tests {
         assert!(matches!(err, CheckError::Dns(DnsError::NxDomain { .. })), "{err:?}");
         assert_eq!(err.to_string(), "DNS: 'nope.example' does not exist (NXDOMAIN)");
         assert!(connector.asked.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn all_ips_checks_every_address() {
+        let pki = testkit::Pki::new(&["example.com"]);
+        let identity = || pki.identity(&[&pki.leaf, &pki.intermediate]);
+        let stores = trusting(&identity());
+        let (first, _s1) = testkit::serve(testkit::server_config(identity(), &[&TLS13]));
+        let (second, _s2) = testkit::serve(testkit::server_config(identity(), &[&TLS13]));
+        let connector = PerAddressConnector::new().serving("192.0.2.1", first).serving("2001:db8::1", second);
+        let target: Target = "example.com".parse().unwrap();
+
+        let report = quick_with(
+            || Ok(dns(&["192.0.2.1"], &["2001:db8::1"])),
+            &connector,
+            &target,
+            &all_ips(),
+            &stores,
+            now(),
+        )
+        .await
+        .unwrap();
+
+        // resolve() interleaves IPv6 first; each address is connected to on its own
+        let addresses: Vec<IpAddr> = vec!["2001:db8::1".parse().unwrap(), "192.0.2.1".parse().unwrap()];
+        assert_eq!(report.addresses, addresses);
+        let mut asked = connector.asked();
+        asked.sort();
+        assert_eq!(asked, [vec![addresses[1]], vec![addresses[0]]]);
+        assert_eq!(status(&report), [("[2001:db8::1]:443".into(), true), ("192.0.2.1:443".into(), true)]);
+        assert_eq!(ids(&report), Vec::<&str>::new());
+    }
+
+    #[tokio::test]
+    async fn all_ips_reports_failed_addresses_and_differences() {
+        let identity = testkit::with_intermediate(&["example.com"]);
+        let other = testkit::with_intermediate(&["example.com"]);
+        let (tls13, _s1) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let (tls12, _s2) = testkit::serve(testkit::server_config(other, &[&TLS12]));
+        let smtp = testkit::serve_bytes(b"220 smtp.example.com ESMTP\r\n");
+        let connector = PerAddressConnector::new()
+            .serving("192.0.2.1", tls13)
+            .unreachable("192.0.2.2")
+            .serving("192.0.2.3", tls12)
+            .serving("192.0.2.4", smtp);
+        let lookup = dns(&["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"], &[]);
+        let target: Target = "example.com".parse().unwrap();
+
+        let report =
+            quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now()).await.unwrap();
+
+        assert_eq!(
+            status(&report),
+            [
+                ("192.0.2.1:443".into(), true),
+                ("192.0.2.2:443".into(), false),
+                ("192.0.2.3:443".into(), true),
+                ("192.0.2.4:443".into(), false)
+            ]
+        );
+        let Endpoint::Failed(unreachable) = &report.endpoints[1] else { panic!() };
+        assert_eq!(unreachable.error.kind, ErrorKind::Connect);
+        assert_eq!(unreachable.error.message, "connect: 192.0.2.2:443: timed out after 5s");
+        let Endpoint::Failed(not_tls) = &report.endpoints[3] else { panic!() };
+        assert_eq!(not_tls.error.kind, ErrorKind::Handshake);
+        // report-level findings: failed addresses, then the differences between the checked ones
+        let global: Vec<_> = report.findings.iter().map(|f| (f.id.as_str(), f.severity)).collect();
+        assert_eq!(
+            global,
+            [
+                ("ip.failed", Severity::Warn),
+                ("ip.failed", Severity::Warn),
+                ("ip.version_mismatch", Severity::Warn),
+                ("ip.cipher_mismatch", Severity::Info),
+                ("ip.leaf_mismatch", Severity::Info)
+            ]
+        );
+        assert_eq!(report.findings[0].title, "192.0.2.2:443 could not be checked");
+        assert_eq!(
+            report.findings[0].detail.as_deref(),
+            Some("connect: 192.0.2.2:443: timed out after 5s; clients using this address cannot connect")
+        );
+        assert_eq!(
+            report.findings[2].detail.as_deref(),
+            Some("TLSv1.3: 192.0.2.1:443; TLSv1.2: 192.0.2.3:443")
+        );
+    }
+
+    #[tokio::test]
+    async fn all_ips_fails_when_every_address_fails() {
+        let connector = PerAddressConnector::new().unreachable("192.0.2.1").unreachable("192.0.2.2");
+        let lookup = dns(&["192.0.2.1", "192.0.2.2"], &[]);
+        let target: Target = "example.com".parse().unwrap();
+
+        let err = quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, CheckError::Connect(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "connect: no address reachable (192.0.2.1:443: timed out after 5s; 192.0.2.2:443: timed out after 5s)"
+        );
+
+        let smtp = testkit::serve_bytes(b"220 smtp.example.com ESMTP\r\n");
+        let connector = PerAddressConnector::new().unreachable("192.0.2.1").serving("192.0.2.2", smtp);
+        let lookup = dns(&["192.0.2.1", "192.0.2.2"], &[]);
+
+        let err = quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now())
+            .await
+            .unwrap_err();
+
+        // not all unreachable: the first address's error
+        assert_eq!(err.to_string(), "connect: 192.0.2.1:443: timed out after 5s");
     }
 
     #[tokio::test]
@@ -1118,11 +1392,11 @@ mod tests {
 
         let report = quick_blocking(&target, &options).unwrap();
 
-        assert_eq!(report.connection.unwrap().peer, SocketAddr::from(([127, 0, 0, 1], port)));
-        assert_eq!(report.handshake.unwrap().version.name, "TLSv1.3");
-        assert_eq!(report.findings, []);
-        assert_eq!(report.trust.len(), 1);
-        assert_eq!(report.trust[0].store, TrustStoreKind::Custom);
+        assert_eq!(endpoint(&report).peer, SocketAddr::from(([127, 0, 0, 1], port)));
+        assert_eq!(endpoint(&report).handshake.version.name, "TLSv1.3");
+        assert_eq!(findings(&report), []);
+        assert_eq!(endpoint(&report).trust.len(), 1);
+        assert_eq!(endpoint(&report).trust[0].store, TrustStoreKind::Custom);
     }
 
     #[test]
