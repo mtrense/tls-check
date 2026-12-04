@@ -195,5 +195,6 @@ All tasks run through [`just`](https://github.com/casey/just); CI uses the same 
 | `just lint` | Clippy, warnings as errors |
 | `just deny` | License, advisory, ban and source checks |
 | `just test` | Run tests |
+| `just test-live` | Run only the tests that need live hosts (ignored by default) |
 | `just coverage` | Coverage via tarpaulin, fails below 90 % |
 | `just check` | Format check, lint, deny, test and coverage — run before pushing |

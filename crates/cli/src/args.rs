@@ -1,0 +1,287 @@
+//! Command-line interface definition.
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{ArgAction, Parser, ValueEnum};
+use tls_check_model::Target;
+
+use crate::duration::parse_duration;
+
+// Doc comments on this struct double as `--help` text, so they must not contain markdown.
+/// Inspect the TLS setup of live systems.
+#[allow(clippy::struct_excessive_bools, reason = "independent CLI flags")]
+#[allow(clippy::doc_markdown, reason = "doc comments are rendered as plain --help text")]
+#[derive(Debug, Parser)]
+#[command(name = "tls-check", version, about, max_term_width = 100)]
+pub struct Args {
+    /// Target to check: <hostname>[:<port>], <ip>[:<port>] or [<ipv6>]:<port> (port defaults to 443)
+    #[arg(value_name = "TARGET", value_parser = parse_target)]
+    pub target: Target,
+
+    /// One handshake, one IP (default)
+    #[arg(long, conflicts_with = "full")]
+    pub quick: bool,
+
+    /// Full enumeration of versions, ciphers, groups; all IPs; HSTS; grade
+    #[arg(long)]
+    pub full: bool,
+
+    /// Allow third-party lookups: OCSP, CRL, AIA, CT, CAA, DANE (default)
+    #[arg(long, conflicts_with = "offline")]
+    pub online: bool,
+
+    /// Only contact the target host
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Machine-readable JSON output instead of human-readable text
+    #[arg(long)]
+    pub json: bool,
+
+    /// Check all resolved IPs (implied by --full)
+    #[arg(long)]
+    pub all_ips: bool,
+
+    /// Only use IPv4 addresses
+    #[arg(short = '4', long = "ipv4", conflicts_with = "ipv6")]
+    pub ipv4: bool,
+
+    /// Only use IPv6 addresses
+    #[arg(short = '6', long = "ipv6")]
+    pub ipv6: bool,
+
+    /// Connect to this IP instead of resolving the hostname (hostname is still used for SNI and validation)
+    #[arg(long, value_name = "ADDR", conflicts_with_all = ["all_ips", "ipv4", "ipv6"])]
+    pub ip: Option<IpAddr>,
+
+    /// Send this server name instead of the hostname
+    #[arg(long, value_name = "NAME", conflicts_with = "no_sni")]
+    pub sni: Option<String>,
+
+    /// Do not send SNI (useful to see the default certificate)
+    #[arg(long)]
+    pub no_sni: bool,
+
+    /// Upgrade via STARTTLS (auto-selected for well-known ports)
+    #[arg(long, value_name = "PROTO", conflicts_with = "no_starttls")]
+    pub starttls: Option<StartTls>,
+
+    /// Force direct TLS even on well-known STARTTLS ports
+    #[arg(long)]
+    pub no_starttls: bool,
+
+    /// Comma-separated ALPN protocols to offer (default h2,http/1.1 for HTTPS ports)
+    #[arg(long, value_name = "LIST", value_delimiter = ',', num_args = 1)]
+    pub alpn: Option<Vec<String>>,
+
+    /// Client certificate (chain) for mutual TLS
+    #[arg(long, value_name = "PEM", requires = "client_key")]
+    pub client_cert: Option<PathBuf>,
+
+    /// Private key for --client-cert
+    #[arg(long, value_name = "PEM", requires = "client_cert")]
+    pub client_key: Option<PathBuf>,
+
+    /// Validate against these roots only, instead of the system and Mozilla stores
+    #[arg(long, value_name = "PEM")]
+    pub ca_file: Option<PathBuf>,
+
+    /// Connect/handshake timeout, e.g. 5s, 500ms
+    #[arg(long, value_name = "DUR", default_value = "10s", value_parser = parse_duration)]
+    pub timeout: Duration,
+
+    /// Warn when the certificate expires in fewer than N days (overrides the relative default)
+    #[arg(long, value_name = "N")]
+    pub warn_days: Option<u32>,
+
+    /// Critical when the certificate expires in fewer than N days
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    pub crit_days: u32,
+
+    /// Disable colored output (also honors NO_COLOR and is automatic when not a terminal)
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub no_color: bool,
+}
+
+/// STARTTLS protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StartTls {
+    Smtp,
+    Imap,
+    Pop3,
+    Ftp,
+    Xmpp,
+    Ldap,
+    Postgres,
+}
+
+fn parse_target(s: &str) -> Result<Target, String> {
+    s.parse().map_err(|e: tls_check_model::TargetError| e.to_string())
+}
+
+impl Args {
+    /// Checks that clap cannot express declaratively.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable message describing the invalid combination.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(warn) = self.warn_days
+            && warn <= self.crit_days
+        {
+            return Err(format!(
+                "--warn-days ({warn}) must be greater than --crit-days ({})",
+                self.crit_days
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(std::iter::once("tls-check").chain(args.iter().copied()))
+    }
+
+    fn kind(args: &[&str]) -> ErrorKind {
+        parse(args).unwrap_err().kind()
+    }
+
+    #[test]
+    fn definition_is_consistent() {
+        Args::command().debug_assert();
+    }
+
+    #[test]
+    fn defaults() {
+        let a = parse(&["example.com"]).unwrap();
+        assert_eq!(a.target, "example.com:443".parse().unwrap());
+        assert!(!a.full && !a.quick && !a.offline && !a.json && !a.all_ips && !a.no_color);
+        assert_eq!(a.timeout, Duration::from_secs(10));
+        assert_eq!(a.crit_days, 3);
+        assert_eq!(a.warn_days, None);
+        assert_eq!(a.alpn, None);
+        assert_eq!(a.starttls, None);
+        assert!(a.validate().is_ok());
+    }
+
+    #[test]
+    fn all_options() {
+        let a = parse(&[
+            "--full",
+            "--offline",
+            "--json",
+            "-4",
+            "--sni",
+            "internal.example.com",
+            "--starttls",
+            "smtp",
+            "--alpn",
+            "h2,http/1.1",
+            "--client-cert",
+            "me.pem",
+            "--client-key",
+            "me.key",
+            "--ca-file",
+            "ca.pem",
+            "--timeout",
+            "500ms",
+            "--warn-days",
+            "30",
+            "--crit-days",
+            "7",
+            "--no-color",
+            "[2001:db8::1]:8443",
+        ])
+        .unwrap();
+        assert!(a.full && a.offline && a.json && a.ipv4 && a.no_color);
+        assert_eq!(a.sni.as_deref(), Some("internal.example.com"));
+        assert_eq!(a.starttls, Some(StartTls::Smtp));
+        assert_eq!(a.alpn, Some(vec!["h2".to_owned(), "http/1.1".to_owned()]));
+        assert_eq!(a.client_cert, Some(PathBuf::from("me.pem")));
+        assert_eq!(a.client_key, Some(PathBuf::from("me.key")));
+        assert_eq!(a.ca_file, Some(PathBuf::from("ca.pem")));
+        assert_eq!(a.timeout, Duration::from_millis(500));
+        assert_eq!((a.warn_days, a.crit_days), (Some(30), 7));
+        assert_eq!(a.target.port, 8443);
+        assert!(a.validate().is_ok());
+    }
+
+    #[test]
+    fn remaining_flags() {
+        let a = parse(&["--quick", "--online", "--all-ips", "-6", "--no-sni", "--no-starttls", "x"]).unwrap();
+        assert!(a.quick && a.online && a.all_ips && a.ipv6 && a.no_sni && a.no_starttls);
+        let a = parse(&["--ip", "192.0.2.10", "example.com"]).unwrap();
+        assert_eq!(a.ip, Some("192.0.2.10".parse().unwrap()));
+    }
+
+    #[test]
+    fn every_starttls_protocol() {
+        for (name, proto) in [
+            ("smtp", StartTls::Smtp),
+            ("imap", StartTls::Imap),
+            ("pop3", StartTls::Pop3),
+            ("ftp", StartTls::Ftp),
+            ("xmpp", StartTls::Xmpp),
+            ("ldap", StartTls::Ldap),
+            ("postgres", StartTls::Postgres),
+        ] {
+            assert_eq!(parse(&["--starttls", name, "x"]).unwrap().starttls, Some(proto));
+        }
+        assert_eq!(kind(&["--starttls", "http", "x"]), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn conflicting_options() {
+        for args in [
+            &["--quick", "--full", "x"][..],
+            &["--online", "--offline", "x"],
+            &["-4", "-6", "x"],
+            &["--sni", "a", "--no-sni", "x"],
+            &["--starttls", "smtp", "--no-starttls", "x"],
+            &["--ip", "192.0.2.1", "--all-ips", "x"],
+            &["--ip", "192.0.2.1", "-4", "x"],
+        ] {
+            assert_eq!(kind(args), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn client_cert_and_key_require_each_other() {
+        assert_eq!(kind(&["--client-cert", "a.pem", "x"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(kind(&["--client-key", "a.key", "x"]), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn invalid_values() {
+        assert_eq!(kind(&["foo:bar"]), ErrorKind::ValueValidation);
+        assert_eq!(kind(&["--timeout", "soon", "x"]), ErrorKind::ValueValidation);
+        assert_eq!(kind(&["--timeout", "0s", "x"]), ErrorKind::ValueValidation);
+        assert_eq!(kind(&["--ip", "not-an-ip", "x"]), ErrorKind::ValueValidation);
+        assert_eq!(kind(&["--warn-days", "-1", "x"]), ErrorKind::UnknownArgument);
+        assert_eq!(kind(&["--crit-days", "many", "x"]), ErrorKind::ValueValidation);
+        assert_eq!(kind(&[]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(kind(&["a", "b"]), ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn invalid_target_message_is_clear() {
+        let msg = parse(&["foo:bar"]).unwrap_err().to_string();
+        assert!(msg.contains("invalid port 'bar'"), "{msg}");
+    }
+
+    #[test]
+    fn warn_days_must_exceed_crit_days() {
+        let a = parse(&["--warn-days", "3", "x"]).unwrap();
+        assert_eq!(a.validate().unwrap_err(), "--warn-days (3) must be greater than --crit-days (3)");
+        assert!(parse(&["--warn-days", "4", "x"]).unwrap().validate().is_ok());
+    }
+}

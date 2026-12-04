@@ -1,0 +1,11 @@
+# `cargo tarpaulin` picks this up automatically; `just coverage` adds --workspace --fail-under 90.
+[coverage]
+engine = "Llvm"
+workspace = true
+# Dev-only fixtures are not production code.
+exclude = ["tls-check-testkit"]
+exclude-files = ["crates/testkit/*"]
+# Tests needing live hosts are #[ignore]d and therefore not run here (tarpaulin skips ignored tests by default).
+out = ["Html", "Lcov"]
+output-dir = "target/coverage"
+fail-under = 90

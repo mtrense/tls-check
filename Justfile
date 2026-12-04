@@ -1,0 +1,42 @@
+# List available recipes
+default:
+    @just --list
+
+# Debug build of the whole workspace
+build:
+    cargo build --workspace
+
+# Optimized build of the tls-check binary
+build-release:
+    cargo build --release -p tls-check
+
+# Format all code
+fmt:
+    cargo fmt --all
+
+# Verify formatting without changing files
+fmt-check:
+    cargo fmt --all --check
+
+# Clippy on all targets, warnings are errors
+lint:
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+# License, advisory, ban and source checks
+deny:
+    cargo deny check
+
+# Run all tests (live-network tests are #[ignore]d, see test-live)
+test:
+    cargo test --workspace
+
+# Run only the tests that need live hosts on the internet
+test-live:
+    cargo test --workspace -- --ignored
+
+# Coverage via tarpaulin (config in tarpaulin.toml), fails below 90 %
+coverage:
+    cargo tarpaulin --workspace --fail-under 90
+
+# Everything CI runs, stops at the first failure
+check: fmt-check lint deny test coverage

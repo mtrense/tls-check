@@ -20,7 +20,7 @@ Each milestone ends in a demonstrable state; the "Demo" line describes how to sh
 
 ## Third-party dependencies
 
-`clap` (CLI), `tokio` (async I/O, parallel probing), `rustls` + `tokio-rustls` (handshake), `rustls-native-certs`, `webpki-roots`, `x509-parser` (certificate details), `hickory-resolver` (A/AAAA/CAA/TLSA), `reqwest` with rustls (OCSP/CRL/AIA/HSTS), `serde` + `serde_json`, `owo-colors` (+ `supports-color`), `humantime` (durations), `thiserror`/`anyhow`. Test: `rcgen` (test certificates), `insta` (snapshot tests).
+`clap` (CLI), `tokio` (async I/O, parallel probing), `rustls` + `tokio-rustls` (handshake), `rustls-native-certs`, `webpki-roots`, `x509-parser` (certificate details), `hickory-resolver` (A/AAAA/CAA/TLSA), `reqwest` with rustls (OCSP/CRL/AIA/HSTS), `serde` + `serde_json`, `owo-colors` (+ `supports-color`), `thiserror`/`anyhow`. (`humantime` was dropped in M0: flagged unmaintained by RustSec (RUSTSEC-2026-0542); `--timeout` uses a small own parser.) Test: `rcgen` (test certificates), `insta` (snapshot tests).
 
 ## Workspace layout
 
@@ -73,23 +73,35 @@ graph TD
 
 ## M0 – Project skeleton
 
-- [ ] Workspace: virtual root `Cargo.toml` with `[workspace.package]` (edition 2024, pinned MSRV, license), `[workspace.dependencies]`, `[workspace.lints]` (e.g. `unsafe_code = "forbid"`, clippy pedantic selection); all crates from the layout above created as stubs
-- [ ] `cli`: CLI definition with `clap` covering every option from the README (unimplemented ones return "not yet implemented")
-- [ ] `model`: target parsing: `host`, `host:port`, `[v6]:port`, bare IPv4/IPv6 literals, default port 443
-- [ ] `cli`: exit code handling (0–4), usage errors mapped to 4
-- [ ] `model`: `Report` (connection, handshake, chain, findings), `Finding { id, severity, title, detail }`, `Severity`, `Grade`
-- [ ] `cargo deny` setup: workspace-wide `deny.toml` with license allow-list, advisories (RustSec), banned/duplicate crates, allowed sources (crates.io only)
-- [ ] `cargo tarpaulin` setup: `tarpaulin.toml` (LLVM engine so it works on macOS and Linux), HTML + Lcov reports to `target/coverage/`, `--workspace`, `testkit` excluded from coverage, tests that need live hosts excluded from the coverage run
-- [ ] `Justfile` with the common commands:
-  - [ ] `just build` – `cargo build --workspace`
-  - [ ] `just build-release` – `cargo build --release -p tls-check`
-  - [ ] `just fmt` – `cargo fmt --all` (plus `just fmt-check` for `cargo fmt --all --check`, used by `check` and CI)
-  - [ ] `just lint` – `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-  - [ ] `just deny` – `cargo deny check`
-  - [ ] `just test` – `cargo test --workspace`
-  - [ ] `just coverage` – `cargo tarpaulin --workspace --fail-under 90`
-  - [ ] `just check` – `fmt-check`, `lint`, `deny`, `test`, `coverage` in that order, stopping at the first failure
-- [ ] CI (GitHub Actions) on macOS and Linux calling only `just` recipes (`just check`), installing `just`, `cargo-deny` and `cargo-tarpaulin` via pinned versions; no build logic duplicated in workflow YAML
+- [x] Workspace: virtual root `Cargo.toml` with `[workspace.package]` (edition 2024, pinned MSRV, license), `[workspace.dependencies]`, `[workspace.lints]` (e.g. `unsafe_code = "forbid"`, clippy pedantic selection); all crates from the layout above created as stubs
+- [x] `cli`: CLI definition with `clap` covering every option from the README (unimplemented ones return "not yet implemented")
+- [x] `model`: target parsing: `host`, `host:port`, `[v6]:port`, bare IPv4/IPv6 literals, default port 443
+- [x] `cli`: exit code handling (0–4), usage errors mapped to 4
+- [x] `model`: `Report` (connection, handshake, chain, findings), `Finding { id, severity, title, detail }`, `Severity`, `Grade`
+- [x] `cargo deny` setup: workspace-wide `deny.toml` with license allow-list, advisories (RustSec), banned/duplicate crates, allowed sources (crates.io only)
+- [x] `cargo tarpaulin` setup: `tarpaulin.toml` (LLVM engine so it works on macOS and Linux), HTML + Lcov reports to `target/coverage/`, `--workspace`, `testkit` excluded from coverage, tests that need live hosts excluded from the coverage run
+- [x] `Justfile` with the common commands:
+  - [x] `just build` – `cargo build --workspace`
+  - [x] `just build-release` – `cargo build --release -p tls-check`
+  - [x] `just fmt` – `cargo fmt --all` (plus `just fmt-check` for `cargo fmt --all --check`, used by `check` and CI)
+  - [x] `just lint` – `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  - [x] `just deny` – `cargo deny check`
+  - [x] `just test` – `cargo test --workspace`
+  - [x] `just coverage` – `cargo tarpaulin --workspace --fail-under 90`
+  - [x] `just check` – `fmt-check`, `lint`, `deny`, `test`, `coverage` in that order, stopping at the first failure
+- [x] CI (GitHub Actions) on macOS and Linux calling only `just` recipes (`just check`), installing `just`, `cargo-deny` and `cargo-tarpaulin` via pinned versions; no build logic duplicated in workflow YAML
+
+Notes / deviations:
+
+- Toolchain pinned via `rust-toolchain.toml` (`1.100`, with clippy, rustfmt, llvm-tools); CI installs it through rustup from that file. `rustfmt.toml` sets `max_width = 110`.
+- Clippy: `pedantic` with `must_use_candidate` allowed; additionally `dbg_macro`, `todo`, `unwrap_used`, `print_stdout`, `print_stderr` warn (unwrap/expect/print allowed in tests via `clippy.toml`). `cli::run` writes to injected `Write` handles instead of printing directly.
+- Stub crates have no internal dependencies yet (cargo warns about unused dependencies); the dependency graph above is wired up as crates start using each other. `[workspace.dependencies]` currently lists only `tls-check-model`.
+- Valid invocations print "checking <target> is not yet implemented" and exit 3 (check could not be performed).
+- `--warn-days` must be greater than `--crit-days` (usage error otherwise); `--ip` conflicts with `--all-ips`, `-4`, `-6`.
+- Hostnames: ASCII only, lowercased, trailing dot removed, labels may contain `_`; internationalized names are rejected with a hint to use punycode (see M4).
+- Live-network tests must be `#[ignore]`d; `just test-live` runs them, `just test`/`just coverage` skip them.
+- CI workflow written (actions pinned to commit SHAs, tools pinned: just 1.59.0, cargo-deny 0.22.3, cargo-tarpaulin 0.37.6) but not yet run on GitHub — verify on first push.
+- `deny.toml`: `multiple-versions = "deny"`, `openssl`/`openssl-sys`/`native-tls` banned, crates.io only.
 
 Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `just check` passes locally and in CI.
 
@@ -100,7 +112,10 @@ Demo: `tls-check --help`, `tls-check foo:bar` exits 4 with a clear message; `jus
 - [ ] `net`: rustls handshake with a permissive "capture everything" verifier (validation is done separately in M2 so broken certs are still reported)
 - [ ] `net`: record negotiated version, cipher suite, key exchange group, ALPN, stapled OCSP presence, SCT presence, handshake time
 - [ ] `net`: offer `X25519MLKEM768` first; finding `WARN` when not negotiated
-- [ ] `engine`: quick-run pipeline (resolve → connect → handshake → report)
+- [ ] `engine`: quick-run pipeline (resolve → connect → handshake → report); replace the "not yet implemented" branch in `cli::run` (`crates/cli/src/lib.rs`) with the engine call and map `Report::worst_severity()` via `Exit::from_worst_severity`
+- [ ] Wire the internal crate dependencies (`cli → engine → net/…`) and add them to `[workspace.dependencies]` as they are first used
+- [ ] `cargo deny`: rustls/aws-lc-rs/hickory/tokio likely introduce duplicate crate versions; add targeted `[bans] skip` entries with a reason rather than relaxing `multiple-versions`
+- [ ] `model`: `Handshake` fields are plain strings for now (version, cipher suite, group); switch to registry types once M7 adds them, or keep strings and add IDs
 - [ ] `cli`: human renderer: sectioned output (Connection / Handshake / Certificate / Findings), colors, TTY detection, `NO_COLOR`, `--no-color`
 - [ ] `cli`: map connect/DNS/handshake errors to exit code 3 with readable messages
 
@@ -108,6 +123,7 @@ Demo: `tls-check example.com` shows connection and handshake details; `tls-check
 
 ## M2 – Certificate analysis and trust
 
+- [ ] `model`: `Certificate` is a placeholder (subject, issuer only) — extend with the fields below
 - [ ] `cert`: parse chain with `x509-parser`: subject, SANs, issuer, serial, fingerprints, key type/size, signature algorithm, validity
 - [ ] `cert`: hostname match (incl. wildcards, IP SANs), finding `CRIT` on mismatch
 - [ ] `cert`: expiry rules: expired / not yet valid → `CRIT`; < 3 days → `CRIT`; < ⅓ lifetime → `WARN`; `--warn-days`/`--crit-days` overrides
@@ -122,7 +138,7 @@ Demo: `tls-check expired.badssl.com`, `wrong.host.badssl.com`, `self-signed.bads
 ## M3 – JSON output
 
 - [ ] `cli`: `--json` renderer serializing the full `Report`, findings with stable string IDs (e.g. `cert.expired`, `kx.no_pq`)
-- [ ] `model`: document the JSON schema (versioned field `schema_version`)
+- [ ] `model`: document the JSON schema (versioned field `schema_version`); decide serialization of `Duration` (serde default is `{secs, nanos}`, probably milliseconds is nicer) and of `Host` (currently `{"type": "name"|"ip", "value": …}`)
 - [ ] `cli`: snapshot tests (`insta`) for human and JSON output against local fixtures
 
 Demo: `tls-check --json example.com | jq .findings`.
@@ -135,7 +151,8 @@ Demo: `tls-check --json example.com | jq .findings`.
 - [ ] `engine`: `--all-ips`: check every address, report per-IP results and inconsistencies (different leaf certificate, version, cipher)
 - [ ] `net`: `--alpn <list>`, default `h2,http/1.1` for HTTPS ports, none otherwise
 - [ ] `net`: `--client-cert` / `--client-key` for mTLS; report whether the server requested a client certificate and which CAs it accepts
-- [ ] `net`: `--timeout <dur>` applied to DNS, connect and handshake
+- [ ] `net`: `--timeout <dur>` applied to DNS, connect and handshake (parser in `crates/cli/src/duration.rs` accepts integer `ms`/`s`/`m` only)
+- [ ] `model`: internationalized hostnames: convert U-labels to punycode (e.g. `idna` crate) instead of rejecting them
 
 Demo: `tls-check --all-ips` on a multi-IP host; `tls-check --no-sni <ip>` shows the default certificate; `client.badssl.com` with and without a client certificate.
 
@@ -143,7 +160,7 @@ Demo: `tls-check --all-ips` on a multi-IP host; `tls-check --no-sni <ip>` shows 
 
 - [ ] `net`: STARTTLS abstraction: plaintext pre-handshake dialog returning the upgraded stream
 - [ ] `net`: protocols SMTP (EHLO/STARTTLS), IMAP, POP3 (STLS), FTP (AUTH TLS), XMPP, LDAP (StartTLS extended op), PostgreSQL (SSLRequest)
-- [ ] `engine`: auto-selection by well-known port, `--starttls` / `--no-starttls` override
+- [ ] `engine`: auto-selection by well-known port, `--starttls` / `--no-starttls` override; move the `StartTls` enum from `crates/cli/src/args.rs` to `model` so the engine can use it
 - [ ] `net`: finding when the server does not offer STARTTLS (`CRIT`)
 - [ ] `testkit` fake STARTTLS servers for unit tests; integration tests against containerized servers (e.g. Postfix, Dovecot, PostgreSQL)
 
@@ -179,7 +196,7 @@ Demo: `tls-check --full tls-v1-0.badssl.com:1010`, `rc4.badssl.com`, `3des.badss
 ## M8 – Full mode: assessment and grade
 
 - [ ] `engine`: config-derived risk findings: POODLE, BEAST, SWEET32, FREAK, Logjam, CRIME, insecure renegotiation, no forward secrecy, no TLS 1.3
-- [ ] `engine`: `--full` implies `--all-ips`; per-IP consistency findings
+- [ ] `engine`: `--full` implies `--all-ips` (unless `--ip` pins one address); per-IP consistency findings
 - [ ] `net` (request) + `engine` (finding): HSTS: single `HEAD /` for HTTP targets (ALPN or HTTPS port), parse `max-age`, `includeSubDomains`, `preload`
 - [ ] `engine`: grade calculation as documented in the README, with the reason for the cap shown
 - [ ] `cli`: grade in human and JSON output (full mode only)
@@ -190,7 +207,7 @@ Demo: `tls-check --full example.com` shows a grade with explanation; a legacy fi
 
 - [ ] Static builds: Linux musl x86_64/arm64 (aws-lc-rs cross-compilation verified), macOS arm64/x86_64
 - [ ] GitHub Actions release workflow on tag, checksums attached; build steps via `just` recipes (e.g. `just build-release`, plus a `just dist <target>` recipe for cross targets)
-- [ ] Binary size and startup check; `--version` with commit hash
+- [ ] Binary size and startup check; `--version` with commit hash (release profile already has `lto`, `codegen-units = 1`, `strip`)
 - [ ] README review against actual behavior
 
 Demo: download a release binary on a clean Linux box and run `tls-check --full example.com`.

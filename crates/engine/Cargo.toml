@@ -1,0 +1,13 @@
+[package]
+name = "tls-check-engine"
+description = "Orchestration, cross-cutting findings and grading for tls-check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
