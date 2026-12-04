@@ -442,6 +442,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sha1_signed_leaf_is_critical() {
+        let identity = testkit::sha1_signature(&["example.com"]);
+        let stores = trusting(&identity);
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+
+        let report = quick_with(
+            &dns_v4("192.0.2.1"),
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options(),
+            &stores,
+            now(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(cert(&report, 0).signature_algorithm, "sha1WithRSAEncryption");
+        assert_eq!(cert(&report, 1).public_key.to_string(), "RSA (2048 bit)");
+        assert_eq!(ids(&report), ["cert.weak_signature", "cert.untrusted"]);
+        assert_eq!(report.findings[0].title, "Leaf certificate is signed with SHA-1 (sha1WithRSAEncryption)");
+    }
+
+    #[tokio::test]
     async fn expiry_thresholds_and_clock_are_applied_to_the_leaf() {
         // The intermediate sent along is not judged by the expiry rule.
         let identity = testkit::with_intermediate(&["other.example"]);

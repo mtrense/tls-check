@@ -165,7 +165,7 @@ pub fn mismatched_key(names: &[&str]) -> Identity {
 /// bits, so the certificate carries a fake public key without a private key).
 pub fn small_rsa_key(names: &[&str]) -> Identity {
     let ca = Ca::new();
-    let leaf = leaf_params(names).signed_by(&FakeRsa1024::new(), &ca.intermediate_issuer).unwrap();
+    let leaf = leaf_params(names).signed_by(&FakeRsa::new(1024), &ca.intermediate_issuer).unwrap();
     let other = KeyPair::generate().unwrap();
     Identity {
         chain: vec![leaf.der().clone(), ca.intermediate],
@@ -175,26 +175,93 @@ pub fn small_rsa_key(names: &[&str]) -> Identity {
     }
 }
 
-/// RSA public key with a 1024-bit modulus (no private key).
-struct FakeRsa1024(Vec<u8>);
+/// Leaf for `names` whose signature algorithm is `sha1WithRSAEncryption`, issued by an intermediate with an
+/// RSA key (chain `[leaf, intermediate]`). rcgen cannot sign with SHA-1, so the intermediate carries a fake
+/// 2048-bit RSA key, the leaf is "signed" with dummy bytes and its algorithm identifiers are patched from
+/// SHA-256 to SHA-1: the leaf's signature never verifies (as with real SHA-1 certificates, which webpki
+/// rejects anyway). The leaf's own key is a real ECDSA key, so the handshake signature verifies.
+pub fn sha1_signature(names: &[&str]) -> Identity {
+    let root_key = KeyPair::generate().unwrap();
+    let root_params = ca_params("Test Root");
+    let root = root_params.self_signed(&root_key).unwrap().der().clone();
+    let root_issuer = Issuer::new(root_params, root_key);
+    let intermediate_params = ca_params("Test Intermediate");
+    let intermediate_key = FakeRsa::new(2048);
+    let intermediate = intermediate_params.signed_by(&intermediate_key, &root_issuer).unwrap().der().clone();
+    let intermediate_issuer = Issuer::new(intermediate_params, intermediate_key);
 
-impl FakeRsa1024 {
-    fn new() -> Self {
-        // RSAPublicKey ::= SEQUENCE { modulus INTEGER (129 bytes incl. leading zero), exponent 65537 }
-        let mut der = vec![0x30, 0x81, 0x89, 0x02, 0x81, 0x81, 0x00];
-        der.extend([0xc0; 128]);
+    let key = KeyPair::generate().unwrap();
+    let leaf = leaf_params(names).signed_by(&key, &intermediate_issuer).unwrap();
+    let leaf = sha256_to_sha1_with_rsa(leaf.der());
+    Identity { chain: vec![leaf, intermediate], key: pkcs8(&key), ocsp: None, root: Some(root) }
+}
+
+/// Replaces both `sha256WithRSAEncryption` algorithm identifiers of a certificate (TBS and outer) by
+/// `sha1WithRSAEncryption` (same encoded length, so no length fields change).
+fn sha256_to_sha1_with_rsa(der: &[u8]) -> CertificateDer<'static> {
+    // OID 1.2.840.113549.1.1.11; 1.2.840.113549.1.1.5 differs only in the last byte.
+    const SHA256_WITH_RSA: [u8; 11] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+    let mut der = der.to_vec();
+    let positions: Vec<usize> = der
+        .windows(SHA256_WITH_RSA.len())
+        .enumerate()
+        .filter(|(_, w)| *w == SHA256_WITH_RSA)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(positions.len(), 2, "expected the TBS and the outer signature algorithm");
+    for position in positions {
+        der[position + SHA256_WITH_RSA.len() - 1] = 0x05;
+    }
+    CertificateDer::from(der)
+}
+
+/// RSA public key with a modulus of the given size and no private key; "signs" with dummy bytes.
+struct FakeRsa {
+    der: Vec<u8>,
+    bits: usize,
+}
+
+impl FakeRsa {
+    fn new(bits: usize) -> Self {
+        // RSAPublicKey ::= SEQUENCE { modulus INTEGER (leading zero + bits/8 bytes), exponent 65537 }
+        let modulus_len = bits / 8 + 1;
+        let mut der = vec![0x30];
+        der.extend(der_length(modulus_len + der_length(modulus_len).len() + 1 + 5));
+        der.push(0x02);
+        der.extend(der_length(modulus_len));
+        der.push(0x00);
+        der.extend(std::iter::repeat_n(0xc0, bits / 8));
         der.extend([0x02, 0x03, 0x01, 0x00, 0x01]);
-        Self(der)
+        Self { der, bits }
     }
 }
 
-impl rcgen::PublicKeyData for FakeRsa1024 {
+/// DER length octets for `len` (< 65536).
+fn der_length(len: usize) -> Vec<u8> {
+    match len {
+        0..0x80 => vec![u8::try_from(len).unwrap()],
+        0x80..0x100 => vec![0x81, u8::try_from(len).unwrap()],
+        _ => {
+            let len = u16::try_from(len).unwrap();
+            let [high, low] = len.to_be_bytes();
+            vec![0x82, high, low]
+        }
+    }
+}
+
+impl rcgen::PublicKeyData for FakeRsa {
     fn der_bytes(&self) -> &[u8] {
-        &self.0
+        &self.der
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
         &rcgen::PKCS_RSA_SHA256
+    }
+}
+
+impl rcgen::SigningKey for FakeRsa {
+    fn sign(&self, _: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        Ok(vec![0x5a; self.bits / 8])
     }
 }
 
