@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 rcgen.workspace = true
 rustls.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt"] }
 tokio-rustls.workspace = true
 
 [lints]

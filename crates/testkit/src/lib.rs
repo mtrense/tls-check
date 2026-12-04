@@ -311,6 +311,24 @@ pub fn serve(config: Arc<ServerConfig>) -> (DuplexStream, JoinHandle<std::io::Re
     (client, task)
 }
 
+/// Serves one TLS handshake with `config` on a fresh `127.0.0.1` port from a separate thread (with its
+/// own runtime, so callers need none); returns the port. The connection is closed after the handshake.
+pub fn serve_loopback(config: Arc<ServerConfig>) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            // A failed handshake is the client's verdict to report, not the server's.
+            let _ = tokio_rustls::TlsAcceptor::from(config).accept(tcp).await;
+        });
+    });
+    port
+}
+
 /// A non-TLS server that writes `bytes` and closes the connection; returns the client end.
 pub fn serve_bytes(bytes: &'static [u8]) -> DuplexStream {
     let (client, mut server) = tokio::io::duplex(BUFFER);

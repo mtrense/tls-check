@@ -806,30 +806,12 @@ mod tests {
         assert_eq!(err.to_string(), "cannot start the async runtime: boom");
     }
 
-    /// Serves one TLS handshake of `identity` on a loopback port from a separate thread; returns the port.
-    fn loopback_server(identity: testkit::Identity) -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let config = testkit::server_config(identity, &[&TLS13]);
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            runtime.block_on(async move {
-                listener.set_nonblocking(true).unwrap();
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let (tcp, _) = listener.accept().await.unwrap();
-                let tls = tokio_rustls::TlsAcceptor::from(config).accept(tcp).await.unwrap();
-                drop(tls);
-            });
-        });
-        port
-    }
-
     #[test]
     fn quick_blocking_over_loopback() {
         let identity = testkit::with_intermediate(&["127.0.0.1"]);
         let ca_file =
             testkit::temp_file("loopback-ca.pem", testkit::pem(identity.root.as_ref().unwrap()).as_bytes());
-        let port = loopback_server(identity);
+        let port = testkit::serve_loopback(testkit::server_config(identity, &[&TLS13]));
         let target: Target = format!("127.0.0.1:{port}").parse().unwrap();
         let options = Options { ca_file: Some(ca_file), ..options() };
 

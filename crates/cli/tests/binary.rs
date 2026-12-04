@@ -2,6 +2,9 @@
 
 use std::process::{Command, Output};
 
+use tls_check_testkit as testkit;
+use tls_check_testkit::{NamedGroup, TLS13};
+
 fn tls_check(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tls-check")).args(args).output().expect("run tls-check binary")
 }
@@ -39,12 +42,69 @@ fn unimplemented_option_exits_3() {
     assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "error: --full is not yet implemented");
 }
 
+/// Runs a quick check of a loopback server serving `config`, trusting `root` via `--ca-file`.
+fn check_loopback(config: std::sync::Arc<rustls::ServerConfig>, root: &[u8], name: &str) -> Output {
+    let ca_file = testkit::temp_file(name, testkit::pem(root).as_bytes());
+    let port = testkit::serve_loopback(config);
+    let target = format!("127.0.0.1:{port}");
+    tls_check(&["--no-color", "--ca-file", ca_file.to_str().expect("UTF-8 temp path"), &target])
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn clean_server_exits_0() {
+    let identity = testkit::with_intermediate(&["127.0.0.1"]);
+    let root = identity.root.clone().unwrap();
+
+    let out = check_loopback(testkit::server_config(identity, &[&TLS13]), &root, "clean.pem");
+
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stdout(&out).ends_with("Findings\n  No findings\n"), "{}", stdout(&out));
+}
+
+#[test]
+fn info_findings_only_exit_0() {
+    let pki = testkit::Pki::new(&["127.0.0.1"]);
+    let identity = pki.identity(&[&pki.leaf, &pki.intermediate, &pki.root]);
+
+    let out = check_loopback(testkit::server_config(identity, &[&TLS13]), &pki.root, "info.pem");
+
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stdout(&out).contains("INFO  Root certificate #2 is sent (cert.root_sent)"), "{}", stdout(&out));
+}
+
+#[test]
+fn warn_finding_exits_1() {
+    let identity = testkit::with_intermediate(&["127.0.0.1"]);
+    let root = identity.root.clone().unwrap();
+    let config = testkit::server_config_with_groups(identity, &[&TLS13], &[NamedGroup::X25519]);
+
+    let out = check_loopback(config, &root, "warn.pem");
+
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stdout(&out).contains("WARN  No post-quantum key exchange (kx.no_pq)"), "{}", stdout(&out));
+}
+
+#[test]
+fn crit_finding_exits_2() {
+    let identity = testkit::expired(&["127.0.0.1"]);
+    let root = identity.root.clone().unwrap();
+
+    let out = check_loopback(testkit::server_config(identity, &[&TLS13]), &root, "crit.pem");
+
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stdout(&out).contains("(cert.expired)"), "{}", stdout(&out));
+}
+
 #[test]
 #[ignore = "needs internet access"]
 fn live_quick_check() {
     let out = tls_check(&["example.com"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(matches!(out.status.code(), Some(0..=2)), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(stdout.starts_with("Target     example.com:443\n"), "{stdout}");
-    assert!(stdout.contains("\nVersion    TLSv1."), "{stdout}");
+    assert!(stdout.starts_with("Connection\n  Target       example.com:443\n"), "{stdout}");
+    assert!(stdout.contains("\n  Version      TLSv1."), "{stdout}");
 }
