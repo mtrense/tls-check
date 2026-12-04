@@ -3,18 +3,20 @@
 //! Certificate validation happens separately (`tls-check-cert`), so expired, self-signed or mismatched
 //! certificates still complete the handshake and can be reported.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+pub use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tls_check_model::Host;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -69,12 +71,69 @@ impl From<io::Error> for HandshakeError {
     }
 }
 
+/// Parameters negotiated in a completed handshake.
+///
+/// Values are kept as wire types (IANA code points) so unknown values survive; the `*_name` methods give
+/// display names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Negotiated {
+    pub version: ProtocolVersion,
+    pub cipher_suite: CipherSuite,
+    /// Key exchange group; `None` for TLS 1.2 RSA key exchange.
+    pub group: Option<NamedGroup>,
+    /// Protocol agreed via ALPN; `None` if none was offered or accepted.
+    pub alpn: Option<Vec<u8>>,
+    /// Stapled OCSP response (raw DER, not parsed or validated); `None` if the server stapled nothing.
+    pub ocsp_response: Option<Vec<u8>>,
+    /// From sending the `ClientHello` to receiving the server's `Finished`.
+    pub handshake_time: Duration,
+}
+
+impl Negotiated {
+    /// E.g. `TLSv1.3`; unknown versions as hex code point.
+    pub fn version_name(&self) -> String {
+        self.version.as_str().map_or_else(|| hex(&self.version.to_array()), |name| name.replace('_', "."))
+    }
+
+    /// IANA name, e.g. `TLS_AES_128_GCM_SHA256`; unknown suites as hex code point.
+    pub fn cipher_suite_name(&self) -> String {
+        match self.cipher_suite.as_str() {
+            // rustls prefixes TLS 1.3 suites with `TLS13_`; IANA does not.
+            Some(name) => {
+                name.strip_prefix("TLS13_").map_or_else(|| name.to_owned(), |rest| format!("TLS_{rest}"))
+            }
+            None => hex(&self.cipher_suite.to_array()),
+        }
+    }
+
+    /// E.g. `X25519MLKEM768`, `secp256r1`; unknown groups as hex code point.
+    pub fn group_name(&self) -> Option<String> {
+        self.group.map(|group| group.as_str().map_or_else(|| hex(&group.to_array()), str::to_owned))
+    }
+
+    /// ALPN protocol ID as text if printable ASCII, otherwise hex.
+    pub fn alpn_name(&self) -> Option<String> {
+        self.alpn.as_deref().map(|id| match std::str::from_utf8(id) {
+            Ok(text) if text.bytes().all(|b| b.is_ascii_graphic()) => text.to_owned(),
+            _ => hex(id),
+        })
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::from("0x"), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
 /// A completed handshake.
 pub struct Handshaken<S> {
     pub stream: TlsStream<S>,
     /// Certificates as sent by the server, leaf first; not validated.
     pub chain: Vec<CertificateDer<'static>>,
     pub signature: SignatureCheck,
+    pub negotiated: Negotiated,
 }
 
 impl<S> fmt::Debug for Handshaken<S> {
@@ -82,6 +141,7 @@ impl<S> fmt::Debug for Handshaken<S> {
         f.debug_struct("Handshaken")
             .field("chain_len", &self.chain.len())
             .field("signature", &self.signature)
+            .field("negotiated", &self.negotiated)
             .finish_non_exhaustive()
     }
 }
@@ -114,11 +174,26 @@ where
     // Every check is a fresh, independent handshake.
     config.resumption = Resumption::disabled();
 
+    let start = Instant::now();
     let connect = TlsConnector::from(Arc::new(config)).connect(server_name, stream);
     let stream =
         tokio::time::timeout(timeout, connect).await.map_err(|_| HandshakeError::Timeout(timeout))??;
-    let chain = stream.get_ref().1.peer_certificates().map_or_default(<[_]>::to_vec);
-    Ok(Handshaken { stream, chain, signature: verifier.signature() })
+    let handshake_time = start.elapsed();
+
+    let conn = stream.get_ref().1;
+    let (Some(version), Some(suite)) = (conn.protocol_version(), conn.negotiated_cipher_suite()) else {
+        return Err(HandshakeError::Tls(rustls::Error::HandshakeNotComplete));
+    };
+    let negotiated = Negotiated {
+        version,
+        cipher_suite: suite.suite(),
+        group: conn.negotiated_key_exchange_group().map(SupportedKxGroup::name),
+        alpn: conn.alpn_protocol().map(<[u8]>::to_vec),
+        ocsp_response: verifier.ocsp_response(),
+        handshake_time,
+    };
+    let chain = conn.peer_certificates().map_or_default(<[_]>::to_vec);
+    Ok(Handshaken { stream, chain, signature: verifier.signature(), negotiated })
 }
 
 /// Accepts every certificate and records (instead of enforcing) the handshake signature check.
@@ -126,6 +201,7 @@ where
 struct CaptureVerifier {
     algorithms: WebPkiSupportedAlgorithms,
     signature: Mutex<SignatureCheck>,
+    ocsp_response: Mutex<Option<Vec<u8>>>,
 }
 
 impl CaptureVerifier {
@@ -133,7 +209,12 @@ impl CaptureVerifier {
         CaptureVerifier {
             algorithms: provider.signature_verification_algorithms,
             signature: Mutex::new(SignatureCheck::NotPresent),
+            ocsp_response: Mutex::new(None),
         }
+    }
+
+    fn ocsp_response(&self) -> Option<Vec<u8>> {
+        self.ocsp_response.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn signature(&self) -> SignatureCheck {
@@ -156,9 +237,12 @@ impl ServerCertVerifier for CaptureVerifier {
         _end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
+        ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        if !ocsp_response.is_empty() {
+            *self.ocsp_response.lock().unwrap_or_else(PoisonError::into_inner) = Some(ocsp_response.to_vec());
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -254,6 +338,83 @@ mod tests {
                 run(testkit::mismatched_key(&["example.com"]), versions, &name("example.com")).await;
             assert!(matches!(done.signature, SignatureCheck::Failed(_)), "{:?}", done.signature);
         }
+    }
+
+    #[tokio::test]
+    async fn records_tls13_parameters() {
+        let (done, _) = run(testkit::self_signed(&["example.com"]), &[&TLS13], &name("example.com")).await;
+        let n = &done.negotiated;
+        assert_eq!(n.version, ProtocolVersion::TLSv1_3);
+        assert_eq!(n.version_name(), "TLSv1.3");
+        assert!(
+            n.cipher_suite_name().starts_with("TLS_AES_")
+                || n.cipher_suite_name().starts_with("TLS_CHACHA20_")
+        );
+        assert_eq!(n.group_name().as_deref(), Some("X25519MLKEM768"));
+        assert_eq!(n.alpn, None);
+        assert_eq!(n.alpn_name(), None);
+        assert_eq!(n.ocsp_response, None);
+    }
+
+    #[tokio::test]
+    async fn records_tls12_parameters() {
+        let (done, _) = run(testkit::self_signed(&["example.com"]), &[&TLS12], &name("example.com")).await;
+        let n = &done.negotiated;
+        assert_eq!(n.version_name(), "TLSv1.2");
+        assert!(n.cipher_suite_name().starts_with("TLS_ECDHE_ECDSA_WITH_"), "{}", n.cipher_suite_name());
+        // Hybrid post-quantum groups are TLS 1.3 only.
+        let group = n.group_name().unwrap();
+        assert!(!group.contains("MLKEM"), "{group}");
+    }
+
+    #[tokio::test]
+    async fn records_stapled_ocsp_response() {
+        for versions in [&[&TLS13], &[&TLS12]] {
+            let mut identity = testkit::self_signed(&["example.com"]);
+            identity.ocsp = Some(b"fake ocsp response".to_vec());
+            let (done, _) = run(identity, versions, &name("example.com")).await;
+            assert_eq!(done.negotiated.ocsp_response.as_deref(), Some(&b"fake ocsp response"[..]));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn measures_handshake_time() {
+        let config = testkit::server_config(testkit::self_signed(&["example.com"]), &[&TLS13]);
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio_rustls::TlsAcceptor::from(config).accept(server).await
+        });
+        let done = handshake(client, &name("example.com"), TIMEOUT).await.unwrap();
+        let time = done.negotiated.handshake_time;
+        assert!(time >= Duration::from_millis(300) && time < Duration::from_millis(400), "{time:?}");
+    }
+
+    #[test]
+    fn names_of_unusual_values() {
+        let negotiated = Negotiated {
+            version: ProtocolVersion::Unknown(0x7f1c),
+            cipher_suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            group: None,
+            alpn: Some(b"h2".to_vec()),
+            ocsp_response: None,
+            handshake_time: Duration::ZERO,
+        };
+        assert_eq!(negotiated.version_name(), "0x7f1c");
+        assert_eq!(negotiated.cipher_suite_name(), "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256");
+        assert_eq!(negotiated.group_name(), None);
+        assert_eq!(negotiated.alpn_name().as_deref(), Some("h2"));
+        let unknown = Negotiated {
+            version: ProtocolVersion::TLSv1_0,
+            cipher_suite: CipherSuite::Unknown(0xabcd),
+            group: Some(NamedGroup::Unknown(0x1234)),
+            alpn: Some(vec![0xff, b'x']),
+            ..negotiated
+        };
+        assert_eq!(unknown.version_name(), "TLSv1.0");
+        assert_eq!(unknown.cipher_suite_name(), "0xabcd");
+        assert_eq!(unknown.group_name().as_deref(), Some("0x1234"));
+        assert_eq!(unknown.alpn_name().as_deref(), Some("0xff78"));
     }
 
     #[tokio::test]

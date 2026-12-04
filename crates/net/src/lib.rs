@@ -6,4 +6,7 @@ pub mod tls;
 
 pub use dns::{DnsError, Family, Lookup, LookupError, PartialFailure, Resolution, SystemResolver, resolve};
 pub use tcp::{AttemptError, ConnectError, Connected, FailedAttempt, connect};
-pub use tls::{HandshakeError, Handshaken, SignatureCheck, handshake};
+pub use tls::{
+    CipherSuite, HandshakeError, Handshaken, NamedGroup, Negotiated, ProtocolVersion, SignatureCheck,
+    handshake,
+};

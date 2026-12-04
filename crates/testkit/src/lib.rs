@@ -25,6 +25,8 @@ const BUFFER: usize = 64 * 1024;
 pub struct Identity {
     pub chain: Vec<CertificateDer<'static>>,
     pub key: PrivateKeyDer<'static>,
+    /// OCSP response stapled by the server (any bytes; the client does not parse it).
+    pub ocsp: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for Identity {
@@ -52,7 +54,7 @@ fn ca_params(name: &str) -> CertificateParams {
 pub fn self_signed(names: &[&str]) -> Identity {
     let key = KeyPair::generate().unwrap();
     let cert = leaf_params(names).self_signed(&key).unwrap();
-    Identity { chain: vec![cert.der().clone()], key: pkcs8(&key) }
+    Identity { chain: vec![cert.der().clone()], key: pkcs8(&key), ocsp: None }
 }
 
 /// Self-signed leaf for `names` that expired on 2001-01-01.
@@ -62,7 +64,7 @@ pub fn expired(names: &[&str]) -> Identity {
     params.not_before = rcgen::date_time_ymd(2000, 1, 1);
     params.not_after = rcgen::date_time_ymd(2001, 1, 1);
     let cert = params.self_signed(&key).unwrap();
-    Identity { chain: vec![cert.der().clone()], key: pkcs8(&key) }
+    Identity { chain: vec![cert.der().clone()], key: pkcs8(&key), ocsp: None }
 }
 
 /// Leaf for `names` issued by an intermediate issued by a root; the chain is `[leaf, intermediate]`.
@@ -75,14 +77,18 @@ pub fn with_intermediate(names: &[&str]) -> Identity {
     let intermediate_issuer = Issuer::new(intermediate_params, intermediate_key);
     let leaf_key = KeyPair::generate().unwrap();
     let leaf = leaf_params(names).signed_by(&leaf_key, &intermediate_issuer).unwrap();
-    Identity { chain: vec![leaf.der().clone(), intermediate.der().clone()], key: pkcs8(&leaf_key) }
+    Identity {
+        chain: vec![leaf.der().clone(), intermediate.der().clone()],
+        key: pkcs8(&leaf_key),
+        ocsp: None,
+    }
 }
 
 /// Self-signed leaf for `names`, but the server signs the handshake with an unrelated key.
 pub fn mismatched_key(names: &[&str]) -> Identity {
     let Identity { chain, .. } = self_signed(names);
     let other = KeyPair::generate().unwrap();
-    Identity { chain, key: pkcs8(&other) }
+    Identity { chain, key: pkcs8(&other), ocsp: None }
 }
 
 /// Serves `identity` without checking that key and certificate belong together.
@@ -102,7 +108,8 @@ pub fn server_config(
 ) -> Arc<ServerConfig> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let signing_key = provider.key_provider.load_private_key(identity.key).unwrap();
-    let certified = CertifiedKey::new(identity.chain, signing_key);
+    let mut certified = CertifiedKey::new(identity.chain, signing_key);
+    certified.ocsp = identity.ocsp;
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .unwrap()
