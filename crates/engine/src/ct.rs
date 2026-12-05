@@ -311,6 +311,7 @@ mod tests {
             aia_fetched: Vec::new(),
             revocation: Revocation::default(),
             ct: Ct { scts, ..Ct::default() },
+            dane: None,
             findings: Vec::new(),
         }));
         report

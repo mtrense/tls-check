@@ -7,12 +7,13 @@
 //! Currently: querying OCSP responders, see [`OcspClient`], downloading CRLs, see [`CrlClient`],
 //! downloading missing issuer certificates (AIA), see [`AiaClient`], the CT log list, see
 //! [`LogListClient`], and CAA records, see [`relevant_records`], with CCADB's CAA identifiers, see
-//! [`CaaIdentifiersClient`]. The other lookups follow in later milestones (see `PLAN.md`).
+//! [`CaaIdentifiersClient`], and the TLSA records of DANE, see [`tlsa_name`] and [`TlsaLookup`].
 
 mod aia;
 mod caa;
 mod crl;
 mod ct;
+mod dane;
 mod ocsp;
 
 pub use aia::{AiaClient, MAX_ISSUER};
@@ -22,5 +23,6 @@ pub use caa::{
 };
 pub use crl::{CrlClient, MAX_CRL};
 pub use ct::{LOG_LIST_URL, ListedLog, LogList, LogListClient, LogListError, MAX_LOG_LIST};
+pub use dane::tlsa_name;
 pub use ocsp::OcspClient;
-pub use tls_check_net::{CaaLookup, Dns, HttpError, ThirdParty};
+pub use tls_check_net::{CaaLookup, Dns, HttpError, ThirdParty, TlsaAnswer, TlsaLookup};

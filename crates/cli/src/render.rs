@@ -9,8 +9,8 @@ use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
 use tls_check_model::{
-    Caa, ChainEntry, CheckedEndpoint, Ct, Endpoint, ErrorReport, Finding, Report, Revocation,
-    RevocationStatus, SctSource, Severity, Target,
+    Caa, ChainEntry, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, ErrorReport, Finding, Report,
+    Revocation, RevocationStatus, SctSource, Severity, Target, TlsaRecord,
 };
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
@@ -76,6 +76,14 @@ pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::R
         writeln!(out)?;
         p.heading(out, "CAA")?;
         for (label, value) in caa_rows(caa) {
+            row(out, label, value)?;
+        }
+    }
+
+    if let Some(dane) = &report.dane {
+        writeln!(out)?;
+        p.heading(out, "DANE")?;
+        for (label, value) in dane_rows(dane) {
             row(out, label, value)?;
         }
     }
@@ -172,7 +180,54 @@ fn endpoint_sections(
     for (i, line) in ct_lines(&endpoint.ct).iter().enumerate() {
         row(out, if i == 0 { "CT" } else { "" }, line)?;
     }
+    if let Some(dane) = &endpoint.dane {
+        row(out, "DANE", dane_match(dane))?;
+    }
     Ok(())
+}
+
+/// Rows of the DANE section: the name looked up, the DNSSEC status, one row per TLSA record (long data
+/// shortened), `none (DANE does not apply)` or why not looked up without records, then the detail.
+fn dane_rows(dane: &Dane) -> Vec<(&'static str, String)> {
+    let mut rows = vec![("Name", dane.name.clone())];
+    if let Some(dnssec) = dane.dnssec {
+        rows.push(("DNSSEC", dnssec.to_string()));
+    }
+    if dane.records.is_empty() {
+        let value = dane.detail.clone().unwrap_or_else(|| "none (DANE does not apply)".to_owned());
+        rows.push(("Records", value));
+        return rows;
+    }
+    for (i, record) in dane.records.iter().enumerate() {
+        rows.push((if i == 0 { "Records" } else { "" }, tlsa_record(record)));
+    }
+    if let Some(detail) = &dane.detail {
+        rows.push(("", detail.clone()));
+    }
+    rows
+}
+
+/// A TLSA record in presentation format, data longer than a SHA-256 digest shortened to its first 16 bytes.
+fn tlsa_record(record: &TlsaRecord) -> String {
+    if record.data.len() <= 64 {
+        return record.to_string();
+    }
+    let short = record.data.get(..32).unwrap_or(&record.data);
+    format!(
+        "{} {} {} {short}… ({} bytes)",
+        record.usage,
+        record.selector,
+        record.matching_type,
+        record.data.len() / 2
+    )
+}
+
+/// `matched (3 1 1 …)`, `no matching record`.
+fn dane_match(dane: &DaneMatch) -> String {
+    match &dane.record {
+        Some(record) if dane.matched => format!("matched ({})", tlsa_record(record)),
+        _ => "no matching record".to_owned(),
+    }
 }
 
 /// `0`, `3 (2 embedded, 1 stapled OCSP response)`.
@@ -340,8 +395,9 @@ mod tests {
     use time::OffsetDateTime;
     use tls_check_model::{
         AltName, CaaIssuer, CaaRecord, Certificate, ClientAuthRequest, CodePoint, CtLog, CtLogState,
-        ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate, FindingId, Fingerprints, Handshake,
-        PublicKey, RevocationSource, Sct, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
+        DnssecStatus, ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate, FindingId, Fingerprints,
+        Handshake, PublicKey, RevocationSource, Sct, TlsaRecord, TrustResult, TrustStoreKind,
+        UnparseableCertificate, Validity,
     };
     use tls_check_net::DnsError;
 
@@ -421,6 +477,7 @@ mod tests {
                 ..Revocation::default()
             },
             ct: Ct::default(),
+            dane: None,
             chain,
             findings,
         })
@@ -483,6 +540,15 @@ mod tests {
             issuers: vec![caa_issuer(Some(true), false, &["ca.example.test"])],
             detail: None,
         });
+        let record = tlsa(3, 1, &"0a".repeat(32));
+        report.dane = Some(Dane {
+            name: "_443._tcp.example.com".into(),
+            dnssec: Some(DnssecStatus::Secure),
+            records: vec![record.clone()],
+            detail: None,
+        });
+        let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { unreachable!() };
+        endpoint.dane = Some(DaneMatch { matched: true, record: Some(record) });
         report
     }
 
@@ -530,6 +596,11 @@ mod tests {
                 .with_detail("TLSv1.2: 192.0.2.1:443; TLSv1.3: 192.0.2.2:443"),
         ];
         report.caa = Some(Caa { name: "example.com".into(), ..Caa::default() });
+        report.dane = Some(Dane {
+            name: "_443._tcp.example.com".into(),
+            dnssec: Some(DnssecStatus::Insecure),
+            ..Dane::default()
+        });
         report
     }
 
@@ -748,6 +819,55 @@ mod tests {
                 "|issuer not checked (CAA identifiers: HTTP status 503)",
             ]
         );
+    }
+
+    fn tlsa(usage: u8, matching_type: u8, data: &str) -> TlsaRecord {
+        TlsaRecord { usage, selector: 1, matching_type, data: data.into() }
+    }
+
+    #[test]
+    fn dane_rows_name_dnssec_and_records() {
+        let name = || "_443._tcp.example.com".to_owned();
+        let offline =
+            Dane { name: name(), detail: Some("not looked up (--offline)".into()), ..Dane::default() };
+        assert_eq!(
+            dane_rows(&offline),
+            [("Name", name()), ("Records", "not looked up (--offline)".to_owned())]
+        );
+        let none = Dane { name: name(), dnssec: Some(DnssecStatus::Insecure), ..Dane::default() };
+        assert_eq!(
+            dane_rows(&none),
+            [
+                ("Name", name()),
+                ("DNSSEC", "insecure".to_owned()),
+                ("Records", "none (DANE does not apply)".to_owned())
+            ]
+        );
+        let long = "ab".repeat(64);
+        let found = Dane {
+            name: name(),
+            dnssec: Some(DnssecStatus::Secure),
+            records: vec![tlsa(3, 1, &"01".repeat(32)), tlsa(2, 2, &long)],
+            detail: Some("no usable records".into()),
+        };
+        let rows: Vec<_> = dane_rows(&found).into_iter().map(|(l, v)| format!("{l}|{v}")).collect();
+        assert_eq!(
+            rows,
+            [
+                "Name|_443._tcp.example.com".to_owned(),
+                "DNSSEC|secure".to_owned(),
+                format!("Records|3 1 1 {}", "01".repeat(32)),
+                format!("|2 1 2 {}… (64 bytes)", "ab".repeat(16)),
+                "|no usable records".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn dane_match_line() {
+        let record = tlsa(3, 1, "ab01");
+        assert_eq!(dane_match(&DaneMatch { matched: true, record: Some(record) }), "matched (3 1 1 ab01)");
+        assert_eq!(dane_match(&DaneMatch { matched: false, record: None }), "no matching record");
     }
 
     #[test]

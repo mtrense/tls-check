@@ -6,10 +6,12 @@
 //! structure of the chain as sent, see [`check_structure`], the validity of the other certificates sent, see
 //! [`check_chain_validity`], and trust validation against the system store, the Mozilla roots or
 //! `--ca-file`, see [`check_trust`], the evaluation of OCSP responses, see [`evaluate_ocsp`], and completing
-//! the chain via AIA, see [`missing_issuer`] and [`check_trust_completed`].
+//! the chain via AIA, see [`missing_issuer`] and [`check_trust_completed`], and matching it against DANE TLSA
+//! records, see [`tlsa_matches`].
 
 mod aia;
 mod crl;
+mod dane;
 mod expiry;
 mod hostname;
 mod ocsp;
@@ -21,6 +23,7 @@ mod trust;
 
 pub use aia::{AiaError, MissingIssuer, ca_issuers, missing_issuer};
 pub use crl::{CrlError, CrlStatus, crl_distribution_points, evaluate_crl};
+pub use dane::{tlsa_matches, tlsa_usable};
 pub use expiry::{ExpiryThresholds, check_chain_validity, check_expiry};
 pub use hostname::check_hostname;
 pub use ocsp::{

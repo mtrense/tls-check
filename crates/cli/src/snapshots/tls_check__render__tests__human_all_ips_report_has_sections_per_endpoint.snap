@@ -67,6 +67,11 @@ Findings 192.0.2.2:443
 CAA
   Records      none (any CA may issue)
 
+DANE
+  Name         _443._tcp.example.com
+  DNSSEC       insecure
+  Records      none (DANE does not apply)
+
 Findings
   WARN  [2001:db8::1]:443 could not be checked (ip.failed)
         connect: [2001:db8::1]:443: timed out after 10s; clients using this address cannot connect

@@ -322,6 +322,17 @@
           "$ref": "#/$defs/Ct",
           "description": "Certificate Transparency: the SCTs delivered with the leaf certificate."
         },
+        "dane": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DaneMatch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the chain matches the target's TLSA records (DANE); `None` if not evaluated (no usable TLSA\nrecords, DNSSEC bogus, not looked up)."
+        },
         "findings": {
           "description": "Findings about this endpoint's handshake and certificate chain.",
           "items": {
@@ -464,6 +475,94 @@
         "rejected"
       ],
       "type": "string"
+    },
+    "Dane": {
+      "description": "DANE (RFC 6698, RFC 7671): the TLSA records of the target's service, looked up online with DNSSEC\nvalidated locally; each checked endpoint's chain is matched against them (`CheckedEndpoint::dane`).",
+      "properties": {
+        "detail": {
+          "description": "Why the records were not looked up or not used (e.g. \"not looked up (--offline)\"); `None` otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dnssec": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DnssecStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "DNSSEC status of the answer; `None` if not looked up (see `detail`)."
+        },
+        "name": {
+          "description": "The name looked up: `_<port>._tcp.<host>`.",
+          "type": "string"
+        },
+        "records": {
+          "description": "The TLSA records (empty if there are none; DANE does not apply then).",
+          "items": {
+            "$ref": "#/$defs/TlsaRecord"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "records"
+      ],
+      "type": "object"
+    },
+    "DaneMatch": {
+      "description": "Result of matching an endpoint's chain against the usable TLSA records.",
+      "properties": {
+        "matched": {
+          "description": "A usable record matches the chain (DANE clients accept it).",
+          "type": "boolean"
+        },
+        "record": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsaRecord"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The first matching record; `None` if none matches."
+        }
+      },
+      "required": [
+        "matched"
+      ],
+      "type": "object"
+    },
+    "DnssecStatus": {
+      "description": "DNSSEC validation result of a DNS answer (RFC 4035 §4.3).",
+      "oneOf": [
+        {
+          "const": "secure",
+          "description": "Validated from the root trust anchor.",
+          "type": "string"
+        },
+        {
+          "const": "insecure",
+          "description": "Provably unsigned (the zone or an ancestor is not signed).",
+          "type": "string"
+        },
+        {
+          "const": "bogus",
+          "description": "Signed, but validation failed; validating resolvers answer SERVFAIL.",
+          "type": "string"
+        },
+        {
+          "const": "indeterminate",
+          "description": "Could not be determined (e.g. the resolver strips DNSSEC records).",
+          "type": "string"
+        }
+      ]
     },
     "Endpoint": {
       "description": "One address of the target that was checked: either the full result of the handshake with it, or why\nthe check of that address failed.\n\nJSON: the result's fields plus `\"status\": \"checked\"`, or `{\"status\": \"failed\", \"peer\", \"error\"}`.",
@@ -794,6 +893,26 @@
         {
           "const": "caa.identifiers_failed",
           "description": "`INFO`: CCADB's list of CAA identifiers could not be downloaded, so the issuers were not judged against\n the CAA records (online only)."
+        },
+        {
+          "const": "dane.mismatch",
+          "description": "`CRIT` (`WARN` if the TLSA records are not DNSSEC-secure): no usable TLSA record of the target's\n service matches the endpoint's certificate chain; DANE clients (e.g. mail servers delivering via SMTP)\n refuse the connection (online only)."
+        },
+        {
+          "const": "dane.insecure",
+          "description": "`WARN`: the target's service has TLSA records, but they are not DNSSEC-secure (unsigned zone or the\n validation status could not be determined), so DANE clients ignore them (online only)."
+        },
+        {
+          "const": "dane.bogus",
+          "description": "`CRIT`: DNSSEC validation of the TLSA query failed (bogus); validating resolvers answer SERVFAIL, so\n DANE clients cannot connect (online only)."
+        },
+        {
+          "const": "dane.unusable",
+          "description": "`INFO`: the target's service has TLSA records, but none DANE clients can use (unknown usage, selector\n or matching type, or malformed data), so DANE does not apply (online only)."
+        },
+        {
+          "const": "dane.lookup_failed",
+          "description": "`INFO`: the TLSA records could not be looked up (DNS failure or timeout) (online only)."
         }
       ],
       "type": "string"
@@ -1156,6 +1275,43 @@
       ],
       "type": "object"
     },
+    "TlsaRecord": {
+      "description": "A TLSA record (RFC 6698 §2.1).",
+      "properties": {
+        "data": {
+          "description": "Certificate association data, lowercase hex.",
+          "type": "string"
+        },
+        "matching_type": {
+          "description": "Matching type: 0 exact, 1 SHA-256, 2 SHA-512.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "selector": {
+          "description": "Selector: 0 full certificate, 1 subject public key info.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "usage": {
+          "description": "Certificate usage: 0 PKIX-TA, 1 PKIX-EE, 2 DANE-TA, 3 DANE-EE.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "usage",
+        "selector",
+        "matching_type",
+        "data"
+      ],
+      "type": "object"
+    },
     "TrustResult": {
       "description": "Outcome of validating the presented chain against one trust store.",
       "properties": {
@@ -1263,6 +1419,17 @@
         }
       ],
       "description": "The target's CAA records and whether they permit the issuers of the checked certificates; `None` for\nIP targets."
+    },
+    "dane": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Dane"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The TLSA records of the target's service (DANE); `None` for IP targets."
     },
     "endpoints": {
       "description": "Checked addresses: the first reachable one, or every address with `--all-ips` (in `addresses` order);\nfailed if the check of that address failed (`--all-ips`) or it does not offer STARTTLS.",

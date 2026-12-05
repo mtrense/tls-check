@@ -530,6 +530,9 @@ pub struct CheckedEndpoint {
     pub revocation: Revocation,
     /// Certificate Transparency: the SCTs delivered with the leaf certificate.
     pub ct: Ct,
+    /// Whether the chain matches the target's TLSA records (DANE); `None` if not evaluated (no usable TLSA
+    /// records, DNSSEC bogus, not looked up).
+    pub dane: Option<DaneMatch>,
     /// Findings about this endpoint's handshake and certificate chain.
     pub findings: Vec<Finding>,
 }
@@ -564,6 +567,8 @@ pub struct Report {
     /// The target's CAA records and whether they permit the issuers of the checked certificates; `None` for
     /// IP targets.
     pub caa: Option<Caa>,
+    /// The TLSA records of the target's service (DANE); `None` for IP targets.
+    pub dane: Option<Dane>,
 }
 
 /// CAA (RFC 8659): which certificate authorities the target's DNS permits to issue certificates for it,
@@ -621,6 +626,74 @@ pub struct CaaIssuer {
     pub permitted_by: Option<String>,
 }
 
+/// DANE (RFC 6698, RFC 7671): the TLSA records of the target's service, looked up online with DNSSEC
+/// validated locally; each checked endpoint's chain is matched against them (`CheckedEndpoint::dane`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Dane {
+    /// The name looked up: `_<port>._tcp.<host>`.
+    pub name: String,
+    /// DNSSEC status of the answer; `None` if not looked up (see `detail`).
+    pub dnssec: Option<DnssecStatus>,
+    /// The TLSA records (empty if there are none; DANE does not apply then).
+    pub records: Vec<TlsaRecord>,
+    /// Why the records were not looked up or not used (e.g. "not looked up (--offline)"); `None` otherwise.
+    pub detail: Option<String>,
+}
+
+/// DNSSEC validation result of a DNS answer (RFC 4035 §4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DnssecStatus {
+    /// Validated from the root trust anchor.
+    Secure,
+    /// Provably unsigned (the zone or an ancestor is not signed).
+    Insecure,
+    /// Signed, but validation failed; validating resolvers answer SERVFAIL.
+    Bogus,
+    /// Could not be determined (e.g. the resolver strips DNSSEC records).
+    Indeterminate,
+}
+
+impl fmt::Display for DnssecStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            DnssecStatus::Secure => "secure",
+            DnssecStatus::Insecure => "insecure",
+            DnssecStatus::Bogus => "bogus",
+            DnssecStatus::Indeterminate => "indeterminate",
+        })
+    }
+}
+
+/// A TLSA record (RFC 6698 §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TlsaRecord {
+    /// Certificate usage: 0 PKIX-TA, 1 PKIX-EE, 2 DANE-TA, 3 DANE-EE.
+    pub usage: u8,
+    /// Selector: 0 full certificate, 1 subject public key info.
+    pub selector: u8,
+    /// Matching type: 0 exact, 1 SHA-256, 2 SHA-512.
+    pub matching_type: u8,
+    /// Certificate association data, lowercase hex.
+    pub data: String,
+}
+
+impl fmt::Display for TlsaRecord {
+    /// Presentation format: `<usage> <selector> <matching type> <hex data>`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} {} {}", self.usage, self.selector, self.matching_type, self.data)
+    }
+}
+
+/// Result of matching an endpoint's chain against the usable TLSA records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaneMatch {
+    /// A usable record matches the chain (DANE clients accept it).
+    pub matched: bool,
+    /// The first matching record; `None` if none matches.
+    pub record: Option<TlsaRecord>,
+}
+
 impl Report {
     /// Empty report for `target`.
     pub fn new(target: Target) -> Self {
@@ -632,6 +705,7 @@ impl Report {
             findings: Vec::new(),
             grade: None,
             caa: None,
+            dane: None,
         }
     }
 
@@ -973,6 +1047,43 @@ mod tests {
     }
 
     #[test]
+    fn dane_json_and_display() {
+        let record = TlsaRecord { usage: 3, selector: 1, matching_type: 1, data: "ab01".into() };
+        assert_eq!(record.to_string(), "3 1 1 ab01");
+        let dane = Dane {
+            name: "_25._tcp.mail.example.com".into(),
+            dnssec: Some(DnssecStatus::Secure),
+            records: vec![record.clone()],
+            detail: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&dane).unwrap(),
+            serde_json::json!({
+                "name": "_25._tcp.mail.example.com",
+                "dnssec": "secure",
+                "records": [{"usage": 3, "selector": 1, "matching_type": 1, "data": "ab01"}],
+                "detail": null,
+            })
+        );
+        for (status, name) in [
+            (DnssecStatus::Secure, "secure"),
+            (DnssecStatus::Insecure, "insecure"),
+            (DnssecStatus::Bogus, "bogus"),
+            (DnssecStatus::Indeterminate, "indeterminate"),
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), name);
+            assert_eq!(status.to_string(), name);
+        }
+        let matched = DaneMatch { matched: true, record: Some(record) };
+        assert_eq!(
+            serde_json::to_value(&matched).unwrap(),
+            serde_json::json!({"matched": true, "record": {"usage": 3, "selector": 1, "matching_type": 1, "data": "ab01"}})
+        );
+        let json = serde_json::to_value(checked("192.0.2.1:443", &[])).unwrap();
+        assert_eq!(json["dane"], serde_json::Value::Null);
+    }
+
+    #[test]
     fn caa_json_and_display() {
         let caa = Caa {
             name: "www.example.com".into(),
@@ -1089,6 +1200,7 @@ mod tests {
             aia_fetched: Vec::new(),
             revocation: Revocation::default(),
             ct: Ct::default(),
+            dane: None,
             findings: severities.iter().map(|&s| Finding::new(FindingId::CertExpired, s, "title")).collect(),
         }
     }

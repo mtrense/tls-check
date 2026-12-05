@@ -7,6 +7,7 @@ mod aia;
 mod caa;
 mod consistency;
 mod ct;
+mod dane;
 mod lookups;
 mod revocation;
 mod signature;
@@ -19,6 +20,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::future::join_all;
+use rustls::pki_types::CertificateDer;
 use time::OffsetDateTime;
 use tls_check_cert as cert;
 use tls_check_cert::TrustStores;
@@ -223,8 +225,8 @@ pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckEr
     let stores = TrustStores::load(options.ca_file.as_deref())?;
     let client = options.client_cert.as_ref().map(ClientIdentity::from_pem_files).transpose()?;
     // The log list and CAA are needed once per run, whatever the number of endpoints; they download meanwhile.
-    let (report, log_list, caa) = tokio::join!(
-        quick_with(
+    let (checked, log_list, caa, tlsa) = tokio::join!(
+        check_endpoints(
             SystemResolver::new,
             &Tcp,
             target,
@@ -235,10 +237,12 @@ pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckEr
         ),
         log_list(options),
         caa::lookup(target, options),
+        dane::lookup(target, options),
     );
-    let mut report = report?;
+    let (mut report, chains) = checked?;
     ct::apply_log_list(&mut report, log_list.as_ref());
     caa::apply(&mut report, caa);
+    dane::apply(&mut report, tlsa, &chains);
     Ok(report)
 }
 
@@ -277,8 +281,12 @@ impl Connector for Tcp {
     }
 }
 
-/// `make_lookup` is only called when a name has to be resolved, so IP targets and `--ip` work without a
-/// usable resolver configuration.
+/// The DER chains as sent of a report's endpoints, by endpoint index (`None` for failed endpoints); for the
+/// checks that need the certificates themselves after the report is built (DANE).
+type Chains = Vec<Option<Vec<CertificateDer<'static>>>>;
+
+/// [`check_endpoints`] without the chains.
+#[cfg(test)]
 async fn quick_with<C: Connector, L: Lookup>(
     make_lookup: impl FnOnce() -> Result<L, DnsError>,
     connector: &C,
@@ -288,6 +296,24 @@ async fn quick_with<C: Connector, L: Lookup>(
     now: OffsetDateTime,
     client: Option<&ClientIdentity>,
 ) -> Result<Report, CheckError> {
+    check_endpoints(make_lookup, connector, target, options, stores, now, client)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// Resolves the target and checks its endpoints; the report plus the chains as sent, by endpoint index.
+///
+/// `make_lookup` is only called when a name has to be resolved, so IP targets and `--ip` work without a
+/// usable resolver configuration.
+async fn check_endpoints<C: Connector, L: Lookup>(
+    make_lookup: impl FnOnce() -> Result<L, DnsError>,
+    connector: &C,
+    target: &Target,
+    options: &Options,
+    stores: &TrustStores,
+    now: OffsetDateTime,
+    client: Option<&ClientIdentity>,
+) -> Result<(Report, Chains), CheckError> {
     let resolution = match (options.ip, &target.host) {
         (Some(ip), _) | (None, &Host::Ip(ip)) => Resolution { addresses: vec![ip], partial_failure: None },
         (None, host @ Host::Name(_)) => {
@@ -297,6 +323,7 @@ async fn quick_with<C: Connector, L: Lookup>(
     let check = EndpointCheck { connector, target, options, stores, now, client };
 
     let mut report = Report::new(target.clone());
+    let mut chains = Vec::new();
     report.findings.extend(resolution.findings());
     if options.all_ips {
         let results =
@@ -307,11 +334,13 @@ async fn quick_with<C: Connector, L: Lookup>(
         for (result, &ip) in results.into_iter().zip(&resolution.addresses) {
             report.endpoints.push(match result {
                 // A single address: no connection findings, only `starttls.not_offered`.
-                Ok((endpoint, findings)) => {
+                Ok((endpoint, findings, chain)) => {
                     report.findings.extend(findings);
+                    chains.push(chain);
                     endpoint
                 }
                 Err(error) => {
+                    chains.push(None);
                     let peer = SocketAddr::new(ip, target.port);
                     report.findings.push(failed_finding(peer, &error));
                     Endpoint::Failed(FailedEndpoint {
@@ -323,13 +352,14 @@ async fn quick_with<C: Connector, L: Lookup>(
         }
         report.findings.extend(consistency::check(&report.endpoints));
     } else {
-        let (endpoint, connection_findings) = check.run(&resolution.addresses).await?;
+        let (endpoint, connection_findings, chain) = check.run(&resolution.addresses).await?;
         report.findings.extend(connection_findings);
         report.endpoints.push(endpoint);
+        chains.push(chain);
     }
     report.findings.extend(stores.findings.iter().cloned());
     report.addresses = resolution.addresses;
-    Ok(report)
+    Ok((report, chains))
 }
 
 /// The error of a run where every address failed: one [`ConnectError`] listing all attempts if every address
@@ -368,10 +398,14 @@ struct EndpointCheck<'a, C> {
 impl<C: Connector> EndpointCheck<'_, C> {
     /// Connects to the first reachable of `addresses`, performs one handshake and judges the chain.
     ///
-    /// Returns the endpoint and the findings that belong to the report rather than the endpoint: the
+    /// Returns the endpoint, the findings that belong to the report rather than the endpoint — the
     /// connection findings (`tcp.unreachable_address`) and, if the server does not offer STARTTLS,
-    /// `starttls.not_offered` with a failed endpoint (no handshake happens).
-    async fn run(&self, addresses: &[IpAddr]) -> Result<(Endpoint, Vec<Finding>), CheckError> {
+    /// `starttls.not_offered` with a failed endpoint (no handshake happens) — and the chain as sent (`None`
+    /// for a failed endpoint).
+    async fn run(
+        &self,
+        addresses: &[IpAddr],
+    ) -> Result<(Endpoint, Vec<Finding>, Option<Vec<CertificateDer<'static>>>), CheckError> {
         let (target, options, now) = (self.target, self.options, self.now);
         let connected = self.connector.connect(addresses, target.port, options.timeout).await?;
         let mut connection_findings = connected.findings();
@@ -396,7 +430,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
                             peer,
                             error: ErrorInfo { kind: error.kind(), message: error.to_string() },
                         });
-                        return Ok((endpoint, connection_findings));
+                        return Ok((endpoint, connection_findings, None));
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -470,9 +504,10 @@ impl<C: Connector> EndpointCheck<'_, C> {
             aia_fetched: fetched.iter().map(aia::summary).collect(),
             revocation,
             ct,
+            dane: None,
             findings,
         };
-        Ok((Endpoint::Checked(endpoint), connection_findings))
+        Ok((Endpoint::Checked(endpoint), connection_findings, Some(handshaken.chain)))
     }
 }
 

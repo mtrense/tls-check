@@ -11,7 +11,7 @@ pub mod tls;
 pub use client_auth::{ClientAuthRequest, ClientCertFiles, ClientIdentity, ClientIdentityError};
 pub use dns::{
     CaaLookup, Dns, DnsError, Family, Lookup, LookupError, PartialFailure, Resolution, SystemResolver,
-    resolve,
+    TlsaAnswer, TlsaLookup, resolve,
 };
 pub use gate::{Offline, Policy, ThirdParty};
 pub use http::{Http, HttpError, Https};

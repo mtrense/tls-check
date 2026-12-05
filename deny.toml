@@ -54,6 +54,8 @@ skip = [
     # Windows-only crates; hickory/tokio (ipconfig, mio, socket2, parking_lot) and clap (anstream) pin different generations.
     { crate = "windows-sys@0.61", reason = "tokio/mio/socket2/ipconfig vs. clap/anstream on 0.101; Windows-only" },
     { crate = "windows-sys@0.52", reason = "rustls-platform-verifier via reqwest's rustls feature (unused, net configures rustls itself); Windows-only" },
+    # hickory's DNSSEC feature enables aws-lc-rs's `ring-io` (untrusted 0.7); webpki uses untrusted 0.9. Tiny, no deps.
+    { crate = "untrusted@0.7", reason = "aws-lc-rs ring-io feature via hickory dnssec-aws-lc-rs vs. rustls-webpki on 0.9" },
     { crate = "windows-link@0.2", reason = "jni/parking_lot/windows-registry vs. newer windows-sys; Windows-only" },
 ]
 

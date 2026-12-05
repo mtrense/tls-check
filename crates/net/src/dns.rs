@@ -1,14 +1,15 @@
-//! DNS resolution of the target host (A + AAAA), and CAA queries for third-party lookups ([`Dns`]).
+//! DNS resolution of the target host (A + AAAA), and CAA and TLSA queries for third-party lookups ([`Dns`]).
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::net::NetError;
-use hickory_resolver::proto::rr::rdata::CAA;
+use hickory_resolver::net::{self as hickory_net, NetError};
+use hickory_resolver::proto::dnssec::Proof;
+use hickory_resolver::proto::rr::rdata::{CAA, TLSA};
 use hickory_resolver::proto::rr::{RData, RecordType};
-use tls_check_model::{CaaRecord, Finding, FindingId, Host, Severity};
+use tls_check_model::{CaaRecord, DnssecStatus, Finding, FindingId, Host, Severity, TlsaRecord};
 
 use crate::tcp::format_duration;
 
@@ -21,6 +22,16 @@ pub enum LookupError {
     NoRecords,
     /// The query could not be answered (timeout, SERVFAIL, transport error, …).
     Failed(String),
+}
+
+impl fmt::Display for LookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LookupError::NxDomain => f.write_str("the name does not exist (NXDOMAIN)"),
+            LookupError::NoRecords => f.write_str("no records of the queried type"),
+            LookupError::Failed(reason) => f.write_str(reason),
+        }
+    }
 }
 
 /// Source of A and AAAA records; implemented by [`SystemResolver`] and by fakes in tests.
@@ -87,12 +98,30 @@ pub trait CaaLookup {
     fn caa(&self, name: &str) -> impl Future<Output = Result<Vec<CaaRecord>, LookupError>> + Send;
 }
 
-/// DNS client for third-party lookups (CAA), obtained from [`ThirdParty::dns`](crate::ThirdParty::dns): the
-/// operating system's resolver configuration, each query limited by a timeout. Names are queried fully
-/// qualified (no search domains); CNAMEs are followed by the resolver. DNSSEC is not validated.
+/// TLSA records of a name, with the DNSSEC status of the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsaAnswer {
+    /// Empty if the name does not exist or has no TLSA records, or the answer is bogus.
+    pub records: Vec<TlsaRecord>,
+    pub dnssec: DnssecStatus,
+}
+
+/// Source of TLSA records of a single name; implemented by [`Dns`] and by fakes in tests.
+pub trait TlsaLookup {
+    /// The TLSA records at `name` (e.g. `_443._tcp.example.com`), DNSSEC-validated. A bogus answer is no
+    /// error but [`DnssecStatus::Bogus`] (with the records as received without validation, if any); a
+    /// validating resolver upstream answers bogus queries with SERVFAIL, though, which is an error.
+    fn tlsa(&self, name: &str) -> impl Future<Output = Result<TlsaAnswer, LookupError>> + Send;
+}
+
+/// DNS client for third-party lookups (CAA, TLSA), obtained from [`ThirdParty::dns`](crate::ThirdParty::dns):
+/// the operating system's resolver configuration, each query limited by a timeout. Names are queried fully
+/// qualified (no search domains); CNAMEs are followed by the resolver. CAA answers are not DNSSEC-validated;
+/// TLSA answers are, locally from the root trust anchor (so the system resolver must pass DNSSEC records).
 #[derive(Clone)]
 pub struct Dns {
     inner: TokioResolver,
+    validating: TokioResolver,
     timeout: Duration,
 }
 
@@ -104,7 +133,133 @@ impl fmt::Debug for Dns {
 
 impl Dns {
     pub(crate) fn new(timeout: Duration) -> Result<Self, DnsError> {
-        Ok(Dns { inner: SystemResolver::new()?.inner, timeout })
+        let validating = TokioResolver::builder_tokio()
+            .map(|mut builder| {
+                builder.options_mut().validate = true;
+                builder
+            })
+            .and_then(hickory_resolver::ResolverBuilder::build)
+            .map_err(|e| DnsError::Config(e.to_string()))?;
+        Ok(Dns { inner: SystemResolver::new()?.inner, validating, timeout })
+    }
+
+    /// Like [`Dns::new`], but with the given resolvers instead of the system configuration.
+    #[cfg(test)]
+    fn with_config(
+        config: &hickory_resolver::config::ResolverConfig,
+        timeout: Duration,
+    ) -> Result<Self, DnsError> {
+        let build = |validate: bool| {
+            let mut builder = hickory_resolver::Resolver::builder_with_config(
+                config.clone(),
+                hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
+            );
+            builder.options_mut().validate = validate;
+            builder.build().map_err(|e| DnsError::Config(e.to_string()))
+        };
+        Ok(Dns { inner: build(false)?, validating: build(true)?, timeout })
+    }
+}
+
+impl TlsaLookup for Dns {
+    async fn tlsa(&self, name: &str) -> Result<TlsaAnswer, LookupError> {
+        let name = fqdn(name);
+        let query = async {
+            match self.validating.lookup(name.as_str(), RecordType::TLSA).await {
+                Ok(lookup) => {
+                    let tlsa: Vec<_> = lookup
+                        .answers()
+                        .iter()
+                        .filter_map(|r| match &r.data {
+                            RData::TLSA(tlsa) => Some((tlsa_record(tlsa), r.proof)),
+                            _ => None,
+                        })
+                        .collect();
+                    let dnssec = dnssec_status(tlsa.iter().map(|(_, proof)| *proof));
+                    Ok(TlsaAnswer { records: tlsa.into_iter().map(|(record, _)| record).collect(), dnssec })
+                }
+                Err(NetError::Dns(hickory_net::DnsError::DnssecBogus)) => {
+                    // Also what a resolver not passing DNSSEC records (or truncating them) looks like: tell
+                    // the two apart by validating the root zone, and get the records without validation.
+                    let (plain, root) = tokio::join!(
+                        self.inner.lookup(name.as_str(), RecordType::TLSA),
+                        self.validating.lookup(".", RecordType::SOA),
+                    );
+                    let plain = match plain {
+                        Ok(lookup) => Ok(lookup
+                            .answers()
+                            .iter()
+                            .filter_map(|r| match &r.data {
+                                RData::TLSA(tlsa) => Some(tlsa_record(tlsa)),
+                                _ => None,
+                            })
+                            .collect()),
+                        Err(e) => Err(classify(&e)),
+                    };
+                    let root_validates =
+                        root.is_ok_and(|lookup| lookup.answers().iter().all(|r| r.proof == Proof::Secure));
+                    bogus(plain, root_validates)
+                }
+                Err(NetError::Dns(hickory_net::DnsError::Nsec { proof, .. })) => {
+                    Ok(TlsaAnswer { records: Vec::new(), dnssec: dnssec_status([proof]) })
+                }
+                Err(e) => match classify(&e) {
+                    LookupError::NoRecords | LookupError::NxDomain => {
+                        Ok(TlsaAnswer { records: Vec::new(), dnssec: DnssecStatus::Indeterminate })
+                    }
+                    failed @ LookupError::Failed(_) => Err(failed),
+                },
+            }
+        };
+        limit(self.timeout, query).await
+    }
+}
+
+/// The answer to a TLSA query that failed validation, given the records without validation (`plain`) and
+/// whether the root zone validates: if it does not, the resolver cannot be used for validation and the
+/// status is indeterminate rather than bogus.
+fn bogus(
+    plain: Result<Vec<TlsaRecord>, LookupError>,
+    root_validates: bool,
+) -> Result<TlsaAnswer, LookupError> {
+    let records = match plain {
+        Ok(records) => records,
+        Err(LookupError::NoRecords | LookupError::NxDomain) => Vec::new(),
+        // A validating resolver upstream refuses bogus answers (SERVFAIL).
+        Err(LookupError::Failed(_)) if root_validates => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let dnssec = if root_validates { DnssecStatus::Bogus } else { DnssecStatus::Indeterminate };
+    Ok(TlsaAnswer { records, dnssec })
+}
+
+/// The status of a set of records: the weakest proof (bogus < indeterminate < insecure < secure);
+/// indeterminate for none.
+fn dnssec_status(proofs: impl IntoIterator<Item = Proof>) -> DnssecStatus {
+    let rank = |proof| match proof {
+        Proof::Bogus => 0,
+        Proof::Indeterminate => 1,
+        Proof::Insecure => 2,
+        Proof::Secure => 3,
+    };
+    match proofs.into_iter().min_by_key(|proof| rank(*proof)) {
+        Some(Proof::Secure) => DnssecStatus::Secure,
+        Some(Proof::Insecure) => DnssecStatus::Insecure,
+        Some(Proof::Bogus) => DnssecStatus::Bogus,
+        Some(Proof::Indeterminate) | None => DnssecStatus::Indeterminate,
+    }
+}
+
+fn tlsa_record(tlsa: &TLSA) -> TlsaRecord {
+    use std::fmt::Write;
+    TlsaRecord {
+        usage: tlsa.cert_usage.into(),
+        selector: tlsa.selector.into(),
+        matching_type: tlsa.matching.into(),
+        data: tlsa.cert_data.iter().fold(String::new(), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        }),
     }
 }
 
@@ -814,6 +969,99 @@ mod tests {
             assert_eq!(dns.caa("www.example.com").await, Ok(Vec::new()));
             assert_eq!(dns.caa("tls-check.invalid").await, Err(LookupError::NxDomain));
         }
+    }
+
+    mod tlsa {
+        use hickory_resolver::config::{CLOUDFLARE, ResolverConfig};
+        use hickory_resolver::proto::rr::rdata::tlsa::{CertUsage, Matching, Selector};
+
+        use super::*;
+        use crate::Policy;
+
+        #[test]
+        fn records_keep_their_fields_as_numbers_and_hex() {
+            let record = TLSA::new(CertUsage::DaneEe, Selector::Spki, Matching::Sha256, vec![0xab, 0x01]);
+            assert_eq!(
+                tlsa_record(&record),
+                TlsaRecord { usage: 3, selector: 1, matching_type: 1, data: "ab01".into() }
+            );
+            let private = TLSA::new(CertUsage::from(255), Selector::from(7), Matching::from(9), Vec::new());
+            assert_eq!(
+                tlsa_record(&private),
+                TlsaRecord { usage: 255, selector: 7, matching_type: 9, data: String::new() }
+            );
+        }
+
+        #[test]
+        fn the_weakest_proof_decides() {
+            use DnssecStatus::{Bogus, Indeterminate, Insecure, Secure};
+            assert_eq!(dnssec_status([Proof::Secure, Proof::Secure]), Secure);
+            assert_eq!(dnssec_status([Proof::Secure, Proof::Insecure]), Insecure);
+            assert_eq!(dnssec_status([Proof::Insecure, Proof::Indeterminate]), Indeterminate);
+            assert_eq!(dnssec_status([Proof::Secure, Proof::Bogus, Proof::Indeterminate]), Bogus);
+            assert_eq!(dnssec_status([]), Indeterminate);
+        }
+
+        fn record() -> TlsaRecord {
+            TlsaRecord { usage: 3, selector: 1, matching_type: 1, data: "ab".into() }
+        }
+
+        #[test]
+        fn bogus_only_if_the_root_zone_validates() {
+            let answer = |records, dnssec| Ok(TlsaAnswer { records, dnssec });
+            let failed = || Err(LookupError::Failed("SERVFAIL".into()));
+            assert_eq!(bogus(Ok(vec![record()]), true), answer(vec![record()], DnssecStatus::Bogus));
+            assert_eq!(bogus(Err(LookupError::NoRecords), true), answer(Vec::new(), DnssecStatus::Bogus));
+            assert_eq!(bogus(failed(), true), answer(Vec::new(), DnssecStatus::Bogus));
+            // The resolver does not pass DNSSEC records.
+            assert_eq!(bogus(Ok(vec![record()]), false), answer(vec![record()], DnssecStatus::Indeterminate));
+            assert_eq!(
+                bogus(Err(LookupError::NxDomain), false),
+                answer(Vec::new(), DnssecStatus::Indeterminate)
+            );
+            assert_eq!(bogus(failed(), false), Err(LookupError::Failed("SERVFAIL".into())));
+        }
+
+        #[tokio::test]
+        #[ignore = "needs live DNS"]
+        async fn live_tlsa_records_are_validated() {
+            // Cloudflare's resolvers pass DNSSEC records (not every system resolver does, e.g. Tailscale's).
+            let dns = Dns::with_config(&ResolverConfig::udp_and_tcp(&CLOUDFLARE), TIMEOUT).unwrap();
+            // ietf.org is DNSSEC-signed and publishes DANE-EE records for its mail server.
+            let answer = dns.tlsa("_25._tcp.mail.ietf.org").await.unwrap();
+            assert_eq!(answer.dnssec, DnssecStatus::Secure, "{answer:?}");
+            assert!(answer.records.iter().any(|r| r.usage == 3), "{answer:?}");
+            // No TLSA records at an existing name.
+            let none = dns.tlsa("_443._tcp.www.example.com").await.unwrap();
+            assert!(none.records.is_empty(), "{none:?}");
+            // A deliberately broken signature (Comcast's DNSSEC test zone): a validating resolver upstream
+            // answers SERVFAIL (hickory cannot set the CD flag to get the records anyway).
+            let bogus = dns.tlsa("_443._tcp.dnssec-failed.org").await;
+            assert!(
+                matches!(
+                    &bogus,
+                    Ok(TlsaAnswer { dnssec: DnssecStatus::Bogus, .. }) | Err(LookupError::Failed(_))
+                ),
+                "{bogus:?}"
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "needs live DNS"]
+        async fn live_tlsa_with_the_system_resolver() {
+            // Secure, or indeterminate if the system resolver does not pass DNSSEC records — never bogus.
+            let dns = Policy::Online.third_party().unwrap().dns(TIMEOUT).unwrap();
+            let answer = dns.tlsa("_25._tcp.mail.ietf.org").await.unwrap();
+            assert!(!answer.records.is_empty(), "{answer:?}");
+            assert_ne!(answer.dnssec, DnssecStatus::Bogus, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn lookup_error_messages() {
+        assert_eq!(LookupError::NxDomain.to_string(), "the name does not exist (NXDOMAIN)");
+        assert_eq!(LookupError::NoRecords.to_string(), "no records of the queried type");
+        assert_eq!(LookupError::Failed("timed out after 5s".into()).to_string(), "timed out after 5s");
     }
 
     #[test]

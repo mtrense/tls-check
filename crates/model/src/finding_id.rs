@@ -145,6 +145,21 @@ finding_ids! {
     /// `INFO`: CCADB's list of CAA identifiers could not be downloaded, so the issuers were not judged against
     /// the CAA records (online only).
     CaaIdentifiersFailed = "caa.identifiers_failed",
+    /// `CRIT` (`WARN` if the TLSA records are not DNSSEC-secure): no usable TLSA record of the target's
+    /// service matches the endpoint's certificate chain; DANE clients (e.g. mail servers delivering via SMTP)
+    /// refuse the connection (online only).
+    DaneMismatch = "dane.mismatch",
+    /// `WARN`: the target's service has TLSA records, but they are not DNSSEC-secure (unsigned zone or the
+    /// validation status could not be determined), so DANE clients ignore them (online only).
+    DaneInsecure = "dane.insecure",
+    /// `CRIT`: DNSSEC validation of the TLSA query failed (bogus); validating resolvers answer SERVFAIL, so
+    /// DANE clients cannot connect (online only).
+    DaneBogus = "dane.bogus",
+    /// `INFO`: the target's service has TLSA records, but none DANE clients can use (unknown usage, selector
+    /// or matching type, or malformed data), so DANE does not apply (online only).
+    DaneUnusable = "dane.unusable",
+    /// `INFO`: the TLSA records could not be looked up (DNS failure or timeout) (online only).
+    DaneLookupFailed = "dane.lookup_failed",
 }
 
 impl fmt::Display for FindingId {
@@ -229,7 +244,7 @@ mod tests {
         for id in FindingId::ALL {
             let (prefix, name) = id.as_str().split_once('.').unwrap();
             assert!(
-                ["dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp", "crl", "ct", "caa"]
+                ["dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp", "crl", "ct", "caa", "dane"]
                     .contains(&prefix),
                 "{id}"
             );

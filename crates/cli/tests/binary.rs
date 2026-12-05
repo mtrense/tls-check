@@ -350,6 +350,24 @@ fn live_caa_records_permit_the_issuer() {
     assert!(stdout.contains("\nCAA\n  Records      not looked up (--offline)\n"), "{stdout}");
 }
 
+/// Live: `NLnet` Labs publishes a DANE-EE record for its web server; the chain matches it (the DNSSEC status
+/// depends on the system resolver: `secure`, or `indeterminate` if it does not pass DNSSEC records — never
+/// bogus); offline the records are not looked up.
+#[test]
+#[ignore = "needs internet access"]
+fn live_tlsa_records_match_the_chain() {
+    let out = tls_check(&["--no-color", "www.nlnetlabs.nl"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("\nDANE\n  Name         _443._tcp.www.nlnetlabs.nl\n"), "{stdout}{stderr}");
+    assert!(stdout.contains("\n  DANE         matched (3 1 1 "), "{stdout}");
+    assert!(!stdout.contains("(dane.mismatch)") && !stdout.contains("(dane.bogus)"), "{stdout}");
+
+    let out = tls_check(&["--no-color", "--offline", "www.nlnetlabs.nl"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\n  Records      not looked up (--offline)\n\nFindings"), "{stdout}");
+}
+
 #[test]
 fn alpn_list_is_offered_and_the_selected_protocol_shown() {
     let identity = testkit::with_intermediate(&["127.0.0.1"]);

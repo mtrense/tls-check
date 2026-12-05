@@ -126,10 +126,12 @@ expression: render_json(&report_with_unparseable())
         "policy_met": null,
         "detail": null
       },
+      "dane": null,
       "findings": []
     }
   ],
   "findings": [],
   "grade": null,
-  "caa": null
+  "caa": null,
+  "dane": null
 }

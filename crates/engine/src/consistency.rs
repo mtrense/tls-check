@@ -103,6 +103,7 @@ mod tests {
             aia_fetched: Vec::new(),
             revocation: tls_check_model::Revocation::default(),
             ct: tls_check_model::Ct::default(),
+            dane: None,
             findings: Vec::new(),
         })
     }

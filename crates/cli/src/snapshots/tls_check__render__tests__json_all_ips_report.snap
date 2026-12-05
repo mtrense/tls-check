@@ -111,6 +111,7 @@ expression: render_json(&all_ips_report())
         "policy_met": null,
         "detail": null
       },
+      "dane": null,
       "findings": [
         {
           "id": "kx.no_pq",
@@ -211,6 +212,7 @@ expression: render_json(&all_ips_report())
         "policy_met": null,
         "detail": null
       },
+      "dane": null,
       "findings": [
         {
           "id": "cert.chain_incomplete",
@@ -241,6 +243,12 @@ expression: render_json(&all_ips_report())
     "owner": null,
     "records": [],
     "issuers": [],
+    "detail": null
+  },
+  "dane": {
+    "name": "_443._tcp.example.com",
+    "dnssec": "insecure",
+    "records": [],
     "detail": null
   }
 }

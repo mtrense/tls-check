@@ -58,10 +58,12 @@ expression: render_json(&minimal_report())
         "policy_met": null,
         "detail": null
       },
+      "dane": null,
       "findings": []
     }
   ],
   "findings": [],
   "grade": null,
-  "caa": null
+  "caa": null,
+  "dane": null
 }

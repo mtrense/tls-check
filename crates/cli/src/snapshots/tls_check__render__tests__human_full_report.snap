@@ -42,10 +42,16 @@ Certificate
   CT           Google 'Argon2026h1' (usable), embedded 2026-01-01 00:00:00 UTC
                Sectigo 'Elephant2026h1' (qualified), embedded 2026-01-01 00:00:00 UTC
                policy met
+  DANE         matched (3 1 1 0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a)
 
 CAA
   Records      0 issue "ca.example.test" (at example.com)
   Issuer       CN=Example CA: permitted (ca.example.test)
+
+DANE
+  Name         _443._tcp.example.com
+  DNSSEC       secure
+  Records      3 1 1 0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a
 
 Findings
   INFO  1 of 2 addresses unreachable (tcp.unreachable_address)

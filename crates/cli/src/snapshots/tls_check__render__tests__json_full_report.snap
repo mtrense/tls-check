@@ -157,6 +157,15 @@ expression: render_json(&full_report())
         "policy_met": true,
         "detail": null
       },
+      "dane": {
+        "matched": true,
+        "record": {
+          "usage": 3,
+          "selector": 1,
+          "matching_type": 1,
+          "data": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+        }
+      },
       "findings": [
         {
           "id": "kx.no_pq",
@@ -196,6 +205,19 @@ expression: render_json(&full_report())
         ],
         "permitted": true,
         "permitted_by": "ca.example.test"
+      }
+    ],
+    "detail": null
+  },
+  "dane": {
+    "name": "_443._tcp.example.com",
+    "dnssec": "secure",
+    "records": [
+      {
+        "usage": 3,
+        "selector": 1,
+        "matching_type": 1,
+        "data": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
       }
     ],
     "detail": null
