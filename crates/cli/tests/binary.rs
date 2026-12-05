@@ -60,6 +60,8 @@ fn full_mode_lists_versions_and_cipher_suites() {
     ] {
         assert!(text.contains(line), "{line:?} missing:\n{text}");
     }
+    // only OK/INFO findings and not an HTTP target: `A`, nothing caps it
+    assert!(text.ends_with("\nGrade\n  Overall      A\n"), "{text}");
 }
 
 /// Runs a quick check of a loopback server serving `config`, trusting `root` via `--ca-file`.

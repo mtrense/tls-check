@@ -1,0 +1,254 @@
+---
+source: crates/cli/src/render.rs
+expression: render_json(&graded_report())
+---
+{
+  "schema_version": 1,
+  "target": {
+    "host": {
+      "type": "ip",
+      "value": "192.0.2.1"
+    },
+    "port": 8443
+  },
+  "addresses": [
+    "192.0.2.1"
+  ],
+  "endpoints": [
+    {
+      "status": "checked",
+      "peer": "192.0.2.1:8443",
+      "connect_time_ms": 12.4,
+      "handshake": {
+        "sni": null,
+        "version": {
+          "id": 772,
+          "name": "TLSv1.3"
+        },
+        "cipher_suite": {
+          "id": 4866,
+          "name": "TLS_AES_256_GCM_SHA384"
+        },
+        "key_exchange_group": null,
+        "alpn": "h2",
+        "ocsp_stapled": false,
+        "client_auth": {
+          "acceptable_cas": [],
+          "sent": true
+        },
+        "sct_count": null,
+        "handshake_time_ms": 0.0
+      },
+      "chain": [],
+      "trust": [],
+      "aia_fetched": [],
+      "revocation": {
+        "status": "unknown",
+        "source": null,
+        "ocsp_responder": "http://ocsp.example.test",
+        "crl_distribution_point": null,
+        "this_update": null,
+        "next_update": null,
+        "revoked_at": null,
+        "revocation_reason": null,
+        "detail": "not queried (--offline)"
+      },
+      "ct": {
+        "scts": [],
+        "policy_met": null,
+        "detail": null,
+        "extension_detail": null
+      },
+      "dane": null,
+      "scan": {
+        "versions": [
+          {
+            "version": {
+              "id": 768,
+              "name": "SSLv3"
+            },
+            "support": "unknown",
+            "detail": "connect: refused",
+            "cipher_suites": null,
+            "groups": null,
+            "dh_bits": null,
+            "signature_schemes": null,
+            "renegotiation": null
+          },
+          {
+            "version": {
+              "id": 769,
+              "name": "TLSv1.0"
+            },
+            "support": "supported",
+            "detail": null,
+            "cipher_suites": {
+              "values": [
+                {
+                  "id": 47,
+                  "name": "TLS_RSA_WITH_AES_128_CBC_SHA"
+                }
+              ],
+              "preference": null,
+              "incomplete": null
+            },
+            "groups": null,
+            "dh_bits": null,
+            "signature_schemes": null,
+            "renegotiation": null
+          },
+          {
+            "version": {
+              "id": 770,
+              "name": "TLSv1.1"
+            },
+            "support": "not_supported",
+            "detail": "connection closed without an answer",
+            "cipher_suites": null,
+            "groups": null,
+            "dh_bits": null,
+            "signature_schemes": null,
+            "renegotiation": null
+          },
+          {
+            "version": {
+              "id": 771,
+              "name": "TLSv1.2"
+            },
+            "support": "supported",
+            "detail": null,
+            "cipher_suites": {
+              "values": [
+                {
+                  "id": 49199,
+                  "name": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+                },
+                {
+                  "id": 49200,
+                  "name": "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+                },
+                {
+                  "id": 96,
+                  "name": "0x0060"
+                }
+              ],
+              "preference": "server",
+              "incomplete": "no answer (timeout)"
+            },
+            "groups": {
+              "values": [
+                {
+                  "id": 29,
+                  "name": "x25519"
+                },
+                {
+                  "id": 23,
+                  "name": "secp256r1"
+                }
+              ],
+              "preference": "client",
+              "incomplete": null
+            },
+            "dh_bits": 2048,
+            "signature_schemes": {
+              "values": [
+                {
+                  "id": 2052,
+                  "name": "rsa_pss_rsae_sha256"
+                },
+                {
+                  "id": 1025,
+                  "name": "rsa_pkcs1_sha256"
+                }
+              ],
+              "preference": "mixed",
+              "incomplete": null
+            },
+            "renegotiation": {
+              "secure": true,
+              "compression_method": 0,
+              "detail": null
+            }
+          },
+          {
+            "version": {
+              "id": 772,
+              "name": "TLSv1.3"
+            },
+            "support": "supported",
+            "detail": null,
+            "cipher_suites": {
+              "values": [
+                {
+                  "id": 4865,
+                  "name": "TLS_AES_128_GCM_SHA256"
+                }
+              ],
+              "preference": null,
+              "incomplete": null
+            },
+            "groups": {
+              "values": [
+                {
+                  "id": 4588,
+                  "name": "X25519MLKEM768"
+                }
+              ],
+              "preference": null,
+              "incomplete": null
+            },
+            "dh_bits": null,
+            "signature_schemes": {
+              "values": [],
+              "preference": null,
+              "incomplete": null
+            },
+            "renegotiation": null
+          }
+        ]
+      },
+      "hsts": {
+        "status": 200,
+        "header": "max-age=31536000; includeSubDomains",
+        "max_age": 31536000,
+        "include_subdomains": true,
+        "preload": false,
+        "detail": null
+      },
+      "findings": [
+        {
+          "id": "scan.incomplete",
+          "severity": "info",
+          "title": "full scan incomplete",
+          "detail": "TLSv1.2 cipher suites: no answer (timeout)"
+        },
+        {
+          "id": "proto.legacy_tls",
+          "severity": "warn",
+          "title": "Legacy protocol versions supported",
+          "detail": "TLSv1.0"
+        },
+        {
+          "id": "cipher.no_forward_secrecy",
+          "severity": "warn",
+          "title": "Cipher suites without forward secrecy accepted",
+          "detail": "TLSv1.0: TLS_RSA_WITH_AES_128_CBC_SHA"
+        }
+      ]
+    }
+  ],
+  "findings": [],
+  "grade": "C",
+  "grade_caps": [
+    {
+      "id": "proto.legacy_tls",
+      "grade": "C"
+    },
+    {
+      "id": "cipher.no_forward_secrecy",
+      "grade": "B"
+    }
+  ],
+  "caa": null,
+  "dane": null
+}

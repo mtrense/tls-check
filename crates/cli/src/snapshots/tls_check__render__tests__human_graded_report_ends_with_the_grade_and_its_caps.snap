@@ -1,0 +1,64 @@
+---
+source: crates/cli/src/render.rs
+expression: "render(&graded_report(), false)"
+---
+Connection
+  Target       192.0.2.1:8443
+  Addresses    192.0.2.1
+  Connected    192.0.2.1:8443 (12 ms)
+
+Handshake
+  SNI          -
+  Version      TLSv1.3
+  Cipher       TLS_AES_256_GCM_SHA384
+  Group        -
+  ALPN         h2
+  OCSP         not stapled
+  Client auth  requested, certificate sent
+  Time         0 ms
+
+Protocols
+  SSLv3        unknown (connect: refused)
+  TLSv1.0      supported
+  TLSv1.1      not supported (connection closed without an answer)
+  TLSv1.2      supported
+  TLSv1.3      supported
+
+TLSv1.0
+  Ciphers      TLS_RSA_WITH_AES_128_CBC_SHA
+
+TLSv1.2
+  Ciphers      TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+               TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+               0x0060
+               (server preference)
+               (incomplete: no answer (timeout))
+  Groups       x25519, secp256r1
+               (client preference)
+  DH           2048 bits
+  Signatures   rsa_pss_rsae_sha256, rsa_pkcs1_sha256
+               (mixed preference)
+  Secure reneg yes
+  Compression  none
+
+TLSv1.3
+  Ciphers      TLS_AES_128_GCM_SHA256
+  Groups       X25519MLKEM768
+  Signatures   none
+
+HTTP
+  HSTS         max-age=31536000 (365 days), includeSubDomains
+
+Findings
+  INFO  full scan incomplete (scan.incomplete)
+        TLSv1.2 cipher suites: no answer (timeout)
+  WARN  Legacy protocol versions supported (proto.legacy_tls)
+        TLSv1.0
+  WARN  Cipher suites without forward secrecy accepted (cipher.no_forward_secrecy)
+        TLSv1.0: TLS_RSA_WITH_AES_128_CBC_SHA
+
+Grade
+  Overall      C
+  Capped by    C   Legacy protocol versions supported (proto.legacy_tls)
+               B   Cipher suites without forward secrecy accepted (cipher.no_forward_secrecy)
+  Note         rests on an incomplete scan (scan.incomplete)

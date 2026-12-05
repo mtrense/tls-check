@@ -10,8 +10,8 @@ use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
 use tls_check_model::{
     Caa, ChainEntry, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, Enumeration, ErrorReport, Finding,
-    Preference, Renegotiation, Report, Revocation, RevocationStatus, Scan, SctSource, Severity, Support,
-    Target, TlsaRecord,
+    FindingId, Grade, Preference, Renegotiation, Report, Revocation, RevocationStatus, Scan, SctSource,
+    Severity, Support, Target, TlsaRecord,
 };
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
@@ -45,7 +45,8 @@ const LABEL_WIDTH: usize = 12;
 /// With one endpoint, its sections are unnamed and the Findings section lists the report's findings followed
 /// by the endpoint's. With several (`--all-ips`), each checked endpoint gets its own `Handshake <peer>`,
 /// `Certificate <peer>` (`Protocols <peer>`, `TLSv1.2 <peer>`, …) and `Findings <peer>` sections, and the final Findings section holds only the
-/// report's own findings (DNS, failed addresses, differences between addresses, …).
+/// report's own findings (DNS, failed addresses, differences between addresses, …). A graded (full mode)
+/// report ends with the Grade section.
 pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::Result<()> {
     let p = Painter { color };
 
@@ -113,9 +114,86 @@ pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::R
     p.heading(out, "Findings")?;
     if single {
         let all: Vec<_> = report.all_findings().cloned().collect();
-        findings(&p, &all, out)
+        findings(&p, &all, out)?;
     } else {
-        findings(&p, &report.findings, out)
+        findings(&p, &report.findings, out)?;
+    }
+
+    if let Some(grade) = report.grade {
+        grade_section(&p, report, grade, out)?;
+    }
+    Ok(())
+}
+
+/// Full mode: the Grade section, last so it sums up the report — the overall grade, one `Capped by` line per
+/// capping finding id (worst first) and notes on what else limits it.
+fn grade_section(p: &Painter, report: &Report, grade: Grade, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out)?;
+    p.heading(out, "Grade")?;
+    row(out, "Overall", p.paint(&grade.to_string(), grade_style(grade).bold()))?;
+    for (i, (grade, title, id)) in caps(report).into_iter().enumerate() {
+        let value = format!(
+            "{}  {title}{}",
+            p.paint(&format!("{grade:<2}"), grade_style(grade)),
+            p.paint(&format!("({id})"), Style::new().dimmed())
+        );
+        row(out, if i == 0 { "Capped by" } else { "" }, value)?;
+    }
+    for (i, note) in grade_notes(report).iter().enumerate() {
+        row(out, if i == 0 { "Note" } else { "" }, note)?;
+    }
+    Ok(())
+}
+
+/// Per grade cap (worst first): its grade, the title of the first finding with its id followed by a space
+/// (`+n more` counts further findings with other titles, e.g. one per address; empty if no finding has the id)
+/// and the id.
+fn caps(report: &Report) -> Vec<(Grade, String, FindingId)> {
+    report
+        .grade_caps
+        .iter()
+        .map(|cap| {
+            let mut titles: Vec<&str> = Vec::new();
+            for finding in report.all_findings().filter(|f| f.id == cap.id) {
+                if !titles.contains(&finding.title.as_str()) {
+                    titles.push(&finding.title);
+                }
+            }
+            let title = match titles.as_slice() {
+                [] => String::new(),
+                [title] => format!("{title} "),
+                [title, rest @ ..] => format!("{title} (+{} more) ", rest.len()),
+            };
+            (cap.grade, title, cap.id)
+        })
+        .collect()
+}
+
+/// [`caps`] as plain lines: `C   <title> (<id>)`.
+#[cfg(test)]
+fn cap_lines(report: &Report) -> Vec<String> {
+    caps(report).into_iter().map(|(grade, title, id)| format!("{grade:<2}  {title}({id})")).collect()
+}
+
+/// What else the grade rests on: an incomplete scan (it may be too good), and why an HTTP target graded `A`
+/// without caps did not get `A+` (an address without a confirmed HSTS policy).
+fn grade_notes(report: &Report) -> Vec<String> {
+    let mut notes = Vec::new();
+    let http = report.endpoints.iter().any(|e| matches!(e, Endpoint::Checked(e) if e.hsts.is_some()));
+    if report.grade == Some(Grade::A) && report.grade_caps.is_empty() && http {
+        notes.push("no A+: not every address serves HSTS".to_owned());
+    }
+    if report.all_findings().any(|f| f.id == FindingId::ScanIncomplete) {
+        notes.push(format!("rests on an incomplete scan ({})", FindingId::ScanIncomplete));
+    }
+    notes
+}
+
+fn grade_style(grade: Grade) -> Style {
+    match grade {
+        Grade::APlus | Grade::A => Style::new().green(),
+        Grade::AMinus | Grade::B | Grade::C => Style::new().yellow(),
+        Grade::F => Style::new().red(),
     }
 }
 
@@ -506,8 +584,9 @@ mod tests {
     use tls_check_model::{
         AltName, CaaIssuer, CaaRecord, Certificate, ClientAuthRequest, CodePoint, CtLog, CtLogState,
         DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate, FindingId,
-        Fingerprints, Handshake, Hsts, Preference, PublicKey, Renegotiation, RevocationSource, Scan, Sct,
-        Support, TlsaRecord, TrustResult, TrustStoreKind, UnparseableCertificate, Validity, VersionScan,
+        Fingerprints, Grade, GradeCap, Handshake, Hsts, Preference, PublicKey, Renegotiation,
+        RevocationSource, Scan, Sct, Support, TlsaRecord, TrustResult, TrustStoreKind,
+        UnparseableCertificate, Validity, VersionScan,
     };
     use tls_check_net::DnsError;
 
@@ -778,6 +857,110 @@ mod tests {
         assert!(out.contains("  Failed       192.0.2.1:8443 (TLS handshake: alert)\n\nProtocols\n"), "{out}");
         assert!(out.contains("\nTLSv1.2\n  Ciphers      TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256\n"), "{out}");
         assert!(!out.contains("Handshake\n"), "{out}");
+    }
+
+    /// Full mode, graded `C`: legacy TLS and no forward secrecy cap, the scan is incomplete.
+    fn graded_report() -> Report {
+        let mut report = scanned_report();
+        let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { unreachable!() };
+        endpoint.findings = vec![
+            Finding::new(FindingId::ScanIncomplete, Severity::Info, "full scan incomplete")
+                .with_detail("TLSv1.2 cipher suites: no answer (timeout)"),
+            Finding::new(FindingId::ProtoLegacyTls, Severity::Warn, "Legacy protocol versions supported")
+                .with_detail("TLSv1.0"),
+            Finding::new(
+                FindingId::CipherNoForwardSecrecy,
+                Severity::Warn,
+                "Cipher suites without forward secrecy accepted",
+            )
+            .with_detail("TLSv1.0: TLS_RSA_WITH_AES_128_CBC_SHA"),
+        ];
+        report.grade = Some(Grade::C);
+        report.grade_caps = vec![
+            GradeCap { id: FindingId::ProtoLegacyTls, grade: Grade::C },
+            GradeCap { id: FindingId::CipherNoForwardSecrecy, grade: Grade::B },
+        ];
+        report
+    }
+
+    #[test]
+    fn human_graded_report_ends_with_the_grade_and_its_caps() {
+        insta::assert_snapshot!(render(&graded_report(), false));
+    }
+
+    #[test]
+    fn json_graded_report() {
+        insta::assert_snapshot!(render_json(&graded_report()));
+    }
+
+    #[test]
+    fn ungraded_report_has_no_grade_section() {
+        assert!(!render(&scanned_report(), false).contains("\nGrade\n"));
+    }
+
+    #[test]
+    fn cap_lines_name_the_findings_once_per_id() {
+        let mut report = all_ips_report();
+        report.findings.push(Finding::new(
+            FindingId::IpFailed,
+            Severity::Warn,
+            "[2001:db8::2]:443 could not be checked",
+        ));
+        let Endpoint::Checked(endpoint) = &mut report.endpoints[2] else { unreachable!() };
+        endpoint.findings.push(no_pq());
+        report.grade_caps = vec![
+            GradeCap { id: FindingId::IpFailed, grade: Grade::B },
+            GradeCap { id: FindingId::KxNoPq, grade: Grade::AMinus },
+            // not among the findings (cannot happen, but must not panic)
+            GradeCap { id: FindingId::HstsMissing, grade: Grade::AMinus },
+        ];
+        assert_eq!(
+            cap_lines(&report),
+            [
+                "B   [2001:db8::1]:443 could not be checked (+1 more) (ip.failed)",
+                "A-  No post-quantum key exchange (kx.no_pq)",
+                "A-  (hsts.missing)",
+            ]
+        );
+    }
+
+    #[test]
+    fn grade_notes_for_incomplete_scans_and_missing_hsts() {
+        let mut report = scanned_report();
+        report.grade = Some(Grade::APlus);
+        assert_eq!(grade_notes(&report), Vec::<String>::new());
+        report.grade = Some(Grade::A);
+
+        // an HTTP target graded A without caps: some address did not confirm HSTS
+        report.endpoints.push(Endpoint::Failed(FailedEndpoint {
+            peer: "192.0.2.2:8443".parse().unwrap(),
+            error: ErrorInfo { kind: ErrorKind::Handshake, message: "TLS handshake: alert".into() },
+            scan: None,
+        }));
+        assert_eq!(grade_notes(&report), ["no A+: not every address serves HSTS"]);
+
+        let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { unreachable!() };
+        endpoint.findings.push(Finding::new(
+            FindingId::ScanIncomplete,
+            Severity::Info,
+            "full scan incomplete",
+        ));
+        report.grade_caps = vec![GradeCap { id: FindingId::KxNoPq, grade: Grade::AMinus }];
+        report.grade = Some(Grade::AMinus);
+        assert_eq!(grade_notes(&report), ["rests on an incomplete scan (scan.incomplete)"]);
+    }
+
+    #[test]
+    fn colored_grade() {
+        let mut report = graded_report();
+        let out = render(&report, true);
+        assert!(out.contains("\n\x1b[1mGrade\x1b[0m\n  Overall      \x1b[33;1mC\x1b[0m\n"), "{out:?}");
+        assert!(out.contains("  Capped by    \x1b[33mC \x1b[0m  Legacy"), "{out:?}");
+        assert!(out.contains("supported \x1b[2m(proto.legacy_tls)\x1b[0m\n"), "{out:?}");
+        report.grade = Some(Grade::APlus);
+        assert!(render(&report, true).contains("  Overall      \x1b[32;1mA+\x1b[0m\n"));
+        report.grade = Some(Grade::F);
+        assert!(render(&report, true).contains("  Overall      \x1b[31;1mF\x1b[0m\n"));
     }
 
     #[test]

@@ -187,7 +187,7 @@ The grade starts at `A` and is capped by the worst finding of any checked addres
 | `C` | TLS 1.0 or 1.1 enabled |
 | `F` | Any `CRIT` finding |
 
-`INFO` findings do not cap the grade, except that a failed HSTS request rules out `A+`; neither do TLSA records whose DNSSEC status could not be determined (`dane.insecure` when the resolver does not pass DNSSEC records). The JSON report lists the capping findings in `grade_caps` (`[{"id", "grade"}]`, worst first).
+`INFO` findings do not cap the grade, except that a failed HSTS request rules out `A+`; neither do TLSA records whose DNSSEC status could not be determined (`dane.insecure` when the resolver does not pass DNSSEC records). The human output ends with a `Grade` section: the grade, the capping findings (worst first) and whether it rests on an incomplete scan. The JSON report lists the capping findings in `grade_caps` (`[{"id", "grade"}]`, worst first).
 
 ## Exit codes
 
