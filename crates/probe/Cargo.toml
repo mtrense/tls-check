@@ -8,12 +8,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+tls-check-model.workspace = true
+tokio = { workspace = true, features = ["io-util", "time"] }
 
 [dev-dependencies]
 # cross-check: rustls' server-side Acceptor must parse the ClientHellos built here
 rustls.workspace = true
 # self-signed certificate for the rustls server answering in the ServerHello parser tests
 tls-check-testkit.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

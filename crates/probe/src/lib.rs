@@ -2,12 +2,18 @@
 //!
 //! Currently: the [`ClientHello`] builder, which encodes arbitrary (also invalid or legacy) hellos into TLS
 //! records, see [`ClientHello::encode`], and the parser of the server's answer, [`ServerResponse::parse`]
-//! (`ServerHello`, `HelloRetryRequest` or alert).
+//! (`ServerHello`, `HelloRetryRequest` or alert), and protocol version enumeration over connections opened
+//! by a [`Connect`] implementation, see [`enumerate`].
 
 mod client_hello;
 mod server_hello;
+mod versions;
 
 pub use client_hello::{ClientHello, EncodeError, Extension, KeyShareEntry, MAX_FRAGMENT_LEN};
 pub use server_hello::{
     Alert, HELLO_RETRY_REQUEST_RANDOM, ParseError, RawExtension, ServerHello, ServerResponse,
+};
+pub use versions::{
+    Connect, MAX_SUITES_PER_HELLO, PROBED_VERSIONS, ProbeOptions, Rejection, VersionSupport, enumerate,
+    probe_version,
 };
