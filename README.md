@@ -225,3 +225,8 @@ All tasks run through [`just`](https://github.com/casey/just); CI uses the same 
 | `just dist <target>` | Release archive for one target in `target/dist/` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`); the static Linux binaries are cross-compiled with [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and need `zig` |
 | `just dist-check <target>` | Smoke-test a `dist` archive (static linking, `--version`, a live check of `example.com`; Linux binaries run in a container, needs docker) |
 | `just dist-all` | `dist` and `dist-check` for every target (macOS host) |
+| `just checksums` | Write and verify `target/dist/SHA256SUMS` over the archives there |
+| `just release-check-tag <tag>` | Fail unless the tag (e.g. `v0.1.0`) matches the package version |
+| `just lint-workflows` | `actionlint` and `zizmor` over the GitHub Actions workflows |
+
+Releases: bump the version in `Cargo.toml`, commit, then push a tag `v<version>`; the `Release` workflow builds and checks all four archives and creates a draft GitHub release with them and `SHA256SUMS`, to be published by hand.

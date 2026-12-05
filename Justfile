@@ -118,3 +118,27 @@ dist-check target:
     if [ "$status" -gt 2 ]; then cat "$dir/out" >&2; echo "live check failed (exit $status)" >&2; exit 1; fi
     grep -q '^Handshake' "$dir/out" || { cat "$dir/out" >&2; echo "no handshake in output" >&2; exit 1; }
     echo "ok: $archive"
+
+# Write target/dist/SHA256SUMS over all `dist` archives there and verify it
+checksums:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd target/dist 2>/dev/null || { echo "missing target/dist, run: just dist <target>" >&2; exit 1; }
+    shopt -s nullglob
+    archives=(*.tar.gz)
+    [ ${#archives[@]} -gt 0 ] || { echo "no archives in target/dist, run: just dist <target>" >&2; exit 1; }
+    shasum -a 256 "${archives[@]}" > SHA256SUMS
+    shasum -a 256 -c SHA256SUMS
+
+# Fail unless the git tag (e.g. v0.1.0) matches the tls-check package version (release workflow)
+release-check-tag tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version=$(cargo pkgid -p tls-check | sed 's/.*@//')
+    [ "{{tag}}" = "v$version" ] || { echo "tag {{tag}} does not match package version $version (expected v$version)" >&2; exit 1; }
+    echo "ok: {{tag}}"
+
+# Lint the GitHub Actions workflows (needs actionlint and zizmor, not run by `check`/CI)
+lint-workflows:
+    actionlint .github/workflows/*.yml
+    zizmor --offline .github/workflows/
