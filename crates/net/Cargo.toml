@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 tls-check-model.workspace = true
 hickory-resolver.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "time"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
 futures-util.workspace = true

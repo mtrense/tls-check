@@ -2,11 +2,13 @@
 
 pub mod client_auth;
 pub mod dns;
+pub mod starttls;
 pub mod tcp;
 pub mod tls;
 
 pub use client_auth::{ClientAuthRequest, ClientCertFiles, ClientIdentity, ClientIdentityError};
 pub use dns::{DnsError, Family, Lookup, LookupError, PartialFailure, Resolution, SystemResolver, resolve};
+pub use starttls::{Conversation, StartTlsError, upgrade};
 pub use tcp::{AttemptError, ConnectError, Connected, FailedAttempt, connect};
 pub use tls::{
     CipherSuite, HandshakeError, HandshakeOptions, Handshaken, NamedGroup, Negotiated, ProtocolVersion,
