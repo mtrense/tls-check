@@ -26,7 +26,7 @@ use tls_check_net::{
     self as net, ClientIdentity, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated,
     Resolution, StartTlsError, SystemResolver,
 };
-pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family};
+pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -60,6 +60,9 @@ pub struct Options {
     /// `--starttls-ehlo`: the client's name in the SMTP `EHLO` command (a validated hostname: the dialog does
     /// not escape it).
     pub ehlo_name: String,
+    /// `--online` / `--offline`: third-party lookups (OCSP, CRL, AIA, CT, CAA, DANE) obtain their
+    /// [`net::ThirdParty`] token only from [`Policy::third_party`] on this field, so none happens offline.
+    pub policy: Policy,
 }
 
 /// Whether and how the connection is upgraded via STARTTLS before the handshake.
@@ -503,6 +506,8 @@ mod tests {
             client_cert: None,
             starttls: StartTlsMode::Auto,
             ehlo_name: "localhost".to_owned(),
+            // Unit tests never contact third parties.
+            policy: Policy::Offline,
         }
     }
 

@@ -83,6 +83,7 @@ where
         client_cert: args.client_cert_files(),
         starttls: args.starttls_mode(),
         ehlo_name: args.starttls_ehlo.clone(),
+        policy: args.policy(),
     };
     match check(&args.target, &options) {
         Ok(report) => {

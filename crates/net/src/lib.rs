@@ -2,12 +2,14 @@
 
 pub mod client_auth;
 pub mod dns;
+pub mod gate;
 pub mod starttls;
 pub mod tcp;
 pub mod tls;
 
 pub use client_auth::{ClientAuthRequest, ClientCertFiles, ClientIdentity, ClientIdentityError};
 pub use dns::{DnsError, Family, Lookup, LookupError, PartialFailure, Resolution, SystemResolver, resolve};
+pub use gate::{Offline, Policy, ThirdParty};
 pub use starttls::{Conversation, StartTlsError, upgrade};
 pub use tcp::{AttemptError, ConnectError, Connected, FailedAttempt, connect};
 pub use tls::{

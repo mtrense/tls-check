@@ -1670,6 +1670,9 @@ dependencies = [
 [[package]]
 name = "tls-check-online"
 version = "0.1.0"
+dependencies = [
+ "tls-check-net",
+]
 
 [[package]]
 name = "tls-check-probe"

@@ -1,0 +1,28 @@
+# Clippy reads the nearest clippy.toml only, so this repeats the workspace settings (../../clippy.toml).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+
+# --offline gate: this crate contacts third-party hosts only through `tls_check_net::ThirdParty` (obtained
+# from `tls_check_net::Policy::third_party`), never by opening sockets, resolving names or building HTTP
+# clients itself. Paths of crates this crate does not depend on (yet) are allowed to be unresolvable.
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "use tls_check_net::ThirdParty (--offline gate)" },
+    { path = "std::net::TcpListener", reason = "use tls_check_net::ThirdParty (--offline gate)" },
+    { path = "std::net::UdpSocket", reason = "use tls_check_net::ThirdParty (--offline gate)" },
+    { path = "tokio::net::TcpStream", reason = "use tls_check_net::ThirdParty (--offline gate)", allow-invalid = true },
+    { path = "tokio::net::TcpSocket", reason = "use tls_check_net::ThirdParty (--offline gate)", allow-invalid = true },
+    { path = "tokio::net::TcpListener", reason = "use tls_check_net::ThirdParty (--offline gate)", allow-invalid = true },
+    { path = "tokio::net::UdpSocket", reason = "use tls_check_net::ThirdParty (--offline gate)", allow-invalid = true },
+    { path = "hickory_resolver::Resolver", reason = "use tls_check_net::ThirdParty (--offline gate)", allow-invalid = true },
+    { path = "reqwest::Client", reason = "use tls_check_net::ThirdParty (--offline gate)", allow-invalid = true },
+    { path = "reqwest::ClientBuilder", reason = "use tls_check_net::ThirdParty (--offline gate)", allow-invalid = true },
+    { path = "tls_check_net::SystemResolver", reason = "target resolution only; use tls_check_net::ThirdParty (--offline gate)" },
+]
+disallowed-methods = [
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "use tls_check_net::ThirdParty (--offline gate)" },
+    { path = "tokio::net::lookup_host", reason = "use tls_check_net::ThirdParty (--offline gate)", allow-invalid = true },
+    { path = "reqwest::get", reason = "use tls_check_net::ThirdParty (--offline gate)", allow-invalid = true },
+    { path = "tls_check_net::tcp::connect", reason = "target connection only; use tls_check_net::ThirdParty::connect (--offline gate)" },
+    { path = "tls_check_net::dns::resolve", reason = "target resolution only; use tls_check_net::ThirdParty (--offline gate)" },
+]

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{ArgAction, Parser};
-use tls_check_engine::{ClientCertFiles, Family, StartTlsMode};
+use tls_check_engine::{ClientCertFiles, Family, Policy, StartTlsMode};
 use tls_check_model::{Host, StartTls, Target};
 
 use crate::duration::parse_duration;
@@ -199,6 +199,11 @@ impl Args {
             (None, true) => StartTlsMode::Off,
             (None, false) => StartTlsMode::Auto,
         }
+    }
+
+    /// `--online` (default) / `--offline`.
+    pub fn policy(&self) -> Policy {
+        if self.offline { Policy::Offline } else { Policy::Online }
     }
 
     /// The first given option that is accepted by the parser but not implemented yet.
@@ -442,6 +447,17 @@ mod tests {
         assert_eq!(parse(&["x"]).unwrap().family(), None);
         assert_eq!(parse(&["-4", "x"]).unwrap().family(), Some(Family::Ipv4));
         assert_eq!(parse(&["--ipv6", "x"]).unwrap().family(), Some(Family::Ipv6));
+    }
+
+    #[test]
+    fn network_policy() {
+        for (args, policy) in [
+            (&["x"][..], Policy::Online),
+            (&["--online", "x"], Policy::Online),
+            (&["--offline", "x"], Policy::Offline),
+        ] {
+            assert_eq!(parse(args).unwrap().policy(), policy, "{args:?}");
+        }
     }
 
     #[test]
