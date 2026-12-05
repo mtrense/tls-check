@@ -16,6 +16,8 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::prelude::FromDer;
 
+use crate::sct::{self, Sct, SctError};
+
 /// Tolerated clock difference for `thisUpdate` lying in the future.
 pub(crate) const CLOCK_SKEW: Duration = Duration::from_mins(5);
 
@@ -57,12 +59,14 @@ impl RevocationReason {
 }
 
 /// A verified OCSP response about one certificate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcspResponse {
     pub status: CertStatus,
     pub this_update: OffsetDateTime,
     /// `None` if the responder gives no expiry (newer information is always available).
     pub next_update: Option<OffsetDateTime>,
+    /// The SCTs of the single response's SCT list extension (empty without one), or why they cannot be read.
+    pub scts: Result<Vec<Sct>, SctError>,
 }
 
 /// Why an OCSP response is unusable (or no request could be built).
@@ -235,6 +239,7 @@ pub fn evaluate_ocsp(
         status: single.status,
         this_update: single.this_update,
         next_update: single.next_update,
+        scts: single.sct_list.map_or(Ok(Vec::new()), sct::from_extension_value),
     })
 }
 
@@ -354,6 +359,8 @@ struct SingleResponse<'a> {
     status: CertStatus,
     this_update: OffsetDateTime,
     next_update: Option<OffsetDateTime>,
+    /// `extnValue` of the SCT list extension, if present.
+    sct_list: Option<&'a [u8]>,
 }
 
 const MALFORMED: OcspError = OcspError::Malformed;
@@ -430,6 +437,19 @@ fn parse_single(der: &[u8]) -> Result<SingleResponse<'_>, OcspError> {
     let this_update = generalized_time(single.read(0x18)?)?;
     let next_update =
         single.optional(0xa0)?.map(|t| Reader::new(t).single(0x18).and_then(generalized_time)).transpose()?;
+    let mut sct_list = None;
+    if let Some(extensions) = single.optional(0xa1)? {
+        let mut extensions = Reader::new(Reader::new(extensions).single(0x30)?);
+        while !extensions.is_empty() {
+            let mut extension = Reader::new(extensions.read(0x30)?);
+            let oid = extension.read(0x06)?;
+            extension.optional(0x01)?; // critical
+            let value = extension.single(0x04)?;
+            if oid == sct::OCSP_OID {
+                sct_list = Some(value);
+            }
+        }
+    }
     Ok(SingleResponse {
         hash_oid,
         issuer_name_hash,
@@ -438,6 +458,7 @@ fn parse_single(der: &[u8]) -> Result<SingleResponse<'_>, OcspError> {
         status,
         this_update,
         next_update,
+        sct_list,
     })
 }
 
@@ -554,6 +575,7 @@ impl<'a> Reader<'a> {
 mod tests {
     use time::macros::datetime;
     use tls_check_testkit::Pki;
+    use tls_check_testkit::ct::{self, sct_list};
     use tls_check_testkit::ocsp::{Response, Signer, Status, unsuccessful};
 
     use super::*;
@@ -605,8 +627,20 @@ mod tests {
                 status: CertStatus::Good,
                 this_update: datetime!(2026-12-04 00:00 UTC),
                 next_update: Some(datetime!(2026-12-11 00:00 UTC)),
+                scts: Ok(Vec::new()),
             }
         );
+    }
+
+    #[test]
+    fn scts_of_the_single_response_extension() {
+        let pki = pki();
+        let at = datetime!(2026-12-01 00:00 UTC);
+        let list = sct_list(&[ct::Sct::new([7; 32], at)]);
+        let response = evaluate(&pki, &Response { sct_list: Some(list), ..good() }).unwrap();
+        assert_eq!(response.scts, Ok(vec![Sct { log_id: [7; 32], timestamp: at }]));
+        let malformed = Response { sct_list: Some(vec![0, 5, 1]), ..good() };
+        assert_eq!(evaluate(&pki, &malformed).unwrap().scts, Err(SctError));
     }
 
     #[test]

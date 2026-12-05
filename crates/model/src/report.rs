@@ -337,6 +337,89 @@ impl fmt::Display for RevocationSource {
     }
 }
 
+/// Certificate Transparency (RFC 6962): the signed certificate timestamps (SCTs) delivered with the leaf
+/// certificate and (online) the logs they come from, according to the CT log list.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Ct {
+    /// SCTs embedded in the leaf certificate, then those of the stapled OCSP response; SCTs sent in the TLS
+    /// extension are not seen. Signatures are not verified.
+    pub scts: Vec<Sct>,
+    /// Whether the SCTs satisfy Chrome's CT policy (see `ct.policy_not_met`); `None` if the log list was not
+    /// checked (see `detail`) or the leaf is not trusted by the Mozilla roots.
+    pub policy_met: Option<bool>,
+    /// Why the SCTs were not checked against the log list (e.g. "log list not checked (--offline)"), or why
+    /// some could not be read; `None` otherwise.
+    pub detail: Option<String>,
+}
+
+/// A signed certificate timestamp: a log's promise to publish the certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Sct {
+    pub source: SctSource,
+    /// Log id (SHA-256 hash of the log's public key), base64.
+    pub log_id: String,
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "Rfc3339")]
+    pub timestamp: OffsetDateTime,
+    /// The log according to the CT log list; `None` if it is not listed or the list was not checked.
+    pub log: Option<CtLog>,
+}
+
+/// Where an SCT was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SctSource {
+    /// Embedded in the certificate.
+    Embedded,
+    /// In the OCSP response stapled by the server.
+    OcspStapled,
+}
+
+impl fmt::Display for SctSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            SctSource::Embedded => "embedded",
+            SctSource::OcspStapled => "stapled OCSP response",
+        })
+    }
+}
+
+/// A CT log as listed in the CT log list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CtLog {
+    /// E.g. `Google 'Argon2026h2'`.
+    pub description: String,
+    /// E.g. `Google`.
+    pub operator: String,
+    pub state: CtLogState,
+}
+
+/// State of a CT log in the log list; SCTs count for the CT policy from `qualified`, `usable` and `readonly`
+/// logs, and from `retired` logs if issued before the retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CtLogState {
+    Pending,
+    Qualified,
+    Usable,
+    Readonly,
+    Retired,
+    Rejected,
+}
+
+impl fmt::Display for CtLogState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            CtLogState::Pending => "pending",
+            CtLogState::Qualified => "qualified",
+            CtLogState::Usable => "usable",
+            CtLogState::Readonly => "readonly",
+            CtLogState::Retired => "retired",
+            CtLogState::Rejected => "rejected",
+        })
+    }
+}
+
 /// A set of trust anchors the presented chain is validated against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -436,6 +519,8 @@ pub struct CheckedEndpoint {
     pub aia_fetched: Vec<FetchedCertificate>,
     /// Revocation status of the leaf certificate.
     pub revocation: Revocation,
+    /// Certificate Transparency: the SCTs delivered with the leaf certificate.
+    pub ct: Ct,
     /// Findings about this endpoint's handshake and certificate chain.
     pub findings: Vec<Finding>,
 }
@@ -799,6 +884,25 @@ mod tests {
     }
 
     #[test]
+    fn ct_display_and_json() {
+        assert_eq!(SctSource::Embedded.to_string(), "embedded");
+        assert_eq!(SctSource::OcspStapled.to_string(), "stapled OCSP response");
+        let states = [
+            (CtLogState::Pending, "pending"),
+            (CtLogState::Qualified, "qualified"),
+            (CtLogState::Usable, "usable"),
+            (CtLogState::Readonly, "readonly"),
+            (CtLogState::Retired, "retired"),
+            (CtLogState::Rejected, "rejected"),
+        ];
+        for (state, name) in states {
+            assert_eq!(state.to_string(), name);
+            assert_eq!(serde_json::to_value(state).unwrap(), name);
+        }
+        assert_eq!(serde_json::to_value(SctSource::OcspStapled).unwrap(), "ocsp_stapled");
+    }
+
+    #[test]
     fn chain_entry_accessors_and_json() {
         let parsed = ChainEntry::Parsed(certificate());
         assert_eq!(parsed.certificate(), Some(&certificate()));
@@ -866,6 +970,7 @@ mod tests {
             trust: Vec::new(),
             aia_fetched: Vec::new(),
             revocation: Revocation::default(),
+            ct: Ct::default(),
             findings: severities.iter().map(|&s| Finding::new(FindingId::CertExpired, s, "title")).collect(),
         }
     }

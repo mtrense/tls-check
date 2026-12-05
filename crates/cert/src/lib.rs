@@ -14,6 +14,7 @@ mod expiry;
 mod hostname;
 mod ocsp;
 mod parse;
+mod sct;
 mod strength;
 mod structure;
 mod trust;
@@ -27,6 +28,7 @@ pub use ocsp::{
     ocsp_responder,
 };
 pub use parse::{ParseError, ParsedChain, format_name, parse, parse_chain};
+pub use sct::{Sct, SctError, embedded_scts};
 pub use strength::{check_strength, is_weak_key};
 pub use structure::check_structure;
 pub use trust::{

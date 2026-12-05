@@ -15,6 +15,7 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 tls-check-testkit.workspace = true

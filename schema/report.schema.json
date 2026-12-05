@@ -191,6 +191,10 @@
           "minimum": 0.0,
           "type": "number"
         },
+        "ct": {
+          "$ref": "#/$defs/Ct",
+          "description": "Certificate Transparency: the SCTs delivered with the leaf certificate."
+        },
         "findings": {
           "description": "Findings about this endpoint's handshake and certificate chain.",
           "items": {
@@ -225,6 +229,7 @@
         "trust",
         "aia_fetched",
         "revocation",
+        "ct",
         "findings"
       ],
       "type": "object"
@@ -268,6 +273,70 @@
         "name"
       ],
       "type": "object"
+    },
+    "Ct": {
+      "description": "Certificate Transparency (RFC 6962): the signed certificate timestamps (SCTs) delivered with the leaf\ncertificate and (online) the logs they come from, according to the CT log list.",
+      "properties": {
+        "detail": {
+          "description": "Why the SCTs were not checked against the log list (e.g. \"log list not checked (--offline)\"), or why\nsome could not be read; `None` otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy_met": {
+          "description": "Whether the SCTs satisfy Chrome's CT policy (see `ct.policy_not_met`); `None` if the log list was not\nchecked (see `detail`) or the leaf is not trusted by the Mozilla roots.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "scts": {
+          "description": "SCTs embedded in the leaf certificate, then those of the stapled OCSP response; SCTs sent in the TLS\nextension are not seen. Signatures are not verified.",
+          "items": {
+            "$ref": "#/$defs/Sct"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "scts"
+      ],
+      "type": "object"
+    },
+    "CtLog": {
+      "description": "A CT log as listed in the CT log list.",
+      "properties": {
+        "description": {
+          "description": "E.g. `Google 'Argon2026h2'`.",
+          "type": "string"
+        },
+        "operator": {
+          "description": "E.g. `Google`.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/CtLogState"
+        }
+      },
+      "required": [
+        "description",
+        "operator",
+        "state"
+      ],
+      "type": "object"
+    },
+    "CtLogState": {
+      "description": "State of a CT log in the log list; SCTs count for the CT policy from `qualified`, `usable` and `readonly`\nlogs, and from `retired` logs if issued before the retirement.",
+      "enum": [
+        "pending",
+        "qualified",
+        "usable",
+        "readonly",
+        "retired",
+        "rejected"
+      ],
+      "type": "string"
     },
     "Endpoint": {
       "description": "One address of the target that was checked: either the full result of the handshake with it, or why\nthe check of that address failed.\n\nJSON: the result's fields plus `\"status\": \"checked\"`, or `{\"status\": \"failed\", \"peer\", \"error\"}`.",
@@ -562,6 +631,26 @@
         {
           "const": "crl.fetch_failed",
           "description": "`INFO`: a CRL could not be downloaded (unreachable, HTTP error, timeout, too large, not `http://`)."
+        },
+        {
+          "const": "ct.no_scts",
+          "description": "`INFO`: the leaf certificate is trusted by the Mozilla roots but no SCT was found (embedded or in the\n stapled OCSP response; SCTs sent in the TLS extension are not seen); browsers require SCTs for publicly\n trusted certificates."
+        },
+        {
+          "const": "ct.malformed",
+          "description": "`WARN`: the SCT list embedded in the leaf certificate or in the stapled OCSP response cannot be parsed."
+        },
+        {
+          "const": "ct.unknown_log",
+          "description": "`INFO`: an SCT comes from a log that is not in the CT log list (online only)."
+        },
+        {
+          "const": "ct.policy_not_met",
+          "description": "`WARN`: the SCTs of a leaf trusted by the Mozilla roots do not satisfy Chrome's CT policy: too few SCTs\n from logs usable at the time (2, embedded in certificates valid for more than 180 days 3), or not from\n at least two log operators (online only)."
+        },
+        {
+          "const": "ct.log_list_failed",
+          "description": "`INFO`: the CT log list could not be downloaded, so SCTs were not checked against it (online only)."
         }
       ],
       "type": "string"
@@ -843,6 +932,54 @@
         {
           "const": "unknown",
           "description": "Not determined (see `detail`), or the responder does not know the certificate.",
+          "type": "string"
+        }
+      ]
+    },
+    "Sct": {
+      "description": "A signed certificate timestamp: a log's promise to publish the certificate.",
+      "properties": {
+        "log": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CtLog"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The log according to the CT log list; `None` if it is not listed or the list was not checked."
+        },
+        "log_id": {
+          "description": "Log id (SHA-256 hash of the log's public key), base64.",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/SctSource"
+        },
+        "timestamp": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "log_id",
+        "timestamp"
+      ],
+      "type": "object"
+    },
+    "SctSource": {
+      "description": "Where an SCT was found.",
+      "oneOf": [
+        {
+          "const": "embedded",
+          "description": "Embedded in the certificate.",
+          "type": "string"
+        },
+        {
+          "const": "ocsp_stapled",
+          "description": "In the OCSP response stapled by the server.",
           "type": "string"
         }
       ]

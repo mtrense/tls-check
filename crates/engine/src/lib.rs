@@ -5,6 +5,7 @@
 
 mod aia;
 mod consistency;
+mod ct;
 mod lookups;
 mod revocation;
 mod signature;
@@ -30,7 +31,7 @@ use tls_check_net::{
     Resolution, StartTlsError, SystemResolver,
 };
 pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family, Policy};
-use tls_check_online::{AiaClient, CrlClient, OcspClient};
+use tls_check_online::{AiaClient, CrlClient, LogList, LogListClient, OcspClient};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -209,7 +210,7 @@ pub fn quick_blocking(target: &Target, options: &Options) -> Result<Report, Chec
 
 /// Quick run: load the trust stores, resolve the host (unless pinned by `--ip`), connect to the first
 /// reachable address (to every address with `--all-ips`), perform one handshake and judge the certificate
-/// chain.
+/// chain; online, the CT log list is downloaded meanwhile and the SCTs are judged with it.
 ///
 /// # Errors
 ///
@@ -220,16 +221,30 @@ pub fn quick_blocking(target: &Target, options: &Options) -> Result<Report, Chec
 pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckError> {
     let stores = TrustStores::load(options.ca_file.as_deref())?;
     let client = options.client_cert.as_ref().map(ClientIdentity::from_pem_files).transpose()?;
-    quick_with(
-        SystemResolver::new,
-        &Tcp,
-        target,
-        options,
-        &stores,
-        OffsetDateTime::now_utc(),
-        client.as_ref(),
-    )
-    .await
+    // The log list is needed once per run, whatever the number of endpoints; it downloads meanwhile.
+    let (report, log_list) = tokio::join!(
+        quick_with(
+            SystemResolver::new,
+            &Tcp,
+            target,
+            options,
+            &stores,
+            OffsetDateTime::now_utc(),
+            client.as_ref(),
+        ),
+        log_list(options),
+    );
+    let mut report = report?;
+    ct::apply_log_list(&mut report, log_list.as_ref());
+    Ok(report)
+}
+
+/// The CT log list (online only).
+async fn log_list(options: &Options) -> Result<LogList, ct::NoLogList> {
+    let third_party = options.policy.third_party().map_err(|_| ct::NoLogList::Offline)?;
+    let client =
+        LogListClient::new(third_party, options.timeout).map_err(|e| ct::NoLogList::Failed(e.to_string()))?;
+    client.fetch().await.map_err(|e| ct::NoLogList::Failed(e.to_string()))
 }
 
 /// Opens the transport to the target; [`Tcp`] in production, fakes in tests.
@@ -427,6 +442,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
             handshaken.chain.iter().cloned().chain(fetched.iter().map(|f| f.certificate.clone())).collect();
         let (revocation, revocation_findings) =
             revocation::check(&completed, negotiated.ocsp_response.as_deref(), lookups, now).await;
+        let (ct, ct_findings) = ct::collect(&completed, negotiated.ocsp_response.as_deref(), now);
 
         let mut findings = negotiated.findings();
         findings.extend(signature_finding);
@@ -438,14 +454,19 @@ impl<C: Connector> EndpointCheck<'_, C> {
         findings.extend(validity_findings);
         findings.extend(trust.findings);
         findings.extend(revocation_findings);
+        findings.extend(ct_findings);
         let endpoint = CheckedEndpoint {
             peer,
             connect_time,
-            handshake: handshake_summary(handshaken.sni, &negotiated),
+            handshake: Handshake {
+                sct_count: Some(ct.scts.len()),
+                ..handshake_summary(handshaken.sni, &negotiated)
+            },
             chain: chain.entries,
             trust: trust.results,
             aia_fetched: fetched.iter().map(aia::summary).collect(),
             revocation,
+            ct,
             findings,
         };
         Ok((Endpoint::Checked(endpoint), connection_findings))
@@ -496,7 +517,7 @@ fn handshake_summary(sni: Option<String>, negotiated: &Negotiated) -> Handshake 
             acceptable_cas: request.acceptable_cas.iter().map(|dn| cert::format_name(dn)).collect(),
             sent: request.sent,
         }),
-        // Counted from the certificate / stapled OCSP response in M2/M6.
+        // Counted by the caller (see `ct::collect`).
         sct_count: None,
         handshake_time: negotiated.handshake_time,
     }
@@ -744,7 +765,8 @@ mod tests {
         assert_eq!(handshake.sni.as_deref(), Some("example.com"));
         assert_eq!(handshake.alpn, None);
         assert!(!handshake.ocsp_stapled);
-        assert_eq!(handshake.sct_count, None);
+        assert_eq!(handshake.sct_count, Some(0));
+        assert_eq!(endpoint(&report).ct, tls_check_model::Ct::default());
         assert_eq!(handshake.client_auth, None);
         assert_eq!(findings(&report), []);
         assert_eq!(report.worst_severity(), None);
@@ -1338,6 +1360,36 @@ mod tests {
         assert!(endpoint.handshake.ocsp_stapled);
         assert_eq!(endpoint.revocation.status, tls_check_model::RevocationStatus::Revoked);
         assert_eq!(endpoint.revocation.source, Some(tls_check_model::RevocationSource::OcspStapled));
+    }
+
+    #[tokio::test]
+    async fn embedded_and_stapled_scts_are_counted() {
+        let at = time::macros::datetime!(2026-06-01 00:00 UTC);
+        let pki = testkit::Pki::with_scts(&["example.com"], &[testkit::ct::Sct::new([1; 32], at)]);
+        let response = testkit::ocsp::Response {
+            sct_list: Some(testkit::ct::sct_list(&[testkit::ct::Sct::new([2; 32], at)])),
+            ..testkit::ocsp::Response::new(
+                testkit::ocsp::Status::Good,
+                time::macros::datetime!(2026-12-04 00:00 UTC),
+                time::macros::datetime!(2026-12-11 00:00 UTC),
+            )
+        };
+        let identity = testkit::Identity {
+            ocsp: Some(pki.ocsp(&response)),
+            ..pki.identity(&[&pki.leaf, &pki.intermediate])
+        };
+        let report = check(identity, &no_stores()).await;
+        let endpoint = endpoint(&report);
+        assert_eq!(endpoint.handshake.sct_count, Some(2));
+        let sources: Vec<_> = endpoint.ct.scts.iter().map(|sct| (sct.source, sct.log_id.as_str())).collect();
+        let (one, two) = (testkit::ct::base64(&[1; 32]), testkit::ct::base64(&[2; 32]));
+        assert_eq!(
+            sources,
+            [
+                (tls_check_model::SctSource::Embedded, one.as_str()),
+                (tls_check_model::SctSource::OcspStapled, two.as_str())
+            ]
+        );
     }
 
     #[tokio::test]

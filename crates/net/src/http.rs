@@ -1,11 +1,18 @@
-//! Plain-HTTP client for third-party lookups (OCSP, CRL, later AIA), obtainable only through
-//! [`ThirdParty::http`](crate::ThirdParty::http).
+//! HTTP clients for third-party lookups, obtainable only through the [`ThirdParty`](crate::ThirdParty) token:
+//! [`Http`] (plain HTTP, [`ThirdParty::http`](crate::ThirdParty::http)) for OCSP, CRL and AIA, and [`Https`]
+//! ([`ThirdParty::https`](crate::ThirdParty::https)) for the CT log list.
 //!
-//! Only `http://` URLs are supported: OCSP, CRL and AIA URLs are plain HTTP by convention (RFC 5280,
-//! RFC 6960), as their TLS validation would depend on the very lookups they serve.
+//! [`Http`] accepts `http://` URLs only: OCSP, CRL and AIA URLs are plain HTTP by convention (RFC 5280,
+//! RFC 6960), as their TLS validation would depend on the very lookups they serve. [`Https`] accepts
+//! `https://` URLs only and validates the server against the bundled Mozilla roots (`webpki-roots`), not
+//! the system store, so the result does not depend on the machine.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
+
+use rustls::crypto::aws_lc_rs;
+use rustls::{ClientConfig, RootCertStore};
 
 /// Largest response body accepted by [`Http::post`].
 pub const MAX_BODY: usize = 1024 * 1024;
@@ -15,8 +22,8 @@ pub const MAX_BODY: usize = 1024 * 1024;
 pub enum HttpError {
     /// The URL cannot be parsed.
     InvalidUrl(String),
-    /// The URL's scheme is not `http`.
-    UnsupportedScheme(String),
+    /// The URL's scheme is not the one the client supports (`expected`).
+    UnsupportedScheme { scheme: String, expected: &'static str },
     /// Connecting, sending or receiving failed (DNS, refused, reset, …).
     Request(String),
     /// No complete response within the timeout.
@@ -31,8 +38,8 @@ impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HttpError::InvalidUrl(url) => write!(f, "invalid URL {url:?}"),
-            HttpError::UnsupportedScheme(scheme) => {
-                write!(f, "unsupported URL scheme {scheme:?} (only http)")
+            HttpError::UnsupportedScheme { scheme, expected } => {
+                write!(f, "unsupported URL scheme {scheme:?} (only {expected})")
             }
             HttpError::Request(reason) => f.write_str(reason),
             HttpError::Timeout(timeout) => write!(f, "no response within {}s", timeout.as_secs_f64()),
@@ -53,7 +60,18 @@ pub struct Http {
 
 impl Http {
     pub(crate) fn new(timeout: Duration) -> Result<Self, HttpError> {
+        // Never used for TLS (`https` URLs are refused), but reqwest needs a configuration: no roots.
+        Http::build(RootCertStore::empty(), timeout)
+    }
+
+    fn build(roots: RootCertStore, timeout: Duration) -> Result<Self, HttpError> {
+        let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| HttpError::Request(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
             .user_agent(concat!("tls-check/", env!("CARGO_PKG_VERSION")))
             .timeout(timeout)
             .build()
@@ -69,7 +87,7 @@ impl Http {
     /// [`HttpError`] if the URL is unusable, the request fails or times out, the status is no success or the
     /// body is too large.
     pub async fn post(&self, url: &str, content_type: &str, body: Vec<u8>) -> Result<Vec<u8>, HttpError> {
-        let url = check_url(url)?;
+        let url = check_url(url, "http")?;
         let request = self.client.post(url).header(reqwest::header::CONTENT_TYPE, content_type).body(body);
         self.send(request, MAX_BODY).await
     }
@@ -81,7 +99,7 @@ impl Http {
     /// [`HttpError`] if the URL is unusable, the request fails or times out, the status is no success or the
     /// body is too large.
     pub async fn get(&self, url: &str, max_body: usize) -> Result<Vec<u8>, HttpError> {
-        let url = check_url(url)?;
+        let url = check_url(url, "http")?;
         self.send(self.client.get(url), max_body).await
     }
 
@@ -118,10 +136,38 @@ impl Http {
     }
 }
 
-fn check_url(url: &str) -> Result<reqwest::Url, HttpError> {
+/// HTTPS client for third-party hosts (the CT log list); servers are validated against the bundled Mozilla
+/// roots, every request is limited by the timeout given at creation.
+#[derive(Debug, Clone)]
+pub struct Https {
+    http: Http,
+}
+
+impl Https {
+    pub(crate) fn new(timeout: Duration) -> Result<Self, HttpError> {
+        Https::with_roots(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }, timeout)
+    }
+
+    fn with_roots(roots: RootCertStore, timeout: Duration) -> Result<Self, HttpError> {
+        Ok(Https { http: Http::build(roots, timeout)? })
+    }
+
+    /// GETs `url`; returns the response body (at most `max_body` bytes) of a success status.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError`] if the URL is unusable, the request fails (also if the server's certificate is not
+    /// trusted) or times out, the status is no success or the body is too large.
+    pub async fn get(&self, url: &str, max_body: usize) -> Result<Vec<u8>, HttpError> {
+        let url = check_url(url, "https")?;
+        self.http.send(self.http.client.get(url), max_body).await
+    }
+}
+
+fn check_url(url: &str, expected: &'static str) -> Result<reqwest::Url, HttpError> {
     let parsed = reqwest::Url::parse(url).map_err(|_| HttpError::InvalidUrl(url.to_owned()))?;
-    if parsed.scheme() != "http" {
-        return Err(HttpError::UnsupportedScheme(parsed.scheme().to_owned()));
+    if parsed.scheme() != expected {
+        return Err(HttpError::UnsupportedScheme { scheme: parsed.scheme().to_owned(), expected });
     }
     Ok(parsed)
 }
@@ -146,11 +192,21 @@ mod tests {
         );
         assert_eq!(
             http.post("https://ocsp.example.test/", "a/b", Vec::new()).await,
-            Err(HttpError::UnsupportedScheme("https".into()))
+            Err(HttpError::UnsupportedScheme { scheme: "https".into(), expected: "http" })
         );
         assert_eq!(
             http.get("ldap://crl.example.test/", 1).await,
-            Err(HttpError::UnsupportedScheme("ldap".into()))
+            Err(HttpError::UnsupportedScheme { scheme: "ldap".into(), expected: "http" })
+        );
+    }
+
+    #[tokio::test]
+    async fn https_rejects_invalid_urls_and_plain_http() {
+        let https = Policy::Online.third_party().unwrap().https(TIMEOUT).unwrap();
+        assert_eq!(https.get("not a url", 1).await, Err(HttpError::InvalidUrl("not a url".into())));
+        assert_eq!(
+            https.get("http://ct.example.test/log_list.json", 1).await,
+            Err(HttpError::UnsupportedScheme { scheme: "http".into(), expected: "https" })
         );
     }
 
@@ -158,7 +214,10 @@ mod tests {
     fn error_messages() {
         let messages = [
             (HttpError::InvalidUrl("x".into()), "invalid URL \"x\""),
-            (HttpError::UnsupportedScheme("ftp".into()), "unsupported URL scheme \"ftp\" (only http)"),
+            (
+                HttpError::UnsupportedScheme { scheme: "ftp".into(), expected: "http" },
+                "unsupported URL scheme \"ftp\" (only http)",
+            ),
             (HttpError::Request("connection refused".into()), "connection refused"),
             (HttpError::Timeout(Duration::from_millis(1500)), "no response within 1.5s"),
             (HttpError::Status(503), "HTTP status 503"),
@@ -171,9 +230,39 @@ mod tests {
 
     /// Needs local port binding (not available in every sandbox).
     mod loopback {
-        use tls_check_testkit::http_responder;
+        use tls_check_testkit::{self as testkit, http_responder, https_responder};
 
         use super::*;
+
+        fn tls_server(pki: &testkit::Pki) -> Arc<rustls::ServerConfig> {
+            testkit::server_config(pki.identity(&[&pki.leaf, &pki.intermediate]), &[&testkit::TLS13])
+        }
+
+        #[tokio::test]
+        async fn https_gets_from_a_server_trusted_by_the_roots() {
+            let pki = testkit::Pki::new(&["localhost"]);
+            let (port, server) = https_responder(tls_server(&pki), 200, "application/json", b"{}".to_vec());
+            let mut roots = RootCertStore::empty();
+            roots.add(pki.root.clone()).unwrap();
+            let https = Https::with_roots(roots, TIMEOUT).unwrap();
+            let body = https.get(&format!("https://localhost:{port}/log_list.json"), 2).await.unwrap();
+            assert_eq!(body, b"{}");
+            let exchange = server.join().unwrap();
+            assert_eq!(exchange.request_line, "GET /log_list.json HTTP/1.1");
+            assert!(exchange.header("user-agent").unwrap().starts_with("tls-check/"));
+        }
+
+        #[tokio::test]
+        async fn https_rejects_a_server_not_trusted_by_the_mozilla_roots() {
+            let pki = testkit::Pki::new(&["localhost"]);
+            let (port, _server) = https_responder(tls_server(&pki), 200, "application/json", b"{}".to_vec());
+            let https = Policy::Online.third_party().unwrap().https(TIMEOUT).unwrap();
+            let result = https.get(&format!("https://localhost:{port}/"), 2).await;
+            assert!(
+                matches!(&result, Err(HttpError::Request(m)) if m.contains("UnknownIssuer")),
+                "{result:?}"
+            );
+        }
 
         #[tokio::test]
         async fn posts_the_body_and_returns_the_response() {

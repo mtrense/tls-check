@@ -5,6 +5,7 @@
 
 pub mod aia;
 pub mod crl;
+pub mod ct;
 mod http;
 pub mod ocsp;
 
@@ -22,7 +23,7 @@ use rustls::{RootCertStore, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
-pub use http::{HttpExchange, HttpListener, http_responder};
+pub use http::{HttpExchange, HttpListener, http_responder, https_responder};
 pub use rustls::version::{TLS12, TLS13};
 pub use rustls::{NamedGroup, ProtocolVersion};
 
@@ -172,6 +173,18 @@ impl Pki {
     /// responder.
     pub fn with_ca_issuers_and_ocsp(names: &[&str], ca_issuers: &str, ocsp: &str) -> Self {
         Pki::with_aia(names, &[(aia::ID_AD_OCSP, ocsp), (aia::ID_AD_CA_ISSUERS, ca_issuers)], None)
+    }
+
+    /// Like [`Pki::new`], but the leaf embeds the TLS-encoded SCT `list` (see [`ct::sct_list`]).
+    pub fn with_sct_list(names: &[&str], list: &[u8]) -> Self {
+        let mut params = leaf_params(names);
+        params.custom_extensions.push(ct::extension(list));
+        Pki::from_ca_with_leaf_params(Ca::new(), &params)
+    }
+
+    /// Like [`Pki::new`], but the leaf embeds `scts`.
+    pub fn with_scts(names: &[&str], scts: &[ct::Sct]) -> Self {
+        Pki::with_sct_list(names, &ct::sct_list(scts))
     }
 
     fn with_aia(names: &[&str], leaf_aia: &[(&[u8], &str)], intermediate_url: Option<&str>) -> Self {

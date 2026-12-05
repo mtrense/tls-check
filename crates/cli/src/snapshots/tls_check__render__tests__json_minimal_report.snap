@@ -53,6 +53,11 @@ expression: render_json(&minimal_report())
         "revocation_reason": null,
         "detail": "not queried (--offline)"
       },
+      "ct": {
+        "scts": [],
+        "policy_met": null,
+        "detail": null
+      },
       "findings": []
     }
   ],

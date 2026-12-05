@@ -43,6 +43,9 @@ pub struct Response {
     pub sha256_cert_id: bool,
     /// Serial number (DER `INTEGER` content) of the certificate the response is about; `None` for the leaf's.
     pub serial: Option<Vec<u8>>,
+    /// TLS-encoded SCT list (see [`ct::sct_list`](crate::ct::sct_list)) carried in the single response's
+    /// extensions.
+    pub sct_list: Option<Vec<u8>>,
 }
 
 impl Response {
@@ -55,6 +58,7 @@ impl Response {
             signer: Signer::Issuer,
             sha256_cert_id: false,
             serial: None,
+            sct_list: None,
         }
     }
 }
@@ -134,6 +138,12 @@ impl Pki {
         let mut single = [cert_id, status, generalized_time(response.this_update)].concat();
         if let Some(next_update) = response.next_update {
             single.extend(tlv(0xa0, &generalized_time(next_update)));
+        }
+        if let Some(list) = &response.sct_list {
+            // 1.3.6.1.4.1.11129.2.4.5 (RFC 6962 §3.3)
+            const OCSP_SCT: &[u8] = &[0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x05];
+            let extension = tlv(0x30, &[OCSP_SCT, &tlv(0x04, &crate::ct::extension_value(list))].concat());
+            single.extend(tlv(0xa1, &tlv(0x30, &extension)));
         }
         tlv(0x30, &single)
     }

@@ -48,7 +48,7 @@ mod tests {
     #[tokio::test]
     async fn only_http_urls_are_fetched() {
         let result = client().fetch("ldap://ca.example.test/").await;
-        assert_eq!(result, Err(HttpError::UnsupportedScheme("ldap".into())));
+        assert_eq!(result, Err(HttpError::UnsupportedScheme { scheme: "ldap".into(), expected: "http" }));
     }
 
     /// Needs local port binding (not available in every sandbox).

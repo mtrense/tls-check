@@ -9,9 +9,14 @@ publish.workspace = true
 
 [dependencies]
 tls-check-net.workspace = true
+tls-check-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time = { workspace = true, features = ["serde", "parsing"] }
 
 [dev-dependencies]
 tls-check-testkit.workspace = true
+time = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

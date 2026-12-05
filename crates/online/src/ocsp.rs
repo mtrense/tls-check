@@ -44,7 +44,7 @@ mod tests {
     #[tokio::test]
     async fn https_responders_are_not_queried() {
         let result = client().query("https://ocsp.example.test/", Vec::new()).await;
-        assert_eq!(result, Err(HttpError::UnsupportedScheme("https".into())));
+        assert_eq!(result, Err(HttpError::UnsupportedScheme { scheme: "https".into(), expected: "http" }));
     }
 
     /// Needs local port binding (not available in every sandbox).

@@ -27,6 +27,8 @@ unused-allowed-license = "allow"
 # the license text available, see PLAN.md M9); allowed for that crate only.
 exceptions = [
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    # Same data, pulled in by rustls-platform-verifier (reqwest's rustls feature; unused, net configures rustls itself).
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
 ]
 # Our own crates are unpublished workspace members.
 [licenses.private]
@@ -51,6 +53,7 @@ skip = [
     { crate = "synstructure@0.13", reason = "asn1-rs-derive via x509-parser still on syn 2 / synstructure 0.13" },
     # Windows-only crates; hickory/tokio (ipconfig, mio, socket2, parking_lot) and clap (anstream) pin different generations.
     { crate = "windows-sys@0.61", reason = "tokio/mio/socket2/ipconfig vs. clap/anstream on 0.101; Windows-only" },
+    { crate = "windows-sys@0.52", reason = "rustls-platform-verifier via reqwest's rustls feature (unused, net configures rustls itself); Windows-only" },
     { crate = "windows-link@0.2", reason = "jni/parking_lot/windows-registry vs. newer windows-sys; Windows-only" },
 ]
 

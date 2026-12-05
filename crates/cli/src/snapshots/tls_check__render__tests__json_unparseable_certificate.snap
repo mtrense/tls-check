@@ -117,6 +117,11 @@ expression: render_json(&report_with_unparseable())
         "revocation_reason": null,
         "detail": "not queried (--offline)"
       },
+      "ct": {
+        "scts": [],
+        "policy_met": null,
+        "detail": null
+      },
       "findings": []
     }
   ],

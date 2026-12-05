@@ -104,6 +104,11 @@ expression: render_json(&all_ips_report())
         "revocation_reason": null,
         "detail": "not queried (--offline)"
       },
+      "ct": {
+        "scts": [],
+        "policy_met": null,
+        "detail": null
+      },
       "findings": [
         {
           "id": "kx.no_pq",
@@ -196,6 +201,11 @@ expression: render_json(&all_ips_report())
         "revoked_at": null,
         "revocation_reason": null,
         "detail": "not queried (--offline)"
+      },
+      "ct": {
+        "scts": [],
+        "policy_met": null,
+        "detail": null
       },
       "findings": [
         {

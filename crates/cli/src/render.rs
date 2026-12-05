@@ -9,8 +9,8 @@ use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
 use tls_check_model::{
-    ChainEntry, CheckedEndpoint, Endpoint, ErrorReport, Finding, Report, Revocation, RevocationStatus,
-    Severity, Target,
+    ChainEntry, CheckedEndpoint, Ct, Endpoint, ErrorReport, Finding, Report, Revocation, RevocationStatus,
+    SctSource, Severity, Target,
 };
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
@@ -99,7 +99,7 @@ fn endpoint_sections(
     row(out, "ALPN", hs.alpn.as_deref().unwrap_or("-"))?;
     row(out, "OCSP", if hs.ocsp_stapled { "stapled" } else { "not stapled" })?;
     if let Some(count) = hs.sct_count {
-        row(out, "SCTs", count)?;
+        row(out, "SCTs", sct_count(count, &endpoint.ct))?;
     }
     row(
         out,
@@ -160,7 +160,47 @@ fn endpoint_sections(
         let label = if i == 0 { "AIA fetched" } else { "" };
         row(out, label, format_args!("{} ({})", fetched.subject, fetched.url))?;
     }
-    row(out, "Revocation", revocation(&endpoint.revocation))
+    row(out, "Revocation", revocation(&endpoint.revocation))?;
+    for (i, line) in ct_lines(&endpoint.ct).iter().enumerate() {
+        row(out, if i == 0 { "CT" } else { "" }, line)?;
+    }
+    Ok(())
+}
+
+/// `0`, `3 (2 embedded, 1 stapled OCSP response)`.
+fn sct_count(count: usize, ct: &Ct) -> String {
+    let by_source: Vec<_> = [SctSource::Embedded, SctSource::OcspStapled]
+        .into_iter()
+        .filter_map(|source| {
+            let n = ct.scts.iter().filter(|sct| sct.source == source).count();
+            (n > 0).then(|| format!("{n} {source}"))
+        })
+        .collect();
+    if by_source.is_empty() { count.to_string() } else { format!("{count} ({})", by_source.join(", ")) }
+}
+
+/// One line per SCT (`Google 'Argon2026h2' (usable), embedded 2026-… UTC`, the log id if the log is not
+/// known), then the policy verdict (`policy met`, `policy not met`) or why the logs are unknown.
+fn ct_lines(ct: &Ct) -> Vec<String> {
+    let mut lines: Vec<_> = ct
+        .scts
+        .iter()
+        .map(|sct| {
+            let log = match &sct.log {
+                Some(log) => format!("{} ({})", log.description, log.state),
+                None if ct.detail.is_none() => format!("unknown log {}", sct.log_id),
+                None => format!("log {}", sct.log_id),
+            };
+            format!("{log}, {} {}", sct.source, utc(sct.timestamp))
+        })
+        .collect();
+    match (ct.policy_met, &ct.detail) {
+        (Some(true), _) => lines.push("policy met".to_owned()),
+        (Some(false), _) => lines.push("policy not met".to_owned()),
+        (None, Some(detail)) => lines.push(detail.clone()),
+        (None, None) => {}
+    }
+    lines
 }
 
 /// `good (stapled OCSP response, next update …)`, `revoked 2026-… UTC, keyCompromise (OCSP responder)`,
@@ -259,9 +299,9 @@ mod tests {
 
     use time::OffsetDateTime;
     use tls_check_model::{
-        AltName, Certificate, ClientAuthRequest, CodePoint, ErrorInfo, ErrorKind, FailedEndpoint,
-        FetchedCertificate, FindingId, Fingerprints, Handshake, PublicKey, RevocationSource, TrustResult,
-        TrustStoreKind, UnparseableCertificate, Validity,
+        AltName, Certificate, ClientAuthRequest, CodePoint, CtLog, CtLogState, ErrorInfo, ErrorKind,
+        FailedEndpoint, FetchedCertificate, FindingId, Fingerprints, Handshake, PublicKey, RevocationSource,
+        Sct, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
     };
     use tls_check_net::DnsError;
 
@@ -338,6 +378,7 @@ mod tests {
                 ocsp_responder: Some("http://ocsp.example.test".into()),
                 ..Revocation::default()
             },
+            ct: Ct::default(),
             chain,
             findings,
         })
@@ -374,6 +415,15 @@ mod tests {
             this_update: OffsetDateTime::from_unix_timestamp(1_767_312_000).ok(),
             next_update: OffsetDateTime::from_unix_timestamp(1_767_916_800).ok(),
             ..Revocation::default()
+        };
+        endpoint.handshake.sct_count = Some(2);
+        endpoint.ct = Ct {
+            scts: vec![
+                sct(SctSource::Embedded, "AQ==", Some(("Google 'Argon2026h1'", CtLogState::Usable))),
+                sct(SctSource::Embedded, "Ag==", Some(("Sectigo 'Elephant2026h1'", CtLogState::Qualified))),
+            ],
+            policy_met: Some(true),
+            detail: None,
         };
         report.findings = vec![Finding::new(
             FindingId::TcpUnreachableAddress,
@@ -529,6 +579,66 @@ mod tests {
         report.endpoints = vec![checked("192.0.2.1:443", handshake, Vec::new(), Vec::new())];
         let out = render(&report, false);
         assert!(out.contains("  OCSP         stapled\n  SCTs         2\n  Client auth  not requested\n  Time         31 ms\n"), "{out}");
+    }
+
+    fn sct(source: SctSource, id: &str, log: Option<(&str, CtLogState)>) -> Sct {
+        Sct {
+            source,
+            log_id: id.into(),
+            // 2026-01-01T00:00:00Z
+            timestamp: OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap(),
+            log: log.map(|(description, state)| CtLog {
+                description: description.into(),
+                operator: "Op".into(),
+                state,
+            }),
+        }
+    }
+
+    #[test]
+    fn sct_count_by_source() {
+        let ct = Ct {
+            scts: vec![
+                sct(SctSource::Embedded, "AQ==", None),
+                sct(SctSource::Embedded, "Ag==", None),
+                sct(SctSource::OcspStapled, "Aw==", None),
+            ],
+            ..Ct::default()
+        };
+        assert_eq!(sct_count(3, &ct), "3 (2 embedded, 1 stapled OCSP response)");
+        assert_eq!(sct_count(0, &Ct::default()), "0");
+    }
+
+    #[test]
+    fn ct_lines_per_sct_and_policy() {
+        let checked = Ct {
+            scts: vec![
+                sct(SctSource::Embedded, "AQ==", Some(("Google 'A'", CtLogState::Usable))),
+                sct(SctSource::OcspStapled, "Ag==", None),
+            ],
+            policy_met: Some(false),
+            detail: None,
+        };
+        assert_eq!(
+            ct_lines(&checked),
+            [
+                "Google 'A' (usable), embedded 2026-01-01 00:00:00 UTC",
+                "unknown log Ag==, stapled OCSP response 2026-01-01 00:00:00 UTC",
+                "policy not met",
+            ]
+        );
+        let met = Ct { policy_met: Some(true), ..checked };
+        assert_eq!(ct_lines(&met).last().unwrap(), "policy met");
+        let offline = Ct {
+            scts: vec![sct(SctSource::Embedded, "AQ==", None)],
+            policy_met: None,
+            detail: Some("log list not checked (--offline)".into()),
+        };
+        assert_eq!(
+            ct_lines(&offline),
+            ["log AQ==, embedded 2026-01-01 00:00:00 UTC", "log list not checked (--offline)"]
+        );
+        assert_eq!(ct_lines(&Ct::default()), Vec::<String>::new());
     }
 
     #[test]

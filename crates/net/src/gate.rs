@@ -10,7 +10,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use crate::http::{Http, HttpError};
+use crate::http::{Http, HttpError, Https};
 use crate::tcp::{self, ConnectError, Connected};
 
 /// `--online` (default) / `--offline`: whether hosts other than the target may be contacted.
@@ -83,6 +83,16 @@ impl ThirdParty {
     /// [`HttpError::Request`] if the client cannot be built.
     pub fn http(self, timeout: Duration) -> Result<Http, HttpError> {
         Http::new(timeout)
+    }
+
+    /// An HTTPS client for third-party hosts (the CT log list), validating servers against the bundled
+    /// Mozilla roots; each request is limited by `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError::Request`] if the client cannot be built.
+    pub fn https(self, timeout: Duration) -> Result<Https, HttpError> {
+        Https::new(timeout)
     }
 }
 

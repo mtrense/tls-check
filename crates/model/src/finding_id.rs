@@ -119,6 +119,20 @@ finding_ids! {
     CrlInvalid = "crl.invalid",
     /// `INFO`: a CRL could not be downloaded (unreachable, HTTP error, timeout, too large, not `http://`).
     CrlFetchFailed = "crl.fetch_failed",
+    /// `INFO`: the leaf certificate is trusted by the Mozilla roots but no SCT was found (embedded or in the
+    /// stapled OCSP response; SCTs sent in the TLS extension are not seen); browsers require SCTs for publicly
+    /// trusted certificates.
+    CtNoScts = "ct.no_scts",
+    /// `WARN`: the SCT list embedded in the leaf certificate or in the stapled OCSP response cannot be parsed.
+    CtMalformed = "ct.malformed",
+    /// `INFO`: an SCT comes from a log that is not in the CT log list (online only).
+    CtUnknownLog = "ct.unknown_log",
+    /// `WARN`: the SCTs of a leaf trusted by the Mozilla roots do not satisfy Chrome's CT policy: too few SCTs
+    /// from logs usable at the time (2, embedded in certificates valid for more than 180 days 3), or not from
+    /// at least two log operators (online only).
+    CtPolicyNotMet = "ct.policy_not_met",
+    /// `INFO`: the CT log list could not be downloaded, so SCTs were not checked against it (online only).
+    CtLogListFailed = "ct.log_list_failed",
 }
 
 impl fmt::Display for FindingId {
@@ -203,7 +217,7 @@ mod tests {
         for id in FindingId::ALL {
             let (prefix, name) = id.as_str().split_once('.').unwrap();
             assert!(
-                ["dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp", "crl"].contains(&prefix),
+                ["dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp", "crl", "ct"].contains(&prefix),
                 "{id}"
             );
             assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{id}");

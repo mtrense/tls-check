@@ -14,6 +14,7 @@ Handshake
   Group        X25519
   ALPN         -
   OCSP         stapled
+  SCTs         2 (2 embedded)
   Client auth  requested, no certificate sent
   Client CAs   CN=Example Client CA
                O=Example, CN=Other Client CA
@@ -38,6 +39,9 @@ Certificate
   Trust        system store: not trusted (no path to a trusted root)
                Mozilla roots: trusted (CN=Example Root)
   Revocation   good (stapled OCSP response, next update 2026-01-09 00:00:00 UTC)
+  CT           Google 'Argon2026h1' (usable), embedded 2026-01-01 00:00:00 UTC
+               Sectigo 'Elephant2026h1' (qualified), embedded 2026-01-01 00:00:00 UTC
+               policy met
 
 Findings
   INFO  1 of 2 addresses unreachable (tcp.unreachable_address)

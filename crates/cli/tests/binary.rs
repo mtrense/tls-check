@@ -310,6 +310,23 @@ fn live_missing_intermediate_is_fetched_via_aia() {
     );
 }
 
+/// `github.com` embeds SCTs from several operators' logs: online they are looked up in the CT log list and
+/// satisfy the policy, offline they are only counted.
+#[test]
+#[ignore = "needs internet access"]
+fn live_scts_are_checked_against_the_log_list() {
+    let out = tls_check(&["--no-color", "github.com"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(" embedded)\n"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("\n  CT           "), "{stdout}");
+    assert!(stdout.contains("\n               policy met\n"), "{stdout}");
+    assert!(!stdout.contains("(ct."), "{stdout}");
+
+    let out = tls_check(&["--no-color", "--offline", "github.com"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\n               log list not checked (--offline)\n"), "{stdout}");
+}
+
 #[test]
 fn alpn_list_is_offered_and_the_selected_protocol_shown() {
     let identity = testkit::with_intermediate(&["127.0.0.1"]);

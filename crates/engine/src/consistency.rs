@@ -102,6 +102,7 @@ mod tests {
             trust: Vec::new(),
             aia_fetched: Vec::new(),
             revocation: tls_check_model::Revocation::default(),
+            ct: tls_check_model::Ct::default(),
             findings: Vec::new(),
         })
     }

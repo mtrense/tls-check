@@ -43,7 +43,7 @@ expression: render_json(&full_report())
           ],
           "sent": false
         },
-        "sct_count": null,
+        "sct_count": 2,
         "handshake_time_ms": 31.0
       },
       "chain": [
@@ -125,6 +125,32 @@ expression: render_json(&full_report())
         "next_update": "2026-01-09T00:00:00Z",
         "revoked_at": null,
         "revocation_reason": null,
+        "detail": null
+      },
+      "ct": {
+        "scts": [
+          {
+            "source": "embedded",
+            "log_id": "AQ==",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "log": {
+              "description": "Google 'Argon2026h1'",
+              "operator": "Op",
+              "state": "usable"
+            }
+          },
+          {
+            "source": "embedded",
+            "log_id": "Ag==",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "log": {
+              "description": "Sectigo 'Elephant2026h1'",
+              "operator": "Op",
+              "state": "qualified"
+            }
+          }
+        ],
+        "policy_met": true,
         "detail": null
       },
       "findings": [
