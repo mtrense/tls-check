@@ -168,6 +168,7 @@ expression: render_json(&full_report())
         }
       },
       "scan": null,
+      "hsts": null,
       "findings": [
         {
           "id": "kx.no_pq",

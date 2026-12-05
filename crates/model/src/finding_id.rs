@@ -195,6 +195,18 @@ finding_ids! {
     /// `WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with
     /// MD5, SHA-1 or SHA-224 based signature schemes.
     SigWeakScheme = "sig.weak_scheme",
+    /// `WARN`: full mode, HTTP targets: the response to `HEAD /` carries no `Strict-Transport-Security`
+    /// header, so browsers do not enforce HTTPS for the host.
+    HstsMissing = "hsts.missing",
+    /// `WARN`: full mode, HTTP targets: the `Strict-Transport-Security` header is invalid (e.g. no or
+    /// malformed `max-age`, repeated directives); browsers ignore it.
+    HstsInvalid = "hsts.invalid",
+    /// `WARN`: full mode, HTTP targets: the HSTS `max-age` is shorter than 6 months (180 days); `max-age=0`
+    /// removes the policy.
+    HstsShortMaxAge = "hsts.short_max_age",
+    /// `INFO`: full mode, HTTP targets: the `HEAD /` request for the HSTS header failed (connection,
+    /// timeout, no HTTP/1.1 response).
+    HstsRequestFailed = "hsts.request_failed",
 }
 
 impl fmt::Display for FindingId {
@@ -281,7 +293,7 @@ mod tests {
             assert!(
                 [
                     "dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp", "crl", "ct", "caa", "dane",
-                    "scan", "proto", "cipher", "sig"
+                    "scan", "proto", "cipher", "sig", "hsts"
                 ]
                 .contains(&prefix),
                 "{id}"

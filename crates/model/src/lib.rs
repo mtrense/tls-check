@@ -12,7 +12,7 @@ pub use report::{
     AltName, Caa, CaaIssuer, CaaRecord, Certificate, ChainEntry, CheckedEndpoint, ClientAuthRequest,
     CodePoint, Ct, CtLog, CtLogState, Dane, DaneMatch, DnssecStatus, Endpoint, Enumeration, ErrorInfo,
     ErrorKind, ErrorReport, FailedEndpoint, FetchedCertificate, Finding, Fingerprints, Grade, Handshake,
-    Preference, PublicKey, Renegotiation, Report, Revocation, RevocationSource, RevocationStatus,
+    Hsts, Preference, PublicKey, Renegotiation, Report, Revocation, RevocationSource, RevocationStatus,
     SCHEMA_VERSION, Scan, Sct, SctSource, Severity, Support, TlsaRecord, TrustResult, TrustStoreKind,
     UnparseableCertificate, Validity, VersionScan,
 };

@@ -210,6 +210,7 @@ mod tests {
             ct: Ct::default(),
             dane: None,
             scan: None,
+            hsts: None,
             findings: Vec::new(),
         })
     }

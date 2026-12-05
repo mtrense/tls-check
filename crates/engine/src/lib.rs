@@ -8,6 +8,7 @@ mod caa;
 mod consistency;
 mod ct;
 mod dane;
+mod hsts;
 mod limit;
 mod lookups;
 mod revocation;
@@ -31,7 +32,7 @@ use tls_check_cert::TrustStores;
 pub use tls_check_cert::{ExpiryThresholds, TrustStoreError};
 use tls_check_model::{
     CheckedEndpoint, ClientAuthRequest, CodePoint, Endpoint, ErrorInfo, ErrorKind, FailedEndpoint, Finding,
-    FindingId, Handshake, Host, Report, Scan, Severity, StartTls, Target,
+    FindingId, Handshake, Host, Hsts, Report, Scan, Severity, StartTls, Target,
 };
 use tls_check_net::{
     self as net, ClientIdentity, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated,
@@ -120,7 +121,7 @@ impl StartTlsMode {
 /// Default `--max-connections`: like sslyze's default per server, polite without serializing a scan.
 pub const DEFAULT_MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(5).expect("not zero");
 
-/// Ports treated as HTTPS: the default ALPN offer applies (and, later, the HSTS check).
+/// Ports treated as HTTPS: the default ALPN offer applies, and in full mode the HSTS check (see `hsts::is_http`).
 pub const HTTPS_PORTS: [u16; 2] = [443, 8443];
 
 /// ALPN protocols offered without `--alpn`: `h2,http/1.1` on [`HTTPS_PORTS`], none otherwise (an
@@ -437,23 +438,12 @@ impl<C: Connector> EndpointCheck<'_, C> {
             Sni::Target | Sni::None => target.host.clone(),
         };
         let starttls = options.starttls.protocol(target.port);
-        let stream = match starttls {
-            Some(protocol) => {
-                let upgraded = net::upgrade(connected.stream, options.timeout, async |c| {
-                    starttls_dialog(c, protocol, &options.ehlo_name, &server_name).await
-                })
-                .await;
-                match upgraded {
-                    Ok(stream) => stream,
-                    Err(StartTlsError::NotOffered(reply)) => {
-                        connection_findings.push(not_offered_finding(peer, protocol, &reply));
-                        let error = CheckError::StartTls(StartTlsError::NotOffered(reply));
-                        return Ok((failed_endpoint(peer, &error, None), connection_findings, None));
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+        let stream = match self.upgrade(connected.stream, starttls, peer, &server_name).await? {
+            Ok(stream) => stream,
+            Err((finding, error)) => {
+                connection_findings.push(finding);
+                return Ok((failed_endpoint(peer, &error, None), connection_findings, None));
             }
-            None => connected.stream,
         };
         let handshake_options = self.handshake_options(&server_name, starttls);
         let handshaken = match net::handshake(stream, &handshake_options).await {
@@ -488,10 +478,11 @@ impl<C: Connector> EndpointCheck<'_, C> {
         };
         // rustls does not request SCTs in the TLS extension: a raw handshake does, meanwhile; so do the full
         // scan's raw probes.
-        let (extension_scts, (trust, fetched), scanned) = tokio::join!(
+        let (extension_scts, (trust, fetched), scanned, (hsts, hsts_finding)) = tokio::join!(
             tls_check_probe::fetch_extension_scts(&probes.connector, &probes.options),
             aia::complete(&handshaken.chain, trust, &self.stores.stores, lookups, now),
             OptionFuture::from(options.full.then(|| scan::scan(&probes))),
+            self.hsts(peer, starttls, &negotiated, &server_name, &handshake_options),
         );
         let (scan, scan_finding) = scanned.unzip();
         cert::relax_self_signed(&mut structure_findings, &trust);
@@ -516,6 +507,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
         findings.extend(ct_findings);
         findings.extend(scan_finding.flatten());
         findings.extend(scan.iter().flat_map(risks::findings));
+        findings.extend(hsts_finding);
         let endpoint = CheckedEndpoint {
             peer,
             connect_time,
@@ -530,6 +522,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
             ct,
             dane: None,
             scan,
+            hsts,
             findings,
         };
         Ok((Endpoint::Checked(endpoint), connection_findings, Some(handshaken.chain)))
@@ -562,6 +555,67 @@ impl<C: Connector> EndpointCheck<'_, C> {
             client_identity: self.client.cloned(),
             timeout: options.timeout,
         }
+    }
+
+    /// The stream ready for the handshake: upgraded via STARTTLS if `starttls` is set; `Ok(Err(…))` with
+    /// `starttls.not_offered` and the error for the failed endpoint if the server does not offer the upgrade.
+    async fn upgrade(
+        &self,
+        stream: C::Stream,
+        starttls: Option<StartTls>,
+        peer: SocketAddr,
+        server_name: &Host,
+    ) -> Result<Result<C::Stream, (Finding, CheckError)>, CheckError> {
+        let Some(protocol) = starttls else { return Ok(Ok(stream)) };
+        let options = self.options;
+        let upgraded = net::upgrade(stream, options.timeout, async |c| {
+            starttls_dialog(c, protocol, &options.ehlo_name, server_name).await
+        })
+        .await;
+        match upgraded {
+            Ok(stream) => Ok(Ok(stream)),
+            Err(StartTlsError::NotOffered(reply)) => {
+                let finding = not_offered_finding(peer, protocol, &reply);
+                Ok(Err((finding, CheckError::StartTls(StartTlsError::NotOffered(reply)))))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Full mode, HTTP targets (see [`hsts::is_http`]): the HSTS policy of `peer` from one `HEAD /` over a
+    /// separate connection offering only ALPN `http/1.1` (the main handshake may have negotiated `h2`), and
+    /// its finding; nothing otherwise.
+    async fn hsts(
+        &self,
+        peer: SocketAddr,
+        starttls: Option<StartTls>,
+        negotiated: &Negotiated,
+        server_name: &Host,
+        handshake_options: &net::HandshakeOptions,
+    ) -> (Option<Hsts>, Option<Finding>) {
+        if !self.options.full || !hsts::is_http(peer.port(), starttls, negotiated.alpn_name().as_deref()) {
+            return (None, None);
+        }
+        // Boxed: the connection and handshake futures would bloat every endpoint check's future.
+        let result = Box::pin(self.head(peer, server_name, handshake_options)).await;
+        let (hsts, finding) = hsts::evaluate(result.as_ref().map_err(Clone::clone));
+        (Some(hsts), finding)
+    }
+
+    async fn head(
+        &self,
+        peer: SocketAddr,
+        server_name: &Host,
+        handshake_options: &net::HandshakeOptions,
+    ) -> Result<net::ResponseHead, String> {
+        let timeout = self.options.timeout;
+        let connected =
+            self.connector.connect(&[peer.ip()], peer.port(), timeout).await.map_err(|e| e.to_string())?;
+        let options = net::HandshakeOptions { alpn: vec![b"http/1.1".to_vec()], ..handshake_options.clone() };
+        let handshaken = net::handshake(connected.stream, &options).await.map_err(|e| e.to_string())?;
+        net::hsts::head(handshaken.stream, &host_header(server_name, peer.port()), timeout)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// Full mode, handshake with `peer` failed with `error`: the failed endpoint with the raw prober's scan,
@@ -615,6 +669,15 @@ impl<C: Connector> EndpointCheck<'_, C> {
             }
         }
     }
+}
+
+/// The `Host` header for `server_name` on `port`: IPv6 addresses in brackets, the port unless 443.
+fn host_header(server_name: &Host, port: u16) -> String {
+    let host = match server_name {
+        Host::Ip(IpAddr::V6(ip)) => format!("[{ip}]"),
+        host => host.to_string(),
+    };
+    if port == 443 { host } else { format!("{host}:{port}") }
 }
 
 /// `peer` failed with `error`; `scan` in full mode after a failed handshake.
@@ -2397,6 +2460,14 @@ mod tests {
     }
 
     #[test]
+    fn host_header_brackets_ipv6_and_omits_port_443() {
+        assert_eq!(host_header(&Host::Name("example.com".into()), 443), "example.com");
+        assert_eq!(host_header(&Host::Name("example.com".into()), 8443), "example.com:8443");
+        assert_eq!(host_header(&Host::Ip("192.0.2.1".parse().unwrap()), 443), "192.0.2.1");
+        assert_eq!(host_header(&Host::Ip("2001:db8::1".parse().unwrap()), 8443), "[2001:db8::1]:8443");
+    }
+
+    #[test]
     fn runtime_error_message() {
         let err = CheckError::Runtime(io::Error::other("boom"));
         assert_eq!(err.to_string(), "cannot start the async runtime: boom");
@@ -2467,6 +2538,8 @@ mod tests {
             Some(Renegotiation { secure: Some(true), compression_method: Some(0), detail: None })
         );
         assert!(!ids(&report).contains(&"scan.incomplete"), "{:?}", findings(&report));
+        // No HTTP target (no ALPN, not an HTTPS port): no HSTS request.
+        assert_eq!(endpoint(&report).hsts, None);
     }
 
     /// Needs local port binding (not available in every sandbox).
@@ -2488,6 +2561,49 @@ mod tests {
             findings(&report)
         );
         assert!(!report.findings.iter().any(|f| f.id == FindingId::ProtoNoTls13), "{report:?}");
+    }
+
+    /// An HTTP server (ALPN `http/1.1`) with a short HSTS `max-age`. Needs local port binding.
+    #[tokio::test]
+    async fn full_mode_reads_the_hsts_header_of_http_targets() {
+        let identity = testkit::self_signed(&["localhost"]);
+        let config = testkit::with_alpn(&testkit::server_config(identity, &[&TLS13]), &["http/1.1"]);
+        let port = testkit::serve_loopback_http(
+            config,
+            b"HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=86400; includeSubDomains\r\n\r\n",
+        );
+        let target: Target = format!("localhost:{port}").parse().unwrap();
+        let options = Options {
+            full: true,
+            ip: Some([127, 0, 0, 1].into()),
+            alpn: Some(vec!["http/1.1".into()]),
+            ..options()
+        };
+
+        let report =
+            quick_with(no_resolver, &Tcp, &target, &options, &no_stores(), now(), None).await.unwrap();
+
+        let hsts = endpoint(&report).hsts.as_ref().unwrap();
+        assert_eq!(hsts.status, Some(200));
+        assert_eq!(hsts.max_age, Some(86_400));
+        assert!(hsts.include_subdomains);
+        assert!(ids(&report).contains(&"hsts.short_max_age"), "{:?}", findings(&report));
+    }
+
+    #[tokio::test]
+    async fn quick_mode_does_not_request_hsts() {
+        let identity = testkit::self_signed(&["localhost"]);
+        let config = testkit::with_alpn(&testkit::server_config(identity, &[&TLS13]), &["http/1.1"]);
+        let port = testkit::serve_loopback_http(config, b"HTTP/1.1 200 OK\r\n\r\n");
+        let target: Target = format!("localhost:{port}").parse().unwrap();
+        let options =
+            Options { ip: Some([127, 0, 0, 1].into()), alpn: Some(vec!["http/1.1".into()]), ..options() };
+
+        let report =
+            quick_with(no_resolver, &Tcp, &target, &options, &no_stores(), now(), None).await.unwrap();
+
+        assert_eq!(endpoint(&report).hsts, None);
+        assert!(!ids(&report).iter().any(|id| id.starts_with("hsts.")), "{:?}", findings(&report));
     }
 
     /// A raw server speaking only TLS 1.0 with `TLS_RSA_WITH_AES_128_CBC_SHA`: rustls cannot connect, the

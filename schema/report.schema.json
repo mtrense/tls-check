@@ -343,6 +343,17 @@
         "handshake": {
           "$ref": "#/$defs/Handshake"
         },
+        "hsts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Hsts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Full mode, HTTP targets only: the HSTS policy from the response to `HEAD /`; `None` otherwise."
+        },
         "peer": {
           "description": "Address and port connected to.",
           "type": "string"
@@ -1028,6 +1039,22 @@
         {
           "const": "sig.weak_scheme",
           "description": "`WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with\n MD5, SHA-1 or SHA-224 based signature schemes."
+        },
+        {
+          "const": "hsts.missing",
+          "description": "`WARN`: full mode, HTTP targets: the response to `HEAD /` carries no `Strict-Transport-Security`\n header, so browsers do not enforce HTTPS for the host."
+        },
+        {
+          "const": "hsts.invalid",
+          "description": "`WARN`: full mode, HTTP targets: the `Strict-Transport-Security` header is invalid (e.g. no or\n malformed `max-age`, repeated directives); browsers ignore it."
+        },
+        {
+          "const": "hsts.short_max_age",
+          "description": "`WARN`: full mode, HTTP targets: the HSTS `max-age` is shorter than 6 months (180 days); `max-age=0`\n removes the policy."
+        },
+        {
+          "const": "hsts.request_failed",
+          "description": "`INFO`: full mode, HTTP targets: the `HEAD /` request for the HSTS header failed (connection,\n timeout, no HTTP/1.1 response)."
         }
       ],
       "type": "string"
@@ -1171,6 +1198,55 @@
           "type": "object"
         }
       ]
+    },
+    "Hsts": {
+      "description": "Full mode, HTTP targets: the `Strict-Transport-Security` header (RFC 6797) of the response to one\n`HEAD /` request (redirects not followed).",
+      "properties": {
+        "detail": {
+          "description": "Why there is no valid policy: the request failed or the header is invalid; `None` otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header": {
+          "description": "The first `Strict-Transport-Security` header as sent; `None` if there is none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "include_subdomains": {
+          "type": "boolean"
+        },
+        "max_age": {
+          "description": "The policy's `max-age` in seconds; `None` without a valid header.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "preload": {
+          "type": "boolean"
+        },
+        "status": {
+          "description": "HTTP status of the response; `None` if the request failed (see `detail`).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "include_subdomains",
+        "preload"
+      ],
+      "type": "object"
     },
     "Preference": {
       "description": "Whose preference order decides what is negotiated.",

@@ -225,6 +225,7 @@ mod tests {
             ct: tls_check_model::Ct::default(),
             dane: None,
             scan: None,
+            hsts: None,
             findings: Vec::new(),
         })
     }

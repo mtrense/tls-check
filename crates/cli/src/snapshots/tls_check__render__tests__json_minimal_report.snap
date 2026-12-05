@@ -61,6 +61,7 @@ expression: render_json(&minimal_report())
       },
       "dane": null,
       "scan": null,
+      "hsts": null,
       "findings": []
     }
   ],

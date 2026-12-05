@@ -678,6 +678,39 @@ pub fn serve_loopback_many(config: Arc<ServerConfig>) -> u16 {
     port
 }
 
+/// Like [`serve_loopback_many`], but after each completed handshake reads an HTTP request head and answers
+/// with `response` (then closes the connection); for the HSTS `HEAD /` request.
+pub fn serve_loopback_http(config: Arc<ServerConfig>, response: &'static [u8]) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(config);
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    // The real handshake and the raw probes send no request: they close or fail first.
+                    let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                    let mut request = Vec::new();
+                    let mut buf = [0; 1024];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = tls.write_all(response).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+    });
+    port
+}
+
 /// A non-TLS server that writes `bytes` and closes the connection; returns the client end.
 pub fn serve_bytes(bytes: &'static [u8]) -> DuplexStream {
     let (client, mut server) = tokio::io::duplex(BUFFER);

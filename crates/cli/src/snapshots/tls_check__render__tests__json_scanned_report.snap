@@ -207,6 +207,14 @@ expression: render_json(&scanned_report())
           }
         ]
       },
+      "hsts": {
+        "status": 200,
+        "header": "max-age=31536000; includeSubDomains",
+        "max_age": 31536000,
+        "include_subdomains": true,
+        "preload": false,
+        "detail": null
+      },
       "findings": []
     }
   ],

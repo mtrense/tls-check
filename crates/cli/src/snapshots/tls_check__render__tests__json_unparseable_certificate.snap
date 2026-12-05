@@ -129,6 +129,7 @@ expression: render_json(&report_with_unparseable())
       },
       "dane": null,
       "scan": null,
+      "hsts": null,
       "findings": []
     }
   ],

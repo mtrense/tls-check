@@ -73,6 +73,11 @@ pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::R
                 if let Some(scan) = &endpoint.scan {
                     scan_sections(&p, scan, &suffix, out)?;
                 }
+                if let Some(hsts) = &endpoint.hsts {
+                    writeln!(out)?;
+                    p.heading(out, &format!("HTTP{suffix}"))?;
+                    row(out, "HSTS", hsts)?;
+                }
                 if !single {
                     writeln!(out)?;
                     p.heading(out, &format!("Findings{suffix}"))?;
@@ -501,8 +506,8 @@ mod tests {
     use tls_check_model::{
         AltName, CaaIssuer, CaaRecord, Certificate, ClientAuthRequest, CodePoint, CtLog, CtLogState,
         DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate, FindingId,
-        Fingerprints, Handshake, Preference, PublicKey, Renegotiation, RevocationSource, Scan, Sct, Support,
-        TlsaRecord, TrustResult, TrustStoreKind, UnparseableCertificate, Validity, VersionScan,
+        Fingerprints, Handshake, Hsts, Preference, PublicKey, Renegotiation, RevocationSource, Scan, Sct,
+        Support, TlsaRecord, TrustResult, TrustStoreKind, UnparseableCertificate, Validity, VersionScan,
     };
     use tls_check_net::DnsError;
 
@@ -584,6 +589,7 @@ mod tests {
             ct: Ct::default(),
             dane: None,
             scan: None,
+            hsts: None,
             chain,
             findings,
         })
@@ -731,6 +737,14 @@ mod tests {
         };
         let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { unreachable!() };
         endpoint.scan = Some(scan);
+        endpoint.hsts = Some(Hsts {
+            status: Some(200),
+            header: Some("max-age=31536000; includeSubDomains".into()),
+            max_age: Some(31_536_000),
+            include_subdomains: true,
+            preload: false,
+            detail: None,
+        });
         report
     }
 

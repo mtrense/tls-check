@@ -578,8 +578,49 @@ pub struct CheckedEndpoint {
     /// Full mode only: protocol versions, cipher suites, groups, signature schemes and renegotiation as
     /// enumerated by the raw prober; `None` otherwise.
     pub scan: Option<Scan>,
+    /// Full mode, HTTP targets only: the HSTS policy from the response to `HEAD /`; `None` otherwise.
+    pub hsts: Option<Hsts>,
     /// Findings about this endpoint's handshake and certificate chain.
     pub findings: Vec<Finding>,
+}
+
+/// Full mode, HTTP targets: the `Strict-Transport-Security` header (RFC 6797) of the response to one
+/// `HEAD /` request (redirects not followed).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Hsts {
+    /// HTTP status of the response; `None` if the request failed (see `detail`).
+    pub status: Option<u16>,
+    /// The first `Strict-Transport-Security` header as sent; `None` if there is none.
+    pub header: Option<String>,
+    /// The policy's `max-age` in seconds; `None` without a valid header.
+    pub max_age: Option<u64>,
+    pub include_subdomains: bool,
+    pub preload: bool,
+    /// Why there is no valid policy: the request failed or the header is invalid; `None` otherwise.
+    pub detail: Option<String>,
+}
+
+impl fmt::Display for Hsts {
+    /// E.g. `max-age=31536000 (365 days), includeSubDomains, preload`, `none (HTTP 200)`, or the detail.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.max_age, &self.detail) {
+            (Some(max_age), _) => {
+                write!(f, "max-age={max_age} ({} days)", max_age / 86_400)?;
+                if self.include_subdomains {
+                    f.write_str(", includeSubDomains")?;
+                }
+                if self.preload {
+                    f.write_str(", preload")?;
+                }
+                Ok(())
+            }
+            (None, Some(detail)) => f.write_str(detail),
+            (None, None) => match self.status {
+                Some(status) => write!(f, "none (HTTP {status})"),
+                None => f.write_str("none"),
+            },
+        }
+    }
 }
 
 /// Full mode (`--full`): what the raw prober found out about one endpoint, beyond the one handshake.
@@ -1332,6 +1373,37 @@ mod tests {
     }
 
     #[test]
+    fn hsts_json_and_display() {
+        let hsts = Hsts {
+            status: Some(301),
+            header: Some("max-age=31536000; includeSubDomains; preload".into()),
+            max_age: Some(31_536_000),
+            include_subdomains: true,
+            preload: true,
+            detail: None,
+        };
+        assert_eq!(hsts.to_string(), "max-age=31536000 (365 days), includeSubDomains, preload");
+        assert_eq!(
+            serde_json::to_value(&hsts).unwrap(),
+            serde_json::json!({
+                "status": 301,
+                "header": "max-age=31536000; includeSubDomains; preload",
+                "max_age": 31_536_000,
+                "include_subdomains": true,
+                "preload": true,
+                "detail": null,
+            })
+        );
+        let short = Hsts { max_age: Some(86_400), include_subdomains: false, preload: false, ..hsts };
+        assert_eq!(short.to_string(), "max-age=86400 (1 days)");
+        assert_eq!(Hsts { status: Some(200), ..Hsts::default() }.to_string(), "none (HTTP 200)");
+        let failed = Hsts { detail: Some("HEAD /: connection closed".into()), ..Hsts::default() };
+        assert_eq!(failed.to_string(), "HEAD /: connection closed");
+        let json = serde_json::to_value(checked("192.0.2.1:443", &[])).unwrap();
+        assert_eq!(json["hsts"], serde_json::Value::Null);
+    }
+
+    #[test]
     fn caa_json_and_display() {
         let caa = Caa {
             name: "www.example.com".into(),
@@ -1450,6 +1522,7 @@ mod tests {
             ct: Ct::default(),
             dane: None,
             scan: None,
+            hsts: None,
             findings: severities.iter().map(|&s| Finding::new(FindingId::CertExpired, s, "title")).collect(),
         }
     }

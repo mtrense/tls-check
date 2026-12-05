@@ -3,6 +3,7 @@
 pub mod client_auth;
 pub mod dns;
 pub mod gate;
+pub mod hsts;
 pub mod http;
 pub mod starttls;
 pub mod tcp;
@@ -14,6 +15,7 @@ pub use dns::{
     TlsaAnswer, TlsaLookup, resolve,
 };
 pub use gate::{Offline, Policy, ThirdParty};
+pub use hsts::{HeadError, ResponseHead};
 pub use http::{Http, HttpError, Https};
 pub use starttls::{Conversation, StartTlsError, upgrade};
 pub use tcp::{AttemptError, ConnectError, Connected, FailedAttempt, connect};
