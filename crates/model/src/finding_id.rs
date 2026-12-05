@@ -98,7 +98,8 @@ finding_ids! {
     CertSystemStoreUnavailable = "cert.system_store_unavailable",
     /// `WARN`: some trust stores trust the chain, others do not.
     CertTrustMismatch = "cert.trust_mismatch",
-    /// `CRIT`: the issuer of the topmost certificate sent is missing (no path to a trusted root).
+    /// `CRIT`: the issuer of the topmost certificate sent is missing (no path to a trusted root); `WARN` if
+    /// downloading it via AIA (online) completed the chain.
     CertChainIncomplete = "cert.chain_incomplete",
     /// `CRIT`: the chain is not trusted by any trust store used.
     CertUntrusted = "cert.untrusted",

@@ -105,6 +105,7 @@ expression: render_json(&report_with_unparseable())
           "error": null
         }
       ],
+      "aia_fetched": [],
       "revocation": {
         "status": "unknown",
         "source": null,

@@ -3,6 +3,7 @@
 //! Panics freely: this crate is only used from tests.
 #![allow(clippy::missing_panics_doc, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod aia;
 pub mod crl;
 mod http;
 pub mod ocsp;
@@ -153,12 +154,34 @@ impl Pki {
     pub fn with_revocation_urls(names: &[&str], ocsp: Option<&str>, crls: &[&str]) -> Self {
         let mut params = leaf_params(names);
         if let Some(url) = ocsp {
-            params.custom_extensions.push(ocsp::aia_extension(url));
+            params.custom_extensions.push(aia::extension(&[(aia::ID_AD_OCSP, url)]));
         }
         if !crls.is_empty() {
             params.crl_distribution_points = vec![crl::distribution_point(crls)];
         }
         Pki::from_ca_with_leaf_params(Ca::new(), &params)
+    }
+
+    /// Like [`Pki::new`], but the leaf names `leaf_url` as its CA issuers URL (Authority Information
+    /// Access), and the intermediate `intermediate_url` if given.
+    pub fn with_ca_issuers(names: &[&str], leaf_url: &str, intermediate_url: Option<&str>) -> Self {
+        Pki::with_aia(names, &[(aia::ID_AD_CA_ISSUERS, leaf_url)], intermediate_url)
+    }
+
+    /// Like [`Pki::with_ca_issuers`] without an intermediate URL, but the leaf also names `ocsp` as its OCSP
+    /// responder.
+    pub fn with_ca_issuers_and_ocsp(names: &[&str], ca_issuers: &str, ocsp: &str) -> Self {
+        Pki::with_aia(names, &[(aia::ID_AD_OCSP, ocsp), (aia::ID_AD_CA_ISSUERS, ca_issuers)], None)
+    }
+
+    fn with_aia(names: &[&str], leaf_aia: &[(&[u8], &str)], intermediate_url: Option<&str>) -> Self {
+        let mut intermediate = ca_params("Test Intermediate");
+        if let Some(url) = intermediate_url {
+            intermediate.custom_extensions.push(aia::extension(&[(aia::ID_AD_CA_ISSUERS, url)]));
+        }
+        let mut leaf = leaf_params(names);
+        leaf.custom_extensions.push(aia::extension(leaf_aia));
+        Pki::from_ca_with_leaf_params(Ca::with_intermediate_params(intermediate), &leaf)
     }
 
     fn from_ca(ca: Ca, names: &[&str]) -> Self {

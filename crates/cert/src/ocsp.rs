@@ -480,25 +480,25 @@ fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
 }
 
 /// Minimal DER reader over a sequence of TLVs (single-byte tags, definite lengths).
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Reader { data }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
-    fn peek(&self) -> Option<u8> {
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.data.first().copied()
     }
 
     /// The next TLV: its whole encoding, tag and content.
-    fn next(&mut self) -> Result<(&'a [u8], u8, &'a [u8]), OcspError> {
+    pub(crate) fn next(&mut self) -> Result<(&'a [u8], u8, &'a [u8]), OcspError> {
         let (&tag, rest) = self.data.split_first().ok_or(MALFORMED)?;
         let (&first, rest) = rest.split_first().ok_or(MALFORMED)?;
         let (len, rest) = if first < 0x80 {
@@ -521,17 +521,17 @@ impl<'a> Reader<'a> {
         Ok((whole, tag, content))
     }
 
-    fn any(&mut self) -> Result<(u8, &'a [u8]), OcspError> {
+    pub(crate) fn any(&mut self) -> Result<(u8, &'a [u8]), OcspError> {
         self.next().map(|(_, tag, content)| (tag, content))
     }
 
     /// The content of the next TLV, which must have `tag`.
-    fn read(&mut self, tag: u8) -> Result<&'a [u8], OcspError> {
+    pub(crate) fn read(&mut self, tag: u8) -> Result<&'a [u8], OcspError> {
         self.read_with_header(tag).map(|(_, content)| content)
     }
 
     /// The whole encoding and the content of the next TLV, which must have `tag`.
-    fn read_with_header(&mut self, tag: u8) -> Result<(&'a [u8], &'a [u8]), OcspError> {
+    pub(crate) fn read_with_header(&mut self, tag: u8) -> Result<(&'a [u8], &'a [u8]), OcspError> {
         match self.next()? {
             (whole, t, content) if t == tag => Ok((whole, content)),
             _ => Err(MALFORMED),
@@ -539,12 +539,12 @@ impl<'a> Reader<'a> {
     }
 
     /// The content of the next TLV if it has `tag`.
-    fn optional(&mut self, tag: u8) -> Result<Option<&'a [u8]>, OcspError> {
+    pub(crate) fn optional(&mut self, tag: u8) -> Result<Option<&'a [u8]>, OcspError> {
         if self.peek() == Some(tag) { self.read(tag).map(Some) } else { Ok(None) }
     }
 
     /// The content of the only TLV, which must have `tag`.
-    fn single(mut self, tag: u8) -> Result<&'a [u8], OcspError> {
+    pub(crate) fn single(mut self, tag: u8) -> Result<&'a [u8], OcspError> {
         let content = self.read(tag)?;
         if self.is_empty() { Ok(content) } else { Err(MALFORMED) }
     }

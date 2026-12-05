@@ -41,6 +41,7 @@ expression: render_json(&minimal_report())
       },
       "chain": [],
       "trust": [],
+      "aia_fetched": [],
       "revocation": {
         "status": "unknown",
         "source": null,

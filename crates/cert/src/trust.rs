@@ -307,6 +307,59 @@ pub fn check_trust<C: AsRef<[u8]>>(chain: &[C], stores: &[TrustStore], now: Offs
     check
 }
 
+/// A certificate downloaded to complete the chain (Authority Information Access, see
+/// [`MissingIssuer`](crate::MissingIssuer)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    /// Where it was downloaded from.
+    pub url: String,
+    pub certificate: CertificateDer<'static>,
+}
+
+/// Validates `chain` (as sent) completed with the `fetched` certificates, like [`check_trust`]; `None` if no
+/// store trusts it even so.
+///
+/// If trusted, the findings are those of the completed chain (e.g. `cert.trust_mismatch`) preceded by
+/// `cert.chain_incomplete` as `WARN`: clients that complete chains via AIA (browsers) succeed, others fail.
+pub fn check_trust_completed<C: AsRef<[u8]>>(
+    chain: &[C],
+    fetched: &[Fetched],
+    stores: &[TrustStore],
+    now: OffsetDateTime,
+) -> Option<TrustCheck> {
+    let completed: Vec<&[u8]> =
+        chain.iter().map(AsRef::as_ref).chain(fetched.iter().map(|f| f.certificate.as_ref())).collect();
+    let mut check = check_trust(&completed, stores, now);
+    if fetched.is_empty() || !check.trusted() {
+        return None;
+    }
+    let top = chain_top(chain)?;
+    let list: Vec<String> = fetched
+        .iter()
+        .map(|f| {
+            let subject = X509Certificate::from_der(f.certificate.as_ref())
+                .map_or_else(|_| "?".to_owned(), |(_, c)| c.subject().to_string());
+            format!("{subject} ({})", f.url)
+        })
+        .collect();
+    check.findings.insert(
+        0,
+        Finding::new(
+            FindingId::CertChainIncomplete,
+            Severity::Warn,
+            "Issuer certificate missing from the chain (completed via AIA)",
+        )
+        .with_detail(format!(
+            "{} is issued by {}, which the server does not send; fetched via AIA: {}; clients that do not \
+             fetch missing intermediates (many non-browser clients) fail",
+            top.subject,
+            top.issuer,
+            list.join(", ")
+        )),
+    );
+    Some(check)
+}
+
 /// `cert.trust_mismatch` for results where some, but not all, stores trust the chain.
 fn mismatch(results: &[TrustResult]) -> Finding {
     let list = |trusted: bool| -> String {
@@ -489,6 +542,53 @@ mod tests {
             ),
             "{finding:?}"
         );
+    }
+
+    fn fetched(url: &str, cert: &CertificateDer<'static>) -> Fetched {
+        Fetched { url: url.to_owned(), certificate: cert.clone() }
+    }
+
+    #[test]
+    fn chain_completed_via_aia_is_trusted_with_a_warning() {
+        let pki = testkit::Pki::new(&["example.com"]);
+        let url = "http://ca.example.test/i.crt";
+
+        let check =
+            check_trust_completed(&[&pki.leaf], &[fetched(url, &pki.intermediate)], &both(&[&pki.root]), NOW)
+                .unwrap();
+
+        assert!(check.trusted());
+        assert_eq!(check.results[0].anchor.as_deref(), Some("CN=Test Root"));
+        assert_eq!(ids(&check), ["cert.chain_incomplete"]);
+        let finding = &check.findings[0];
+        assert_eq!(finding.severity, Severity::Warn);
+        assert_eq!(finding.title, "Issuer certificate missing from the chain (completed via AIA)");
+        assert_eq!(
+            finding.detail.as_deref(),
+            Some(
+                "CN=rcgen self signed cert is issued by CN=Test Intermediate, which the server does not send; \
+                 fetched via AIA: CN=Test Intermediate (http://ca.example.test/i.crt); clients that do not \
+                 fetch missing intermediates (many non-browser clients) fail"
+            )
+        );
+    }
+
+    #[test]
+    fn completed_chain_keeps_the_store_mismatch() {
+        let pki = testkit::Pki::new(&["example.com"]);
+        let stores = vec![store(TrustStoreKind::System, &[]), store(TrustStoreKind::Mozilla, &[&pki.root])];
+        let check =
+            check_trust_completed(&[&pki.leaf], &[fetched("http://x/", &pki.intermediate)], &stores, NOW)
+                .unwrap();
+        assert_eq!(ids(&check), ["cert.chain_incomplete", "cert.trust_mismatch"]);
+    }
+
+    #[test]
+    fn chain_not_trusted_even_with_fetched_certificates_is_none() {
+        let pki = testkit::Pki::new(&["example.com"]);
+        let fetched = [fetched("http://x/i.crt", &pki.intermediate), fetched("http://x/r.crt", &pki.root)];
+        assert_eq!(check_trust_completed(&[&pki.leaf], &fetched, &[TrustStore::mozilla()], NOW), None);
+        assert_eq!(check_trust_completed(&[&pki.leaf], &[], &both(&[&pki.root]), NOW), None);
     }
 
     #[test]

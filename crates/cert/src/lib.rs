@@ -5,8 +5,10 @@
 //! [`check_expiry`], key/signature strength of the certificates sent, see [`check_strength`], and the
 //! structure of the chain as sent, see [`check_structure`], the validity of the other certificates sent, see
 //! [`check_chain_validity`], and trust validation against the system store, the Mozilla roots or
-//! `--ca-file`, see [`check_trust`], and the evaluation of OCSP responses, see [`evaluate_ocsp`].
+//! `--ca-file`, see [`check_trust`], the evaluation of OCSP responses, see [`evaluate_ocsp`], and completing
+//! the chain via AIA, see [`missing_issuer`] and [`check_trust_completed`].
 
+mod aia;
 mod crl;
 mod expiry;
 mod hostname;
@@ -16,6 +18,7 @@ mod strength;
 mod structure;
 mod trust;
 
+pub use aia::{AiaError, MissingIssuer, ca_issuers, missing_issuer};
 pub use crl::{CrlError, CrlStatus, crl_distribution_points, evaluate_crl};
 pub use expiry::{ExpiryThresholds, check_chain_validity, check_expiry};
 pub use hostname::check_hostname;
@@ -26,4 +29,7 @@ pub use ocsp::{
 pub use parse::{ParseError, ParsedChain, format_name, parse, parse_chain};
 pub use strength::{check_strength, is_weak_key};
 pub use structure::check_structure;
-pub use trust::{TrustCheck, TrustStore, TrustStoreError, TrustStores, check_trust, relax_self_signed};
+pub use trust::{
+    Fetched, TrustCheck, TrustStore, TrustStoreError, TrustStores, check_trust, check_trust_completed,
+    relax_self_signed,
+};

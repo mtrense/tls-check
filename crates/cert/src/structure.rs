@@ -134,6 +134,8 @@ pub fn check_structure<C: AsRef<[u8]>>(chain: &[C]) -> Vec<Finding> {
 /// The topmost certificate reached from the leaf by following issuer links through the certificates sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChainTop {
+    /// Position in the chain as sent.
+    pub(crate) index: usize,
     pub(crate) subject: String,
     pub(crate) issuer: String,
     /// The DER-encoded issuer name (including the outer `SEQUENCE`).
@@ -165,6 +167,7 @@ pub(crate) fn chain_top<C: AsRef<[u8]>>(chain: &[C]) -> Option<ChainTop> {
     }
     let top = &nodes[current];
     Some(ChainTop {
+        index: top.index,
         subject: top.subject_text.clone(),
         issuer: top.issuer_text.clone(),
         issuer_der: top.issuer.to_vec(),

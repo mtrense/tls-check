@@ -9,9 +9,9 @@ pub mod target;
 pub use finding_id::{FindingId, UnknownFindingId};
 pub use report::{
     AltName, Certificate, ChainEntry, CheckedEndpoint, ClientAuthRequest, CodePoint, Endpoint, ErrorInfo,
-    ErrorKind, ErrorReport, FailedEndpoint, Finding, Fingerprints, Grade, Handshake, PublicKey, Report,
-    Revocation, RevocationSource, RevocationStatus, SCHEMA_VERSION, Severity, TrustResult, TrustStoreKind,
-    UnparseableCertificate, Validity,
+    ErrorKind, ErrorReport, FailedEndpoint, FetchedCertificate, Finding, Fingerprints, Grade, Handshake,
+    PublicKey, Report, Revocation, RevocationSource, RevocationStatus, SCHEMA_VERSION, Severity, TrustResult,
+    TrustStoreKind, UnparseableCertificate, Validity,
 };
 pub use starttls::{StartTls, UnknownStartTls};
 pub use target::{DEFAULT_PORT, Host, Target, TargetError, parse_hostname};

@@ -3,7 +3,7 @@
 //! other.
 
 use aws_lc_rs::digest;
-use rcgen::{CustomExtension, ExtendedKeyUsagePurpose, KeyPair, SigningKey};
+use rcgen::{ExtendedKeyUsagePurpose, KeyPair, SigningKey};
 use time::OffsetDateTime;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -63,13 +63,6 @@ impl Response {
 /// and no response bytes.
 pub fn unsuccessful(status: u8) -> Vec<u8> {
     tlv(0x30, &[0x0a, 0x01, status])
-}
-
-/// The Authority Information Access extension with an OCSP responder `url`.
-pub(crate) fn aia_extension(url: &str) -> CustomExtension {
-    const ID_AD_OCSP: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
-    let description = tlv(0x30, &[ID_AD_OCSP, &tlv(0x86, url.as_bytes())].concat());
-    CustomExtension::from_oid_content(&[1, 3, 6, 1, 5, 5, 7, 1, 1], tlv(0x30, &description))
 }
 
 impl Pki {

@@ -115,6 +115,7 @@ expression: render_json(&full_report())
           "error": null
         }
       ],
+      "aia_fetched": [],
       "revocation": {
         "status": "good",
         "source": "ocsp_stapled",

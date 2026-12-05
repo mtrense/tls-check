@@ -172,6 +172,13 @@
     "CheckedEndpoint": {
       "description": "Result of the handshake with one address.",
       "properties": {
+        "aia_fetched": {
+          "description": "Certificates the server does not send that were downloaded via Authority Information Access\n(`caIssuers`, online only) and completed the chain; empty unless they made it trusted.",
+          "items": {
+            "$ref": "#/$defs/FetchedCertificate"
+          },
+          "type": "array"
+        },
         "chain": {
           "description": "Presented chain in the order sent by the server (leaf first), unparseable certificates included.",
           "items": {
@@ -203,7 +210,7 @@
           "description": "Revocation status of the leaf certificate."
         },
         "trust": {
-          "description": "One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).",
+          "description": "One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).\nValidated with the certificates in `aia_fetched` appended if that is not empty.",
           "items": {
             "$ref": "#/$defs/TrustResult"
           },
@@ -216,6 +223,7 @@
         "handshake",
         "chain",
         "trust",
+        "aia_fetched",
         "revocation",
         "findings"
       ],
@@ -366,6 +374,23 @@
       ],
       "type": "object"
     },
+    "FetchedCertificate": {
+      "description": "A certificate downloaded via Authority Information Access to complete the chain.",
+      "properties": {
+        "subject": {
+          "type": "string"
+        },
+        "url": {
+          "description": "The CA issuers URL it was downloaded from.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "subject"
+      ],
+      "type": "object"
+    },
     "Finding": {
       "description": "A single check result.",
       "properties": {
@@ -504,7 +529,7 @@
         },
         {
           "const": "cert.chain_incomplete",
-          "description": "`CRIT`: the issuer of the topmost certificate sent is missing (no path to a trusted root)."
+          "description": "`CRIT`: the issuer of the topmost certificate sent is missing (no path to a trusted root); `WARN` if\n downloading it via AIA (online) completed the chain."
         },
         {
           "const": "cert.untrusted",

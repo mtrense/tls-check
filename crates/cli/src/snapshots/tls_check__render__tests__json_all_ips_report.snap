@@ -92,6 +92,7 @@ expression: render_json(&all_ips_report())
           "error": null
         }
       ],
+      "aia_fetched": [],
       "revocation": {
         "status": "unknown",
         "source": null,
@@ -179,6 +180,12 @@ expression: render_json(&all_ips_report())
           "error": null
         }
       ],
+      "aia_fetched": [
+        {
+          "url": "http://ca.example.test/ca.crt",
+          "subject": "CN=Example CA"
+        }
+      ],
       "revocation": {
         "status": "unknown",
         "source": null,
@@ -190,7 +197,14 @@ expression: render_json(&all_ips_report())
         "revocation_reason": null,
         "detail": "not queried (--offline)"
       },
-      "findings": []
+      "findings": [
+        {
+          "id": "cert.chain_incomplete",
+          "severity": "warn",
+          "title": "Issuer certificate missing from the chain (completed via AIA)",
+          "detail": "CN=example.com is issued by CN=Example CA, which the server does not send; …"
+        }
+      ]
     }
   ],
   "findings": [

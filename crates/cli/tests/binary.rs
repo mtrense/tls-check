@@ -288,6 +288,28 @@ fn live_revoked_certificate_is_found_via_the_crl() {
     assert!(stdout.contains("(cert.revoked)"), "{stdout}");
 }
 
+/// `incomplete-chain.badssl.com` sends only its leaf; online the missing intermediate is downloaded via AIA
+/// (`WARN`), offline it is missing (`CRIT`).
+#[test]
+#[ignore = "needs internet access"]
+fn live_missing_intermediate_is_fetched_via_aia() {
+    let out = tls_check(&["--no-color", "incomplete-chain.badssl.com"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\n  AIA fetched  "), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout.contains("WARN  Issuer certificate missing from the chain (completed via AIA)"),
+        "{stdout}"
+    );
+
+    let out = tls_check(&["--no-color", "--offline", "incomplete-chain.badssl.com"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout.contains("CRIT  Issuer certificate missing from the chain (cert.chain_incomplete)"),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn alpn_list_is_offered_and_the_selected_protocol_shown() {
     let identity = testkit::with_intermediate(&["127.0.0.1"]);

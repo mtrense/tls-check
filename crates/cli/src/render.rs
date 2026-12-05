@@ -156,6 +156,10 @@ fn endpoint_sections(
         };
         row(out, if i == 0 { "Trust" } else { "" }, format_args!("{}: {status}", result.store))?;
     }
+    for (i, fetched) in endpoint.aia_fetched.iter().enumerate() {
+        let label = if i == 0 { "AIA fetched" } else { "" };
+        row(out, label, format_args!("{} ({})", fetched.subject, fetched.url))?;
+    }
     row(out, "Revocation", revocation(&endpoint.revocation))
 }
 
@@ -255,9 +259,9 @@ mod tests {
 
     use time::OffsetDateTime;
     use tls_check_model::{
-        AltName, Certificate, ClientAuthRequest, CodePoint, ErrorInfo, ErrorKind, FailedEndpoint, FindingId,
-        Fingerprints, Handshake, PublicKey, RevocationSource, TrustResult, TrustStoreKind,
-        UnparseableCertificate, Validity,
+        AltName, Certificate, ClientAuthRequest, CodePoint, ErrorInfo, ErrorKind, FailedEndpoint,
+        FetchedCertificate, FindingId, Fingerprints, Handshake, PublicKey, RevocationSource, TrustResult,
+        TrustStoreKind, UnparseableCertificate, Validity,
     };
     use tls_check_net::DnsError;
 
@@ -328,6 +332,7 @@ mod tests {
             connect_time: Duration::from_micros(12_400),
             handshake,
             trust: if chain.is_empty() { Vec::new() } else { trust() },
+            aia_fetched: Vec::new(),
             revocation: Revocation {
                 detail: Some("not queried (--offline)".into()),
                 ocsp_responder: Some("http://ocsp.example.test".into()),
@@ -402,6 +407,19 @@ mod tests {
             checked("192.0.2.1:443", handshake(), leaf(), vec![no_pq()]),
             checked("192.0.2.2:443", tls13, leaf(), Vec::new()),
         ];
+        let Endpoint::Checked(endpoint) = &mut report.endpoints[2] else { unreachable!() };
+        endpoint.aia_fetched = vec![FetchedCertificate {
+            url: "http://ca.example.test/ca.crt".into(),
+            subject: "CN=Example CA".into(),
+        }];
+        endpoint.findings.push(
+            Finding::new(
+                FindingId::CertChainIncomplete,
+                Severity::Warn,
+                "Issuer certificate missing from the chain (completed via AIA)",
+            )
+            .with_detail("CN=example.com is issued by CN=Example CA, which the server does not send; …"),
+        );
         report.findings = vec![
             Finding::new(FindingId::IpFailed, Severity::Warn, "[2001:db8::1]:443 could not be checked")
                 .with_detail("connect: [2001:db8::1]:443: timed out after 10s; clients using this address cannot connect"),

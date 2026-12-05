@@ -408,6 +408,14 @@ impl Endpoint {
     }
 }
 
+/// A certificate downloaded via Authority Information Access to complete the chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FetchedCertificate {
+    /// The CA issuers URL it was downloaded from.
+    pub url: String,
+    pub subject: String,
+}
+
 /// Result of the handshake with one address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CheckedEndpoint {
@@ -421,7 +429,11 @@ pub struct CheckedEndpoint {
     /// Presented chain in the order sent by the server (leaf first), unparseable certificates included.
     pub chain: Vec<ChainEntry>,
     /// One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).
+    /// Validated with the certificates in `aia_fetched` appended if that is not empty.
     pub trust: Vec<TrustResult>,
+    /// Certificates the server does not send that were downloaded via Authority Information Access
+    /// (`caIssuers`, online only) and completed the chain; empty unless they made it trusted.
+    pub aia_fetched: Vec<FetchedCertificate>,
     /// Revocation status of the leaf certificate.
     pub revocation: Revocation,
     /// Findings about this endpoint's handshake and certificate chain.
@@ -852,6 +864,7 @@ mod tests {
             handshake: handshake(),
             chain: vec![ChainEntry::Parsed(certificate())],
             trust: Vec::new(),
+            aia_fetched: Vec::new(),
             revocation: Revocation::default(),
             findings: severities.iter().map(|&s| Finding::new(FindingId::CertExpired, s, "title")).collect(),
         }

@@ -3,7 +3,9 @@
 //! Currently only the quick run (trust stores → resolve → connect → handshake → report, once or per address
 //! with `--all-ips`) exists, see [`quick`].
 
+mod aia;
 mod consistency;
+mod lookups;
 mod revocation;
 mod signature;
 
@@ -28,7 +30,7 @@ use tls_check_net::{
     Resolution, StartTlsError, SystemResolver,
 };
 pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family, Policy};
-use tls_check_online::{CrlClient, OcspClient};
+use tls_check_online::{AiaClient, CrlClient, OcspClient};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -402,24 +404,29 @@ impl<C: Connector> EndpointCheck<'_, C> {
         let strength_findings = cert::check_strength(&chain);
         let mut structure_findings = cert::check_structure(&handshaken.chain);
         let validity_findings = cert::check_chain_validity(&chain, now);
-        let trust = cert::check_trust(&handshaken.chain, &self.stores.stores, now);
-        cert::relax_self_signed(&mut structure_findings, &trust);
         let lookups =
             options.policy.third_party().map_err(|_| "not queried (--offline)".to_owned()).and_then(
                 |third_party| {
-                    let ocsp = OcspClient::new(third_party, options.timeout);
-                    let crl = CrlClient::new(third_party, options.timeout);
-                    ocsp.and_then(|ocsp| Ok(revocation::Online { ocsp, crl: crl? }))
-                        .map_err(|e| format!("not queried ({e})"))
+                    let client = || -> Result<_, net::HttpError> {
+                        Ok(lookups::Online {
+                            ocsp: OcspClient::new(third_party, options.timeout)?,
+                            crl: CrlClient::new(third_party, options.timeout)?,
+                            aia: AiaClient::new(third_party, options.timeout)?,
+                        })
+                    };
+                    client().map_err(|e| format!("not queried ({e})"))
                 },
             );
-        let (revocation, revocation_findings) = revocation::check(
-            &handshaken.chain,
-            negotiated.ocsp_response.as_deref(),
-            lookups.as_ref().map_err(String::as_str),
-            now,
-        )
-        .await;
+        let lookups = lookups.as_ref().map_err(String::as_str);
+        let trust = cert::check_trust(&handshaken.chain, &self.stores.stores, now);
+        let (trust, fetched) =
+            aia::complete(&handshaken.chain, trust, &self.stores.stores, lookups, now).await;
+        cert::relax_self_signed(&mut structure_findings, &trust);
+        // Revocation responses are verified with the leaf's issuer, which may have been fetched.
+        let completed: Vec<_> =
+            handshaken.chain.iter().cloned().chain(fetched.iter().map(|f| f.certificate.clone())).collect();
+        let (revocation, revocation_findings) =
+            revocation::check(&completed, negotiated.ocsp_response.as_deref(), lookups, now).await;
 
         let mut findings = negotiated.findings();
         findings.extend(signature_finding);
@@ -437,6 +444,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
             handshake: handshake_summary(handshaken.sni, &negotiated),
             chain: chain.entries,
             trust: trust.results,
+            aia_fetched: fetched.iter().map(aia::summary).collect(),
             revocation,
             findings,
         };
@@ -1295,6 +1303,9 @@ mod tests {
         assert_eq!(ids(&report), ["cert.chain_incomplete"]);
         assert_eq!(report.worst_severity(), Some(Severity::Crit));
         assert!(endpoint(&report).trust.iter().all(|r| !r.trusted));
+        let detail = findings(&report)[0].detail.clone().unwrap();
+        assert!(detail.ends_with("; AIA not queried (--offline)"), "{detail}");
+        assert_eq!(endpoint(&report).aia_fetched, []);
     }
 
     /// Runs a quick check of `example.com` against a server presenting `identity`.
@@ -2065,6 +2076,53 @@ mod tests {
         assert_eq!(revocation.source, Some(tls_check_model::RevocationSource::Crl));
         assert_eq!(revocation.crl_distribution_point.as_deref(), Some(url.as_str()));
         assert_eq!(server.join().unwrap().request_line, "GET /1.crl HTTP/1.1");
+    }
+
+    /// Needs local port binding (not available in every sandbox).
+    #[tokio::test]
+    async fn online_a_missing_intermediate_is_fetched_via_aia_and_used_for_ocsp() {
+        let aia = testkit::HttpListener::bind();
+        let aia_url = format!("http://127.0.0.1:{}/intermediate.crt", aia.port());
+        let ocsp = testkit::HttpListener::bind();
+        let ocsp_url = format!("http://127.0.0.1:{}/ocsp", ocsp.port());
+        let pki = testkit::Pki::with_ca_issuers_and_ocsp(&["example.com"], &aia_url, &ocsp_url);
+        let aia = aia.respond(200, "application/pkix-cert", pki.intermediate.to_vec());
+        let response = testkit::ocsp::Response::new(
+            testkit::ocsp::Status::Good,
+            time::macros::datetime!(2026-12-04 00:00 UTC),
+            time::macros::datetime!(2026-12-11 00:00 UTC),
+        );
+        let ocsp = ocsp.respond(200, "application/ocsp-response", pki.ocsp(&response));
+        let identity = pki.identity(&[&pki.leaf]);
+        let stores = trusting(&identity);
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        let options = Options { policy: Policy::Online, ..options() };
+
+        let report = quick_with(
+            || Ok(dns_v4("192.0.2.1")),
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options,
+            &stores,
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ids(&report), ["cert.chain_incomplete", "ocsp.not_stapled"]);
+        assert_eq!(report.worst_severity(), Some(Severity::Warn));
+        let endpoint = endpoint(&report);
+        assert!(endpoint.trust.iter().all(|r| r.trusted), "{:?}", endpoint.trust);
+        assert_eq!(
+            endpoint.aia_fetched,
+            [tls_check_model::FetchedCertificate { url: aia_url, subject: "CN=Test Intermediate".into() }]
+        );
+        assert_eq!(endpoint.chain.len(), 1, "the chain stays as sent");
+        assert_eq!(endpoint.revocation.status, tls_check_model::RevocationStatus::Good);
+        assert_eq!(aia.join().unwrap().request_line, "GET /intermediate.crt HTTP/1.1");
+        assert_eq!(ocsp.join().unwrap().request_line, "POST /ocsp HTTP/1.1");
     }
 
     #[test]

@@ -1,39 +1,13 @@
 //! Revocation status of the leaf: the stapled OCSP response, else (online) the OCSP responder, else (online)
 //! the CRL.
 
-use std::future::Future;
-
 use rustls::pki_types::CertificateDer;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tls_check_cert::{self as cert, CertStatus, CrlStatus, OcspResponse};
 use tls_check_model::{Finding, FindingId, Revocation, RevocationSource, RevocationStatus, Severity};
-use tls_check_online::{CrlClient, OcspClient};
 
-/// Third-party revocation lookups; [`Online`] in production, fakes in tests.
-pub(crate) trait Lookups {
-    /// The DER response of the OCSP responder at `url` to the DER `request`, or why there is none.
-    fn query_ocsp(&self, url: &str, request: Vec<u8>) -> impl Future<Output = Result<Vec<u8>, String>>;
-    /// The DER CRL at `url`, or why there is none.
-    fn fetch_crl(&self, url: &str) -> impl Future<Output = Result<Vec<u8>, String>>;
-}
-
-/// The production lookups.
-#[derive(Debug)]
-pub(crate) struct Online {
-    pub(crate) ocsp: OcspClient,
-    pub(crate) crl: CrlClient,
-}
-
-impl Lookups for Online {
-    async fn query_ocsp(&self, url: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
-        self.ocsp.query(url, request).await.map_err(|e| e.to_string())
-    }
-
-    async fn fetch_crl(&self, url: &str) -> Result<Vec<u8>, String> {
-        self.crl.fetch(url).await.map_err(|e| e.to_string())
-    }
-}
+use crate::lookups::Lookups;
 
 /// A verified answer about the leaf, from an OCSP response or a CRL.
 struct Answer {
@@ -357,6 +331,10 @@ mod tests {
                 .iter()
                 .find(|(u, _)| *u == url)
                 .map_or_else(|| Err("not found".into()), |(_, crl)| crl.clone())
+        }
+
+        async fn fetch_issuer(&self, _url: &str) -> Result<Vec<u8>, String> {
+            unreachable!("revocation checks fetch no issuers")
         }
     }
 
