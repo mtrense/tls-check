@@ -14,7 +14,7 @@ use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{Acceptor, ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig};
-use tokio::io::{AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
 pub use rustls::version::{TLS12, TLS13};
@@ -413,23 +413,79 @@ pub struct Served {
 /// The server task completes the handshake and then closes the connection.
 pub fn serve(config: Arc<ServerConfig>) -> (DuplexStream, JoinHandle<std::io::Result<Served>>) {
     let (client, server) = tokio::io::duplex(BUFFER);
+    (client, tokio::spawn(accept(server, config)))
+}
+
+/// One plaintext step of a [`serve_after`] server.
+#[derive(Debug, Clone, Copy)]
+pub enum Step {
+    /// The server sends these bytes.
+    Send(&'static [u8]),
+    /// The server reads as many bytes as given (recorded, not compared; see [`ServedAfter::received`]).
+    Expect(&'static [u8]),
+}
+
+/// What a [`serve_after`] server observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServedAfter {
+    /// Plaintext the client sent during the `Expect` steps.
+    pub received: Vec<u8>,
+    pub served: Served,
+}
+
+/// Like [`serve`], but plays the plaintext `steps` (a STARTTLS dialog) before the TLS handshake.
+///
+/// Compare [`ServedAfter::received`] with [`expected`]`(steps)` to check what the client sent.
+pub fn serve_after(
+    steps: &[Step],
+    config: Arc<ServerConfig>,
+) -> (DuplexStream, JoinHandle<std::io::Result<ServedAfter>>) {
+    let (client, mut server) = tokio::io::duplex(BUFFER);
+    let steps = steps.to_vec();
     let task = tokio::spawn(async move {
-        let start = tokio_rustls::LazyConfigAcceptor::new(Acceptor::default(), server).await?;
-        let offered_groups = start.client_hello().named_groups().map_or_default(<[_]>::to_vec);
-        let offered_alpn =
-            start.client_hello().alpn().map_or_default(|protocols| protocols.map(<[u8]>::to_vec).collect());
-        let tls = start.into_stream(config).await?;
-        let (_, conn) = tls.get_ref();
-        let observed = Served {
-            sni: conn.server_name().map(ToString::to_string),
-            version: conn.protocol_version().unwrap(),
-            offered_groups,
-            offered_alpn,
-            client_chain: conn.peer_certificates().map_or_default(<[_]>::to_vec),
-        };
-        Ok(observed)
+        let mut received = Vec::new();
+        for step in steps {
+            match step {
+                Step::Send(bytes) => server.write_all(bytes).await?,
+                Step::Expect(bytes) => {
+                    let mut buf = vec![0; bytes.len()];
+                    server.read_exact(&mut buf).await?;
+                    received.extend_from_slice(&buf);
+                }
+            }
+        }
+        Ok(ServedAfter { received, served: accept(server, config).await? })
     });
     (client, task)
+}
+
+/// The bytes of all `Expect` steps, concatenated.
+pub fn expected(steps: &[Step]) -> Vec<u8> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Expect(bytes) => Some(*bytes),
+            Step::Send(_) => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
+async fn accept(server: DuplexStream, config: Arc<ServerConfig>) -> std::io::Result<Served> {
+    let start = tokio_rustls::LazyConfigAcceptor::new(Acceptor::default(), server).await?;
+    let offered_groups = start.client_hello().named_groups().map_or_default(<[_]>::to_vec);
+    let offered_alpn =
+        start.client_hello().alpn().map_or_default(|protocols| protocols.map(<[u8]>::to_vec).collect());
+    let tls = start.into_stream(config).await?;
+    let (_, conn) = tls.get_ref();
+    Ok(Served {
+        sni: conn.server_name().map(ToString::to_string),
+        version: conn.protocol_version().unwrap(),
+        offered_groups,
+        offered_alpn,
+        client_chain: conn.peer_certificates().map_or_default(<[_]>::to_vec),
+    })
 }
 
 /// Serves one TLS handshake with `config` on a fresh `127.0.0.1` port from a separate thread (with its

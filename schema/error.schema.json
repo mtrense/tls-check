@@ -46,6 +46,11 @@
           "type": "string"
         },
         {
+          "const": "starttls",
+          "description": "The STARTTLS dialog before the handshake failed.",
+          "type": "string"
+        },
+        {
           "const": "handshake",
           "description": "The TLS handshake failed.",
           "type": "string"

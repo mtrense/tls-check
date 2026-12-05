@@ -3,6 +3,7 @@
 pub mod finding_id;
 pub mod report;
 pub mod schema;
+pub mod starttls;
 pub mod target;
 
 pub use finding_id::{FindingId, UnknownFindingId};
@@ -11,4 +12,5 @@ pub use report::{
     ErrorKind, ErrorReport, FailedEndpoint, Finding, Fingerprints, Grade, Handshake, PublicKey, Report,
     SCHEMA_VERSION, Severity, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
 };
+pub use starttls::{StartTls, UnknownStartTls};
 pub use target::{DEFAULT_PORT, Host, Target, TargetError, parse_hostname};

@@ -71,6 +71,7 @@ The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1
 | `--no-sni` | Do not send SNI (useful to see the default certificate); the certificate is still verified against the hostname |
 | `--starttls <proto>` | Upgrade via STARTTLS: `smtp`, `imap`, `pop3`, `ftp`, `xmpp`, `ldap`, `postgres` |
 | `--no-starttls` | Force direct TLS even on well-known STARTTLS ports |
+| `--starttls-ehlo <name>` | Client name sent in the SMTP `EHLO` command (default `localhost`) |
 | `--alpn <list>` | Comma-separated ALPN protocols to offer, `--alpn ''` for none (default `h2,http/1.1` on the HTTPS ports 443 and 8443, none otherwise) |
 | `--client-cert <pem>` | Client certificate (chain, leaf first) for mutual TLS, sent only if the server requests one; the output always shows whether the server requested a client certificate and which CAs it accepts |
 | `--client-key <pem>` | Unencrypted private key (PKCS#8, PKCS#1 or SEC1) for `--client-cert` |
@@ -94,7 +95,7 @@ STARTTLS is selected automatically for well-known ports and can always be overri
 | 5222 | `xmpp` |
 | 5432 | `postgres` |
 
-Ports with implicit TLS (443, 465, 993, 995, 636, …) use direct TLS.
+Ports with implicit TLS (443, 465, 993, 995, 636, …) use direct TLS. For XMPP, the stream is opened to the `--sni` name if given, otherwise to the target host.
 
 ### Examples
 

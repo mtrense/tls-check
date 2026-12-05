@@ -81,6 +81,8 @@ where
         all_ips: args.all_ips,
         alpn: args.alpn_protocols(),
         client_cert: args.client_cert_files(),
+        starttls: args.starttls_mode(),
+        ehlo_name: args.starttls_ehlo.clone(),
     };
     match check(&args.target, &options) {
         Ok(report) => {
@@ -105,7 +107,7 @@ where
 mod tests {
     use std::time::Duration;
 
-    use tls_check_engine::{ClientCertFiles, Family, TrustStoreError};
+    use tls_check_engine::{ClientCertFiles, Family, StartTlsMode, TrustStoreError};
     use tls_check_model::{Finding, FindingId, Severity};
     use tls_check_net::DnsError;
 
@@ -312,6 +314,25 @@ mod tests {
         ] {
             let (exit, _, err) = check_capture(args, |_, options| {
                 assert_eq!(options.alpn, expected);
+                Ok(report_with(&[]))
+            });
+            assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn passes_starttls_to_the_check() {
+        for (args, mode, ehlo) in [
+            (&["example.com:25"][..], StartTlsMode::Auto, "localhost"),
+            (&["--no-starttls", "example.com:25"], StartTlsMode::Off, "localhost"),
+            (
+                &["--starttls", "pop3", "--starttls-ehlo", "client.example", "example.com"],
+                StartTlsMode::Protocol(tls_check_model::StartTls::Pop3),
+                "client.example",
+            ),
+        ] {
+            let (exit, _, err) = check_capture(args, |_, options| {
+                assert_eq!((options.starttls, options.ehlo_name.as_str()), (mode, ehlo));
                 Ok(report_with(&[]))
             });
             assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "{args:?}");

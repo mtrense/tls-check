@@ -4,9 +4,10 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{ArgAction, Parser, ValueEnum};
-use tls_check_engine::{ClientCertFiles, Family};
-use tls_check_model::{Host, Target};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{ArgAction, Parser};
+use tls_check_engine::{ClientCertFiles, Family, StartTlsMode};
+use tls_check_model::{Host, StartTls, Target};
 
 use crate::duration::parse_duration;
 
@@ -65,13 +66,17 @@ pub struct Args {
     #[arg(long)]
     pub no_sni: bool,
 
-    /// Upgrade via STARTTLS (auto-selected for well-known ports)
-    #[arg(long, value_name = "PROTO", conflicts_with = "no_starttls")]
+    /// Upgrade via STARTTLS (auto-selected for well-known ports: 25/587 smtp, 143 imap, 110 pop3, 21 ftp, 5222 xmpp, 389 ldap, 5432 postgres)
+    #[arg(long, value_name = "PROTO", conflicts_with = "no_starttls", value_parser = starttls_parser())]
     pub starttls: Option<StartTls>,
 
     /// Force direct TLS even on well-known STARTTLS ports
     #[arg(long)]
     pub no_starttls: bool,
+
+    /// Client name sent in the SMTP EHLO command
+    #[arg(long, value_name = "NAME", default_value = "localhost", value_parser = parse_ehlo)]
+    pub starttls_ehlo: String,
 
     /// Comma-separated ALPN protocols to offer, empty for none (default h2,http/1.1 for HTTPS ports)
     #[arg(long, value_name = "LIST", value_delimiter = ',', num_args = 1, value_parser = parse_alpn)]
@@ -109,16 +114,15 @@ pub struct Args {
 /// Default `--crit-days`; the engine shortens it for short-lived certificates.
 const DEFAULT_CRIT_DAYS: u32 = 3;
 
-/// STARTTLS protocols.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum StartTls {
-    Smtp,
-    Imap,
-    Pop3,
-    Ftp,
-    Xmpp,
-    Ldap,
-    Postgres,
+/// `--starttls`: one of the [`StartTls`] names.
+fn starttls_parser() -> impl TypedValueParser<Value = StartTls> {
+    PossibleValuesParser::new(StartTls::ALL.map(StartTls::name))
+        .map(|name| name.parse::<StartTls>().expect("only possible values are passed"))
+}
+
+/// `--starttls-ehlo`: a DNS name (sent verbatim in the SMTP dialog, so CR/LF and spaces must be impossible).
+fn parse_ehlo(s: &str) -> Result<String, String> {
+    tls_check_model::parse_hostname(s).map_err(|e| e.to_string())
 }
 
 fn parse_target(s: &str) -> Result<Target, String> {
@@ -188,13 +192,18 @@ impl Args {
         self.client_cert.clone().zip(self.client_key.clone()).map(|(cert, key)| ClientCertFiles { cert, key })
     }
 
+    /// `--starttls` / `--no-starttls`.
+    pub fn starttls_mode(&self) -> StartTlsMode {
+        match (self.starttls, self.no_starttls) {
+            (Some(protocol), _) => StartTlsMode::Protocol(protocol),
+            (None, true) => StartTlsMode::Off,
+            (None, false) => StartTlsMode::Auto,
+        }
+    }
+
     /// The first given option that is accepted by the parser but not implemented yet.
     pub fn unimplemented_option(&self) -> Option<&'static str> {
-        let given = [
-            (self.full, "--full"),
-            (self.starttls.is_some(), "--starttls"),
-            (self.no_starttls, "--no-starttls"),
-        ];
+        let given = [(self.full, "--full")];
         given.into_iter().find_map(|(set, name)| set.then_some(name))
     }
 }
@@ -229,6 +238,8 @@ mod tests {
         assert_eq!(a.warn_days, None);
         assert_eq!(a.alpn, None);
         assert_eq!(a.starttls, None);
+        assert_eq!(a.starttls_mode(), StartTlsMode::Auto);
+        assert_eq!(a.starttls_ehlo, "localhost");
         assert!(a.validate().is_ok());
     }
 
@@ -243,6 +254,8 @@ mod tests {
             "internal.example.com",
             "--starttls",
             "smtp",
+            "--starttls-ehlo",
+            "Client.Example",
             "--alpn",
             "h2,http/1.1",
             "--client-cert",
@@ -264,6 +277,8 @@ mod tests {
         assert!(a.full && a.offline && a.json && a.ipv6 && a.no_color);
         assert_eq!(a.sni.as_deref(), Some("internal.example.com"));
         assert_eq!(a.starttls, Some(StartTls::Smtp));
+        assert_eq!(a.starttls_mode(), StartTlsMode::Protocol(StartTls::Smtp));
+        assert_eq!(a.starttls_ehlo, "client.example");
         assert_eq!(a.alpn, Some(vec!["h2".to_owned(), "http/1.1".to_owned()]));
         assert_eq!(a.client_cert, Some(PathBuf::from("me.pem")));
         assert_eq!(a.client_key, Some(PathBuf::from("me.key")));
@@ -308,6 +323,7 @@ mod tests {
     fn remaining_flags() {
         let a = parse(&["--quick", "--online", "--all-ips", "-4", "--no-sni", "--no-starttls", "x"]).unwrap();
         assert!(a.quick && a.online && a.all_ips && a.ipv4 && a.no_sni && a.no_starttls);
+        assert_eq!(a.starttls_mode(), StartTlsMode::Off);
         let a = parse(&["--ip", "192.0.2.10", "example.com"]).unwrap();
         assert_eq!(a.ip, Some("192.0.2.10".parse().unwrap()));
     }
@@ -326,6 +342,13 @@ mod tests {
             assert_eq!(parse(&["--starttls", name, "x"]).unwrap().starttls, Some(proto));
         }
         assert_eq!(kind(&["--starttls", "http", "x"]), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn ehlo_name_is_a_hostname() {
+        for bad in ["a b", "a\r\nQUIT", "", "[192.0.2.1]"] {
+            assert_eq!(kind(&["--starttls-ehlo", bad, "x"]), ErrorKind::ValueValidation, "{bad:?}");
+        }
     }
 
     #[test]
@@ -436,15 +459,12 @@ mod tests {
             &["--all-ips", "x"],
             &["--alpn", "h2", "x"],
             &["--client-cert", "c", "--client-key", "k", "x"],
+            &["--starttls", "smtp", "--starttls-ehlo", "client.example", "x"],
+            &["--no-starttls", "x"],
         ] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), None, "{args:?}");
         }
-        for (args, name) in [
-            (&["--full", "x"][..], "--full"),
-            (&["--starttls", "smtp", "x"], "--starttls"),
-            (&["--no-starttls", "x"], "--no-starttls"),
-            (&["--json", "--full", "x"], "--full"),
-        ] {
+        for (args, name) in [(&["--full", "x"][..], "--full"), (&["--json", "--full", "x"], "--full")] {
             assert_eq!(parse(args).unwrap().unimplemented_option(), Some(name), "{args:?}");
         }
     }

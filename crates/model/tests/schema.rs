@@ -62,7 +62,7 @@ fn error_schema_has_kinds() {
     assert_eq!(error["properties"]["schema_version"]["const"], 1);
     let kinds = &error["$defs"]["ErrorKind"];
     let text = kinds.to_string();
-    for kind in ["runtime", "trust_store", "dns", "connect", "handshake"] {
+    for kind in ["runtime", "trust_store", "dns", "connect", "starttls", "handshake"] {
         assert!(text.contains(&format!("\"{kind}\"")), "{kind} missing in {text}");
     }
 }

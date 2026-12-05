@@ -418,6 +418,9 @@ pub enum ErrorKind {
     Dns,
     /// No address could be connected to.
     Connect,
+    /// The STARTTLS dialog before the handshake failed.
+    #[serde(rename = "starttls")]
+    StartTls,
     /// The TLS handshake failed.
     Handshake,
 }
@@ -817,11 +820,12 @@ mod tests {
             ErrorKind::ClientCert,
             ErrorKind::Dns,
             ErrorKind::Connect,
+            ErrorKind::StartTls,
             ErrorKind::Handshake,
         ];
         assert_eq!(
             serde_json::to_string(&kinds).unwrap(),
-            r#"["runtime","trust_store","client_cert","dns","connect","handshake"]"#
+            r#"["runtime","trust_store","client_cert","dns","connect","starttls","handshake"]"#
         );
     }
 

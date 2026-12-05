@@ -20,11 +20,11 @@ use tls_check_cert::TrustStores;
 pub use tls_check_cert::{ExpiryThresholds, TrustStoreError};
 use tls_check_model::{
     CheckedEndpoint, ClientAuthRequest, CodePoint, Endpoint, ErrorInfo, ErrorKind, FailedEndpoint, Finding,
-    FindingId, Handshake, Host, Report, Severity, Target,
+    FindingId, Handshake, Host, Report, Severity, StartTls, Target,
 };
 use tls_check_net::{
     self as net, ClientIdentity, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated,
-    Resolution, SystemResolver,
+    Resolution, StartTlsError, SystemResolver,
 };
 pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -55,6 +55,34 @@ pub struct Options {
     pub alpn: Option<Vec<String>>,
     /// `--client-cert` / `--client-key`: authenticate with this certificate if the server requests one.
     pub client_cert: Option<ClientCertFiles>,
+    /// `--starttls` / `--no-starttls`: whether to upgrade the connection via STARTTLS before the handshake.
+    pub starttls: StartTlsMode,
+    /// `--starttls-ehlo`: the client's name in the SMTP `EHLO` command (a validated hostname: the dialog does
+    /// not escape it).
+    pub ehlo_name: String,
+}
+
+/// Whether and how the connection is upgraded via STARTTLS before the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartTlsMode {
+    /// By well-known port, see [`StartTls::for_port`].
+    #[default]
+    Auto,
+    /// `--no-starttls`: direct TLS on every port.
+    Off,
+    /// `--starttls <proto>`: this protocol on any port.
+    Protocol(StartTls),
+}
+
+impl StartTlsMode {
+    /// The protocol to upgrade with on `port`; `None` for direct TLS.
+    pub fn protocol(self, port: u16) -> Option<StartTls> {
+        match self {
+            StartTlsMode::Auto => StartTls::for_port(port),
+            StartTlsMode::Off => None,
+            StartTlsMode::Protocol(protocol) => Some(protocol),
+        }
+    }
 }
 
 /// Ports treated as HTTPS: the default ALPN offer applies (and, later, the HSTS check).
@@ -90,6 +118,7 @@ pub enum CheckError {
     ClientCert(ClientIdentityError),
     Dns(DnsError),
     Connect(ConnectError),
+    StartTls(StartTlsError),
     Handshake(HandshakeError),
 }
 
@@ -102,6 +131,7 @@ impl CheckError {
             CheckError::ClientCert(_) => ErrorKind::ClientCert,
             CheckError::Dns(_) => ErrorKind::Dns,
             CheckError::Connect(_) => ErrorKind::Connect,
+            CheckError::StartTls(_) => ErrorKind::StartTls,
             CheckError::Handshake(_) => ErrorKind::Handshake,
         }
     }
@@ -115,6 +145,7 @@ impl fmt::Display for CheckError {
             CheckError::ClientCert(e) => e.fmt(f),
             CheckError::Dns(e) => e.fmt(f),
             CheckError::Connect(e) => e.fmt(f),
+            CheckError::StartTls(e) => e.fmt(f),
             CheckError::Handshake(e) => e.fmt(f),
         }
     }
@@ -143,6 +174,12 @@ impl From<DnsError> for CheckError {
 impl From<ConnectError> for CheckError {
     fn from(e: ConnectError) -> Self {
         CheckError::Connect(e)
+    }
+}
+
+impl From<StartTlsError> for CheckError {
+    fn from(e: StartTlsError) -> Self {
+        CheckError::StartTls(e)
     }
 }
 
@@ -311,20 +348,26 @@ impl<C: Connector> EndpointCheck<'_, C> {
             Sni::Name(name) => Host::Name(name.clone()),
             Sni::Target | Sni::None => target.host.clone(),
         };
+        let starttls = options.starttls.protocol(target.port);
+        let stream = match starttls {
+            Some(protocol) => {
+                net::upgrade(connected.stream, options.timeout, async |c| {
+                    starttls_dialog(c, protocol, &options.ehlo_name, &server_name).await
+                })
+                .await?
+            }
+            None => connected.stream,
+        };
+        // The default ALPN offer is for HTTPS; a STARTTLS protocol is not HTTP whatever the port.
+        let default_alpn = if starttls.is_some() { Vec::new() } else { default_alpn(target.port) };
         let handshake_options = net::HandshakeOptions {
             server_name: server_name.clone(),
             send_sni: options.sni != Sni::None,
-            alpn: options
-                .alpn
-                .clone()
-                .unwrap_or_else(|| default_alpn(target.port))
-                .into_iter()
-                .map(String::into_bytes)
-                .collect(),
+            alpn: options.alpn.clone().unwrap_or(default_alpn).into_iter().map(String::into_bytes).collect(),
             client_identity: self.client.cloned(),
             timeout: options.timeout,
         };
-        let handshaken = net::handshake(connected.stream, &handshake_options).await?;
+        let handshaken = net::handshake(stream, &handshake_options).await?;
         // The connection is not used any further; dropping it closes the socket.
         let negotiated = handshaken.negotiated;
         let chain = cert::parse_chain(&handshaken.chain);
@@ -355,6 +398,26 @@ impl<C: Connector> EndpointCheck<'_, C> {
             findings,
         };
         Ok((endpoint, connection_findings))
+    }
+}
+
+/// Runs the plaintext dialog of `protocol`; the XMPP service domain is the server name (`--sni` or the
+/// target host).
+async fn starttls_dialog<S: AsyncRead + AsyncWrite + Unpin>(
+    c: &mut net::Conversation<S>,
+    protocol: StartTls,
+    ehlo_name: &str,
+    server_name: &Host,
+) -> Result<(), StartTlsError> {
+    use net::starttls;
+    match protocol {
+        StartTls::Smtp => starttls::smtp(c, ehlo_name).await,
+        StartTls::Imap => starttls::imap(c).await,
+        StartTls::Pop3 => starttls::pop3(c).await,
+        StartTls::Ftp => starttls::ftp(c).await,
+        StartTls::Xmpp => starttls::xmpp(c, &server_name.to_string()).await,
+        StartTls::Ldap => starttls::ldap(c).await,
+        StartTls::Postgres => starttls::postgres(c).await,
     }
 }
 
@@ -409,6 +472,8 @@ mod tests {
             all_ips: false,
             alpn: None,
             client_cert: None,
+            starttls: StartTlsMode::Auto,
+            ehlo_name: "localhost".to_owned(),
         }
     }
 
@@ -1251,6 +1316,130 @@ mod tests {
         assert_eq!(ids(&report), ["cert.self_signed"]);
         assert_eq!(report.worst_severity(), Some(Severity::Info));
         assert!(endpoint(&report).trust[0].trusted);
+    }
+
+    const SMTP_DIALOG: [testkit::Step; 5] = [
+        testkit::Step::Send(b"220 mail.example ESMTP\r\n"),
+        testkit::Step::Expect(b"EHLO localhost\r\n"),
+        testkit::Step::Send(b"250-mail.example\r\n250 STARTTLS\r\n"),
+        testkit::Step::Expect(b"STARTTLS\r\n"),
+        testkit::Step::Send(b"220 go ahead\r\n"),
+    ];
+
+    /// Quick run of `target` against a server playing `steps` before the TLS handshake (certificate for
+    /// `example.com`, accepting ALPN `h2`); returns the report (or error) and what the server observed.
+    async fn check_starttls(
+        target: &str,
+        steps: &[testkit::Step],
+        options: Options,
+    ) -> (Result<Report, CheckError>, Option<testkit::ServedAfter>) {
+        let identity = testkit::self_signed(&["example.com"]);
+        let config = testkit::with_alpn(&testkit::server_config(identity, &[&TLS13]), &["h2"]);
+        let (client, server) = testkit::serve_after(steps, config);
+        let target: Target = target.parse().unwrap();
+        let connector = FakeConnector::connected(client, &format!("192.0.2.1:{}", target.port), &[]);
+        let result =
+            quick_with(|| Ok(dns_v4("192.0.2.1")), &connector, &target, &options, &no_stores(), now(), None)
+                .await;
+        (result, server.await.unwrap().ok())
+    }
+
+    #[tokio::test]
+    async fn well_known_starttls_ports_upgrade_before_the_handshake() {
+        for target in ["example.com:25", "example.com:587"] {
+            let (report, served) = check_starttls(target, &SMTP_DIALOG, options()).await;
+            let report = report.unwrap();
+            let served = served.unwrap();
+            assert_eq!(served.received, testkit::expected(&SMTP_DIALOG), "{target}");
+            assert_eq!(served.served.sni.as_deref(), Some("example.com"), "{target}");
+            assert_eq!(endpoint(&report).handshake.version.name, "TLSv1.3", "{target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_ehlo_name_is_sent() {
+        let steps = [
+            testkit::Step::Send(b"220 mail.example ESMTP\r\n"),
+            testkit::Step::Expect(b"EHLO client.example\r\n"),
+            testkit::Step::Send(b"250-mail.example\r\n250 STARTTLS\r\n"),
+            testkit::Step::Expect(b"STARTTLS\r\n"),
+            testkit::Step::Send(b"220 go ahead\r\n"),
+        ];
+        let options = Options { ehlo_name: "client.example".to_owned(), ..options() };
+        let (report, served) = check_starttls("example.com:25", &steps, options).await;
+        report.unwrap();
+        assert_eq!(served.unwrap().received, testkit::expected(&steps));
+    }
+
+    /// XMPP stream header to `domain`, the features offering STARTTLS, `<starttls/>`, `<proceed/>`.
+    fn xmpp_dialog(header: &'static [u8]) -> [testkit::Step; 5] {
+        [
+            testkit::Step::Expect(header),
+            testkit::Step::Send(
+                b"<stream:stream xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>",
+            ),
+            testkit::Step::Send(
+                b"<stream:features><starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/></stream:features>",
+            ),
+            testkit::Step::Expect(b"<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"),
+            testkit::Step::Send(b"<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn explicit_starttls_on_another_port_without_default_alpn() {
+        let steps = xmpp_dialog(
+            b"<?xml version='1.0'?><stream:stream xmlns='jabber:client' \
+              xmlns:stream='http://etherx.jabber.org/streams' to='example.com' version='1.0'>",
+        );
+        let options = Options { starttls: StartTlsMode::Protocol(StartTls::Xmpp), ..options() };
+        let (report, served) = check_starttls("example.com:443", &steps, options).await;
+        report.unwrap();
+        let served = served.unwrap();
+        assert_eq!(served.received, testkit::expected(&steps));
+        assert_eq!(served.served.offered_alpn, Vec::<Vec<u8>>::new());
+    }
+
+    #[tokio::test]
+    async fn xmpp_domain_follows_sni() {
+        let steps = xmpp_dialog(
+            b"<?xml version='1.0'?><stream:stream xmlns='jabber:client' \
+              xmlns:stream='http://etherx.jabber.org/streams' to='example.com' version='1.0'>",
+        );
+        let options = Options { sni: Sni::Name("example.com".to_owned()), ..options() };
+        let (report, served) = check_starttls("xmpp.example.net:5222", &steps, options).await;
+        report.unwrap();
+        assert_eq!(served.unwrap().received, testkit::expected(&steps));
+    }
+
+    #[tokio::test]
+    async fn no_starttls_uses_direct_tls_on_well_known_ports() {
+        let options = Options { starttls: StartTlsMode::Off, ..options() };
+        let (report, served) = check_starttls("example.com:25", &[], options).await;
+        report.unwrap();
+        assert_eq!(served.unwrap().received, Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn failed_starttls_dialog_is_a_check_error() {
+        let steps = [
+            testkit::Step::Send(b"220 mail.example ESMTP\r\n"),
+            testkit::Step::Expect(b"EHLO localhost\r\n"),
+            testkit::Step::Send(b"250 mail.example\r\n"),
+        ];
+        let (result, _) = check_starttls("example.com:25", &steps, options()).await;
+        let error = result.unwrap_err();
+        assert!(matches!(error, CheckError::StartTls(StartTlsError::NotOffered(_))), "{error:?}");
+        assert_eq!(error.kind(), ErrorKind::StartTls);
+        assert_eq!(error.to_string(), "STARTTLS: not offered by the server: \"250 mail.example\"");
+    }
+
+    #[test]
+    fn starttls_mode_selects_the_protocol() {
+        assert_eq!(StartTlsMode::Auto.protocol(25), Some(StartTls::Smtp));
+        assert_eq!(StartTlsMode::Auto.protocol(443), None);
+        assert_eq!(StartTlsMode::Off.protocol(25), None);
+        assert_eq!(StartTlsMode::Protocol(StartTls::Ldap).protocol(443), Some(StartTls::Ldap));
     }
 
     #[tokio::test]
