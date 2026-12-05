@@ -38,9 +38,15 @@ schema:
 snapshots:
     INSTA_UPDATE=always cargo test --workspace
 
-# Run only the tests that need live hosts on the internet
+# Run only the tests that need live hosts on the internet (not the container tests, see test-containers)
 test-live:
-    cargo test --workspace -- --ignored
+    cargo test --workspace -- --ignored --skip containers::
+
+# Run the tests against real STARTTLS servers in containers (tests/containers/, needs docker compose)
+test-containers:
+    docker compose -f tests/containers/compose.yml up --detach --build --wait
+    cargo test -p tls-check --test containers -- --ignored; status=$?; \
+        docker compose -f tests/containers/compose.yml down; exit $status
 
 # Coverage via tarpaulin (config in tarpaulin.toml), fails below 90 %
 coverage:

@@ -1,0 +1,64 @@
+# Real STARTTLS servers for the container tests (`just test-containers`); host ports are bound to
+# 127.0.0.1 only and must match `crates/net/tests/containers.rs`.
+name: tls-check-containers
+
+services:
+  postfix:
+    build: postfix
+    ports:
+      - "127.0.0.1:12525:25"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "25"]
+      interval: 1s
+      retries: 30
+
+  postfix-without-tls:
+    build: postfix
+    command: ["sh", "-c", "postconf -e smtpd_tls_security_level=none && exec postfix start-fg"]
+    ports:
+      - "127.0.0.1:12526:25"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "25"]
+      interval: 1s
+      retries: 30
+
+  dovecot:
+    image: dovecot/dovecot:2.4.5
+    volumes:
+      - ./dovecot/pop3.conf:/etc/dovecot/conf.d/pop3.conf:ro
+    ports:
+      - "127.0.0.1:12143:31143"
+      - "127.0.0.1:12110:31110"
+    healthcheck:
+      test: ["CMD", "/dovecot/bin/doveadm", "service", "status", "pop3-login"]
+      interval: 1s
+      retries: 30
+
+  postgres:
+    image: postgres:17.7
+    command:
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
+      - -c
+      - ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+    environment:
+      POSTGRES_PASSWORD: test
+    ports:
+      - "127.0.0.1:15432:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 1s
+      retries: 30
+
+  postgres-without-ssl:
+    image: postgres:17.7
+    environment:
+      POSTGRES_PASSWORD: test
+    ports:
+      - "127.0.0.1:15433:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 1s
+      retries: 30

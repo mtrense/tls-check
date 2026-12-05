@@ -416,12 +416,12 @@ pub fn serve(config: Arc<ServerConfig>) -> (DuplexStream, JoinHandle<std::io::Re
     (client, tokio::spawn(accept(server, config)))
 }
 
-/// One plaintext step of a [`serve_after`] server.
+/// One plaintext step of a [`script`] or [`serve_after`] server.
 #[derive(Debug, Clone, Copy)]
 pub enum Step {
     /// The server sends these bytes.
     Send(&'static [u8]),
-    /// The server reads as many bytes as given (recorded, not compared; see [`ServedAfter::received`]).
+    /// The server reads as many bytes as given (recorded, not compared; compare with [`expected`]).
     Expect(&'static [u8]),
 }
 
@@ -433,9 +433,57 @@ pub struct ServedAfter {
     pub served: Served,
 }
 
+/// Plays `steps` on `server`, appending what the client sends to `received`; returns whether all steps
+/// were played (`false` if the client closed or a write failed first).
+async fn play(server: &mut DuplexStream, steps: &[Step], received: &mut Vec<u8>) -> bool {
+    for step in steps {
+        match step {
+            Step::Send(bytes) => {
+                if server.write_all(bytes).await.is_err() {
+                    return false;
+                }
+            }
+            Step::Expect(bytes) => {
+                let mut buf = vec![0; bytes.len()];
+                let mut filled = 0;
+                while filled < buf.len() {
+                    match server.read(&mut buf[filled..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => filled += n,
+                    }
+                }
+                received.extend_from_slice(&buf[..filled]);
+                if filled < buf.len() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A plaintext fake server (e.g. a STARTTLS dialog without the TLS handshake) playing `steps`; returns the
+/// client end and the server task.
+///
+/// The server stops early when the client closes, and after the steps records whatever else the client
+/// sends until it closes: the task returns everything received, to compare with [`expected`]`(steps)`
+/// (a client that sends more or less than expected shows up in the comparison).
+pub fn script(steps: &[Step]) -> (DuplexStream, JoinHandle<Vec<u8>>) {
+    let (client, mut server) = tokio::io::duplex(BUFFER);
+    let steps = steps.to_vec();
+    let task = tokio::spawn(async move {
+        let mut received = Vec::new();
+        play(&mut server, &steps, &mut received).await;
+        let _ = server.read_to_end(&mut received).await;
+        received
+    });
+    (client, task)
+}
+
 /// Like [`serve`], but plays the plaintext `steps` (a STARTTLS dialog) before the TLS handshake.
 ///
-/// Compare [`ServedAfter::received`] with [`expected`]`(steps)` to check what the client sent.
+/// Compare [`ServedAfter::received`] with [`expected`]`(steps)` to check what the client sent. The task
+/// fails with [`std::io::ErrorKind::UnexpectedEof`] if the client closes during the steps.
 pub fn serve_after(
     steps: &[Step],
     config: Arc<ServerConfig>,
@@ -444,15 +492,8 @@ pub fn serve_after(
     let steps = steps.to_vec();
     let task = tokio::spawn(async move {
         let mut received = Vec::new();
-        for step in steps {
-            match step {
-                Step::Send(bytes) => server.write_all(bytes).await?,
-                Step::Expect(bytes) => {
-                    let mut buf = vec![0; bytes.len()];
-                    server.read_exact(&mut buf).await?;
-                    received.extend_from_slice(&buf);
-                }
-            }
+        if !play(&mut server, &steps, &mut received).await {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         Ok(ServedAfter { received, served: accept(server, config).await? })
     });
@@ -513,4 +554,43 @@ pub fn serve_bytes(bytes: &'static [u8]) -> DuplexStream {
         let _ = server.write_all(bytes).await;
     });
     client
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn script_plays_the_steps_and_records_everything_the_client_sends() {
+        let steps = [Step::Send(b"220 ready\r\n"), Step::Expect(b"EHLO x\r\n"), Step::Send(b"250 ok\r\n")];
+        let (mut client, server) = script(&steps);
+        let mut greeting = [0; 11];
+        client.read_exact(&mut greeting).await.unwrap();
+        client.write_all(b"EHLO x\r\nQUIT\r\n").await.unwrap();
+        let mut reply = [0; 8];
+        client.read_exact(&mut reply).await.unwrap();
+        drop(client);
+        assert_eq!((&greeting[..], &reply[..]), (&b"220 ready\r\n"[..], &b"250 ok\r\n"[..]));
+        assert_eq!(server.await.unwrap(), b"EHLO x\r\nQUIT\r\n");
+    }
+
+    #[tokio::test]
+    async fn script_stops_when_the_client_closes_early() {
+        let steps = [Step::Send(b"220 ready\r\n"), Step::Expect(b"EHLO x\r\n"), Step::Send(b"250 ok\r\n")];
+        let (mut client, server) = script(&steps);
+        client.write_all(b"EH").await.unwrap();
+        drop(client);
+        assert_eq!(server.await.unwrap(), b"EH");
+    }
+
+    #[tokio::test]
+    async fn serve_after_fails_when_the_client_closes_during_the_dialog() {
+        let config = server_config(self_signed(&["example.com"]), &[&TLS13]);
+        let (mut client, server) = serve_after(&[Step::Expect(b"EHLO x\r\n")], config);
+        client.write_all(b"EH").await.unwrap();
+        drop(client);
+        assert_eq!(server.await.unwrap().unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
 }

@@ -267,7 +267,8 @@ Demo: `tls-check --all-ips` on a multi-IP host; `tls-check --no-sni <ip>` shows 
 - [x] `net`: protocols SMTP (EHLO/STARTTLS), IMAP, POP3 (STLS), FTP (AUTH TLS), XMPP, LDAP (StartTLS extended op), PostgreSQL (SSLRequest) (done, see notes)
 - [x] `engine`: auto-selection by well-known port, `--starttls` / `--no-starttls` override, `--starttls-ehlo` (done, see notes)
 - [x] `net`: finding when the server does not offer STARTTLS (`CRIT`) (every STARTTLS failure, `NotOffered` included, is currently `engine::CheckError::StartTls` → `ErrorKind::StartTls` (`"starttls"`), exit 3 / `Endpoint::Failed` with `--all-ips`; a finding instead needs a different path in `EndpointCheck::run`; new findings need a `FindingId` variant, then `just schema`) (source: `StartTlsError::NotOffered(reply)` — the protocol dialogs return it when the capability is not advertised, the upgrade command is refused, IMAP greets with `* PREAUTH`, LDAP answers a non-zero `resultCode` or PostgreSQL answers `N`; everything else is `Unexpected`; decide whether it is a finding on a checked report or a failed check — no handshake/chain exists then) (done, see notes)
-- [ ] `testkit` fake STARTTLS servers for unit tests; integration tests against containerized servers (e.g. Postfix, Dovecot, PostgreSQL) (`crates/net/src/starttls.rs` test `the_upgraded_stream_carries_the_tls_handshake` shows the pattern: duplex, plaintext lines, then `TlsAcceptor::accept` on the same stream — worth moving into testkit as e.g. `serve_after(script, config)`; the protocol dialog tests use a private scripted fake server `starttls::script::{Step::{Send, Expect}, run}` in `crates/net/src/starttls.rs` — move it into testkit along with it and add a TLS accept step at the end) (started: `testkit::{serve_after(steps, config), Step::{Send, Expect}, expected(steps), ServedAfter}` exists for the engine tests — plaintext steps, then a TLS accept; unify `net`'s private `starttls::script` with it)
+- [x] `testkit` fake STARTTLS servers for unit tests; integration tests against containerized servers (e.g. Postfix, Dovecot, PostgreSQL) (done, see notes)
+- [ ] container tests for the remaining STARTTLS protocols: FTP (e.g. vsftpd/pure-ftpd), XMPP (e.g. Prosody/ejabberd), LDAP (e.g. OpenLDAP) — add services to `tests/containers/compose.yml` (ports `127.0.0.1:1xxxx`) and tests to `crates/cli/tests/containers.rs` (`assert_upgraded`/`assert_not_offered`)
 
 Notes:
 
@@ -286,7 +287,11 @@ Notes:
 - The report does not record whether/which STARTTLS was used (see Open / later).
 - STARTTLS not offered (asked: failed endpoint + `CRIT` finding): `StartTlsError::NotOffered` in `EndpointCheck::run` no longer aborts — the address becomes `Endpoint::Failed { peer, error: { kind: "starttls", message } }` (now also without `--all-ips`) plus report-level `starttls.not_offered` (`CRIT`, title `<peer> does not offer STARTTLS`, detail `<proto> reply: "<reply>"; clients cannot upgrade this connection to TLS`) → exit 2. With `--all-ips` it replaces `ip.failed` for that address, and an all-not-offered run is a report (not `all_failed`). Every other `StartTlsError` (`Unexpected`, `Timeout`, `Closed`, `TrailingData`, …) is still `CheckError::StartTls`, exit 3. `run` now returns `(Endpoint, report findings)`. New finding prefix `starttls`. The test fake `PerAddressConnector` reports the requested port in `peer` (was fixed 443).
 
-Demo: `tls-check smtp.gmail.com:587`, `tls-check outlook.office365.com:143` (Gmail offers IMAP on 993 only).
+- Testkit fake servers (my decisions, not asked): `testkit::script(steps) -> (DuplexStream, JoinHandle<Vec<u8>>)` is the plaintext-only fake server (stops early when the client closes, then records everything else until the client closes, so extra/missing client bytes show up when compared with `testkit::expected(steps)`); `serve_after` shares its step player and fails with `UnexpectedEof` if the client closes during the steps. `net`'s private `starttls::script::run` is now a thin wrapper (`testkit::script` + `upgrade`), `starttls::script::Step` is `testkit::Step`; `the_upgraded_stream_carries_the_tls_handshake` uses `serve_after`.
+- Container tests (asked: docker compose + ignored tests): `tests/containers/compose.yml` with Postfix (own `alpine:3.22` image, `tests/containers/postfix/Dockerfile`, self-signed `CN=localhost` generated at build time) on `127.0.0.1:12525`, the same without TLS (`smtpd_tls_security_level=none`) on 12526, `dovecot/dovecot:2.4.5` IMAP 12143 / POP3 12110 (POP3 enabled via mounted `tests/containers/dovecot/pop3.conf`; the image ships without it), `postgres:17.7` with the image's snakeoil certificate (`ssl=on`) on 15432 and without SSL on 15433. Tests: `crates/cli/tests/containers.rs` (binary, `--json -4 --starttls <proto> localhost:<port>`; upgraded → `TLSv1.3`, `CN=localhost`, `cert.self_signed`, exit 2; not offered → failed endpoint `starttls` + only `starttls.not_offered`, exit 2), all `#[ignore]`d inside `mod containers`. `just test-containers` = `compose up --build --wait`, tests, `compose down` (also on failure); `just test-live` now skips `containers::`. Not part of `just check` (needs docker); the docker socket is blocked in the Claude Code sandbox.
+- Observed against the real servers: Postfix (alpine/OpenSSL) and PostgreSQL negotiate `X25519`/`secp256r1` (no PQ group → `WARN`), Dovecot `X25519MLKEM768`.
+
+Demo: `tls-check smtp.gmail.com:587`, `tls-check outlook.office365.com:143` (Gmail offers IMAP on 993 only); `just test-containers`, or `docker compose -f tests/containers/compose.yml up -d --build --wait` and `tls-check --starttls pop3 localhost:12110`.
 
 ## M6 – Online checks
 
@@ -311,7 +316,7 @@ Demo: `tls-check revoked.badssl.com` → `CRIT` online, `INFO` (unknown) with `-
 - [ ] `probe`: signature algorithm enumeration
 - [ ] `probe`: secure renegotiation and TLS compression detection
 - [ ] `engine`: bounded parallelism and per-probe timeout so a full scan stays fast and polite (`--all-ips` currently runs all addresses at once via `join_all` in `engine::quick_with`; put it under the same limit)
-- [ ] `testkit` raw-socket servers replaying canned ServerHellos for unit tests; test against local legacy servers (OpenSSL with legacy config in a container)
+- [ ] `testkit` raw-socket servers replaying canned ServerHellos for unit tests; test against local legacy servers (OpenSSL with legacy config in a container) (container infrastructure exists since M5: add a service to `tests/containers/compose.yml` and tests to `crates/cli/tests/containers.rs`, run by `just test-containers`; `testkit::script` plays plaintext `Send`/`Expect` steps without TLS and may fit replaying canned bytes)
 
 Demo: `tls-check --full tls-v1-0.badssl.com:1010`, `rc4.badssl.com`, `3des.badssl.com` list the expected versions/ciphers.
 
@@ -328,7 +333,7 @@ Demo: `tls-check --full example.com` shows a grade with explanation; a legacy fi
 ## M9 – Release
 
 - [ ] Static builds: Linux musl x86_64/arm64 (aws-lc-rs cross-compilation verified), macOS arm64/x86_64
-- [ ] GitHub Actions release workflow on tag, checksums attached; build steps via `just` recipes (e.g. `just build-release`, plus a `just dist <target>` recipe for cross targets)
+- [ ] GitHub Actions release workflow on tag, checksums attached (consider running `just test-containers` in CI too, docker is available on GitHub-hosted Linux runners); build steps via `just` recipes (e.g. `just build-release`, plus a `just dist <target>` recipe for cross targets)
 - [ ] Binary size and startup check; `--version` with commit hash (release profile already has `lto`, `codegen-units = 1`, `strip`)
 - [ ] README review against actual behavior
 - [ ] Ship third-party license texts with the release artifacts (at least `CDLA-Permissive-2.0` for the Mozilla root list bundled via `webpki-roots`, see `deny.toml`), e.g. generated with `cargo about`; refresh `webpki-roots` before each release

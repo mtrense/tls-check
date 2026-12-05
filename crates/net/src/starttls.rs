@@ -196,92 +196,36 @@ where
     conversation.into_stream()
 }
 
-/// Scripted fake servers for the protocol dialog tests.
+/// The protocol dialog tests' fake servers: [`tls_check_testkit::script`] driven through [`upgrade`].
 #[cfg(test)]
 mod script {
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    pub(super) use tls_check_testkit::Step;
 
     use super::{StartTlsError, upgrade};
 
-    /// One step of a fake server.
-    #[derive(Debug, Clone, Copy)]
-    pub(super) enum Step {
-        /// The server sends these bytes.
-        Send(&'static [u8]),
-        /// The server waits for this many bytes from the client (compared afterwards, see [`run`]).
-        Expect(&'static [u8]),
-    }
-
-    /// Runs `dialog` through [`upgrade`] against a server playing `steps`; returns the dialog's result and
-    /// whether the client sent exactly the expected bytes (all `Expect` steps concatenated, nothing more).
+    /// Runs `dialog` through [`upgrade`] against a server playing `steps`; returns the dialog's result,
+    /// everything the client sent and what it should have sent (all `Expect` steps concatenated).
     pub(super) async fn run<D>(steps: &[Step], dialog: D) -> (Result<(), StartTlsError>, String, String)
     where
         D: AsyncFnOnce(&mut super::Conversation<tokio::io::DuplexStream>) -> Result<(), StartTlsError>,
     {
-        let (client, mut server) = duplex(64 * 1024);
-        let script = steps.to_vec();
-        let server = tokio::spawn(async move {
-            let mut received = Vec::new();
-            for step in script {
-                match step {
-                    Step::Send(bytes) => {
-                        if server.write_all(bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                    Step::Expect(bytes) => {
-                        let mut buf = vec![0; bytes.len()];
-                        let Ok(n) = read_up_to(&mut server, &mut buf).await else { break };
-                        received.extend_from_slice(&buf[..n]);
-                        if n < bytes.len() {
-                            break;
-                        }
-                    }
-                }
-            }
-            // Whatever else the client sends until it closes.
-            let _ = server.read_to_end(&mut received).await;
-            received
-        });
+        let (client, server) = tls_check_testkit::script(steps);
         let result = upgrade(client, Duration::from_secs(5), dialog).await.map(drop);
         let received = server.await.expect("server task");
-        let expected: Vec<u8> = steps
-            .iter()
-            .filter_map(|s| match s {
-                Step::Expect(b) => Some(*b),
-                Step::Send(_) => None,
-            })
-            .flatten()
-            .copied()
-            .collect();
         (
             result,
             String::from_utf8_lossy(&received).into_owned(),
-            String::from_utf8_lossy(&expected).into_owned(),
+            String::from_utf8_lossy(&tls_check_testkit::expected(steps)).into_owned(),
         )
-    }
-
-    /// Reads until `buf` is full or the client closes; returns the number of bytes read.
-    async fn read_up_to(stream: &mut tokio::io::DuplexStream, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            match stream.read(&mut buf[filled..]).await? {
-                0 => break,
-                n => filled += n,
-            }
-        }
-        Ok(filled)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use tls_check_model::Host;
-    use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream, duplex};
+    use tokio::io::{DuplexStream, duplex};
 
     use super::*;
     use crate::tls::{HandshakeOptions, handshake};
@@ -447,19 +391,12 @@ mod tests {
     /// End to end: a line-based dialog, then a real TLS handshake on the same connection.
     #[tokio::test]
     async fn the_upgraded_stream_carries_the_tls_handshake() {
+        use tls_check_testkit::Step::{Expect, Send};
+
         let identity = tls_check_testkit::self_signed(&["mail.example"]);
         let config = tls_check_testkit::server_config(identity, &[&rustls::version::TLS13]);
-        let (client, server) = duplex(64 * 1024);
-        let server_task = tokio::spawn(async move {
-            let mut server = BufReader::new(server);
-            server.write_all(b"220 ready\r\n").await?;
-            let mut command = String::new();
-            server.read_line(&mut command).await?;
-            server.write_all(b"220 go ahead\r\n").await?;
-            let tls =
-                tokio_rustls::TlsAcceptor::from(Arc::clone(&config)).accept(server.into_inner()).await?;
-            std::io::Result::Ok((command, tls.get_ref().1.server_name().map(ToOwned::to_owned)))
-        });
+        let steps = [Send(b"220 ready\r\n"), Expect(b"STARTTLS\r\n"), Send(b"220 go ahead\r\n")];
+        let (client, server_task) = tls_check_testkit::serve_after(&steps, config);
 
         let stream = upgrade(client, TIMEOUT, async |c| {
             c.read_line().await?;
@@ -481,8 +418,9 @@ mod tests {
         let handshaken = handshake(stream, &options).await.unwrap();
 
         assert_eq!(handshaken.negotiated.version, rustls::ProtocolVersion::TLSv1_3);
-        let (command, sni) = server_task.await.unwrap().unwrap();
-        assert_eq!((command.as_str(), sni.as_deref()), ("STARTTLS\r\n", Some("mail.example")));
+        let served = server_task.await.unwrap().unwrap();
+        assert_eq!(served.received, tls_check_testkit::expected(&steps));
+        assert_eq!(served.served.sni.as_deref(), Some("mail.example"));
     }
 
     /// Live: real mail servers, dialog plus TLS handshake.
