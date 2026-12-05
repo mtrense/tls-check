@@ -13,6 +13,7 @@ hickory-resolver.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "time"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 tls-check-testkit.workspace = true
