@@ -412,6 +412,7 @@ mod tests {
             revocation: Revocation::default(),
             ct: Ct { scts, ..Ct::default() },
             dane: None,
+            scan: None,
             findings: Vec::new(),
         }));
         report

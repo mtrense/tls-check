@@ -23,7 +23,8 @@ expression: render_json(&all_ips_report())
       "error": {
         "kind": "connect",
         "message": "connect: [2001:db8::1]:443: timed out after 10s"
-      }
+      },
+      "scan": null
     },
     {
       "status": "checked",
@@ -113,6 +114,7 @@ expression: render_json(&all_ips_report())
         "extension_detail": null
       },
       "dane": null,
+      "scan": null,
       "findings": [
         {
           "id": "kx.no_pq",
@@ -215,6 +217,7 @@ expression: render_json(&all_ips_report())
         "extension_detail": null
       },
       "dane": null,
+      "scan": null,
       "findings": [
         {
           "id": "cert.chain_incomplete",

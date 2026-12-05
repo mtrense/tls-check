@@ -60,6 +60,7 @@ expression: render_json(&minimal_report())
         "extension_detail": null
       },
       "dane": null,
+      "scan": null,
       "findings": []
     }
   ],

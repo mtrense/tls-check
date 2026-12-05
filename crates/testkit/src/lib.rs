@@ -655,6 +655,29 @@ pub fn serve_loopback(config: Arc<ServerConfig>) -> u16 {
     port
 }
 
+/// Like [`serve_loopback`], but accepts any number of connections (each handshaken concurrently) for the
+/// lifetime of the test process; for runs opening several connections, such as raw probes.
+pub fn serve_loopback_many(config: Arc<ServerConfig>) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(config);
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                // A failed handshake (every raw probe) is the client's business.
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(tcp).await;
+                });
+            }
+        });
+    });
+    port
+}
+
 /// A non-TLS server that writes `bytes` and closes the connection; returns the client end.
 pub fn serve_bytes(bytes: &'static [u8]) -> DuplexStream {
     let (client, mut server) = tokio::io::duplex(BUFFER);

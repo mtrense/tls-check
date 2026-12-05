@@ -120,4 +120,45 @@ mod containers {
     fn openldap_without_tls() {
         assert_not_offered("ldap", 10390);
     }
+
+    /// Full mode against the legacy OpenSSL server (TLS 1.0–1.3, NULL and anonymous suites, 1024-bit DHE;
+    /// the probe results are pinned in detail in `crates/probe/tests/containers.rs`).
+    #[test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    fn openssl_legacy_full_scan() {
+        let out = Command::new(env!("CARGO_BIN_EXE_tls-check"))
+            .args(["--json", "--full", "--offline", "-4", "localhost:14433"])
+            .output()
+            .expect("run tls-check binary");
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+        let endpoint = &report["endpoints"][0];
+        assert_eq!(endpoint["status"], "checked", "{report}");
+        let versions = endpoint["scan"]["versions"].as_array().unwrap();
+        let support: Vec<_> = versions
+            .iter()
+            .map(|v| (v["version"]["name"].as_str().unwrap(), v["support"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            support,
+            [
+                ("SSLv3", "not_supported"),
+                ("TLSv1.0", "supported"),
+                ("TLSv1.1", "supported"),
+                ("TLSv1.2", "supported"),
+                ("TLSv1.3", "supported"),
+            ],
+            "{report}"
+        );
+        let tls12 = &versions[3];
+        let suites: Vec<_> = tls12["cipher_suites"]["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_u64().unwrap())
+            .collect();
+        assert!(suites.contains(&0x0002) && suites.contains(&0x00a6), "NULL and anonymous: {tls12}");
+        assert_eq!(tls12["dh_bits"], 1024, "{tls12}");
+        assert_eq!(tls12["renegotiation"]["secure"], true, "{tls12}");
+    }
 }

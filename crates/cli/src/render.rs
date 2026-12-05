@@ -9,8 +9,9 @@ use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
 use tls_check_model::{
-    Caa, ChainEntry, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, ErrorReport, Finding, Report,
-    Revocation, RevocationStatus, SctSource, Severity, Target, TlsaRecord,
+    Caa, ChainEntry, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, Enumeration, ErrorReport, Finding,
+    Preference, Renegotiation, Report, Revocation, RevocationStatus, Scan, SctSource, Severity, Support,
+    Target, TlsaRecord,
 };
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
@@ -37,11 +38,13 @@ const LABEL_WIDTH: usize = 12;
 /// is plain text. Sections without data are omitted (Connection and Findings are always shown). The
 /// Connection section has one `Connected` / `Failed` line per endpoint. The Certificate section lists the
 /// chain as sent (`#i`, unparseable certificates as a placeholder with their fingerprint) and ends with one
-/// `Trust` line per trust store and the leaf's `Revocation` status.
+/// `Trust` line per trust store and the leaf's `Revocation` status. In full mode, a Protocols section (one
+/// line per probed version) and one section per supported version (cipher suites, groups, DH size,
+/// signature schemes, renegotiation and compression, as far as probed) follow.
 ///
 /// With one endpoint, its sections are unnamed and the Findings section lists the report's findings followed
 /// by the endpoint's. With several (`--all-ips`), each checked endpoint gets its own `Handshake <peer>`,
-/// `Certificate <peer>` and `Findings <peer>` sections, and the final Findings section holds only the
+/// `Certificate <peer>` (`Protocols <peer>`, `TLSv1.2 <peer>`, …) and `Findings <peer>` sections, and the final Findings section holds only the
 /// report's own findings (DNS, failed addresses, differences between addresses, …).
 pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::Result<()> {
     let p = Painter { color };
@@ -62,13 +65,26 @@ pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::R
     }
 
     let single = report.endpoints.len() == 1;
-    for endpoint in report.endpoints.iter().filter_map(Endpoint::checked) {
-        let suffix = if single { String::new() } else { format!(" {}", endpoint.peer) };
-        endpoint_sections(&p, endpoint, &suffix, out)?;
-        if !single {
-            writeln!(out)?;
-            p.heading(out, &format!("Findings{suffix}"))?;
-            findings(&p, &endpoint.findings, out)?;
+    for endpoint in &report.endpoints {
+        let suffix = if single { String::new() } else { format!(" {}", endpoint.peer()) };
+        match endpoint {
+            Endpoint::Checked(endpoint) => {
+                endpoint_sections(&p, endpoint, &suffix, out)?;
+                if let Some(scan) = &endpoint.scan {
+                    scan_sections(&p, scan, &suffix, out)?;
+                }
+                if !single {
+                    writeln!(out)?;
+                    p.heading(out, &format!("Findings{suffix}"))?;
+                    findings(&p, &endpoint.findings, out)?;
+                }
+            }
+            // Full mode with a failed handshake: what the server accepts instead.
+            Endpoint::Failed(endpoint) => {
+                if let Some(scan) = &endpoint.scan {
+                    scan_sections(&p, scan, &suffix, out)?;
+                }
+            }
         }
     }
 
@@ -184,6 +200,93 @@ fn endpoint_sections(
         row(out, "DANE", dane_match(dane))?;
     }
     Ok(())
+}
+
+/// Full mode: the Protocols section (one row per probed version) and a section per supported version with
+/// its cipher suites (one per line), groups, DH size, signature schemes and renegotiation/compression,
+/// headings followed by `suffix`.
+fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out)?;
+    p.heading(out, &format!("Protocols{suffix}"))?;
+    for version in &scan.versions {
+        match &version.detail {
+            Some(detail) => row(out, &version.version, format_args!("{} ({detail})", version.support)),
+            None => row(out, &version.version, version.support),
+        }?;
+    }
+    for version in scan.versions.iter().filter(|v| v.support == Support::Supported) {
+        writeln!(out)?;
+        p.heading(out, &format!("{}{suffix}", version.version))?;
+        let mut rows = Vec::new();
+        if let Some(suites) = &version.cipher_suites {
+            rows.extend(labeled("Ciphers", enumeration_lines(suites, true)));
+        }
+        if let Some(groups) = &version.groups {
+            rows.extend(labeled("Groups", enumeration_lines(groups, false)));
+        }
+        if let Some(bits) = version.dh_bits {
+            rows.push(("DH", format!("{bits} bits")));
+        }
+        if let Some(schemes) = &version.signature_schemes {
+            rows.extend(labeled("Signatures", enumeration_lines(schemes, false)));
+        }
+        if let Some(renegotiation) = &version.renegotiation {
+            rows.extend(renegotiation_rows(renegotiation));
+        }
+        for (label, value) in rows {
+            row(out, label, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// `lines` with `label` on the first one only.
+fn labeled(label: &'static str, lines: Vec<String>) -> impl Iterator<Item = (&'static str, String)> {
+    lines.into_iter().enumerate().map(move |(i, line)| (if i == 0 { label } else { "" }, line))
+}
+
+/// The values (one per line, or comma-separated on one), `none` without any, then whose preference
+/// decides and why the list may be incomplete.
+fn enumeration_lines(enumeration: &Enumeration, one_per_line: bool) -> Vec<String> {
+    let names = enumeration.values.iter().map(ToString::to_string);
+    let mut lines: Vec<String> = if enumeration.values.is_empty() {
+        vec!["none".to_owned()]
+    } else if one_per_line {
+        names.collect()
+    } else {
+        vec![names.collect::<Vec<_>>().join(", ")]
+    };
+    if let Some(preference) = enumeration.preference {
+        lines.push(match preference {
+            Preference::Server => "(server preference)".to_owned(),
+            Preference::Client => "(client preference)".to_owned(),
+            Preference::Mixed => "(mixed preference)".to_owned(),
+        });
+    }
+    if let Some(reason) = &enumeration.incomplete {
+        lines.push(format!("(incomplete: {reason})"));
+    }
+    lines
+}
+
+/// `Secure reneg` (`yes`, `no (RFC 5746 not supported)`, `unknown (<detail>)`) and, if known,
+/// `Compression` (`none`, `DEFLATE`, `method <n>`).
+fn renegotiation_rows(renegotiation: &Renegotiation) -> Vec<(&'static str, String)> {
+    let status = match (renegotiation.secure, &renegotiation.detail) {
+        (Some(true), _) => "yes".to_owned(),
+        (Some(false), _) => "no (RFC 5746 not supported)".to_owned(),
+        (None, detail) => format!("unknown ({})", detail.as_deref().unwrap_or("-")),
+    };
+    let mut rows = vec![("Secure reneg", status)];
+    if let Some(method) = renegotiation.compression_method {
+        let compression = match method {
+            0 => "none".to_owned(),
+            1 => "DEFLATE".to_owned(),
+            other => format!("method {other}"),
+        };
+        rows.push(("Compression", compression));
+    }
+    rows
 }
 
 /// Rows of the DANE section: the name looked up, the DNSSEC status, one row per TLSA record (long data
@@ -397,9 +500,9 @@ mod tests {
     use time::OffsetDateTime;
     use tls_check_model::{
         AltName, CaaIssuer, CaaRecord, Certificate, ClientAuthRequest, CodePoint, CtLog, CtLogState,
-        DnssecStatus, ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate, FindingId, Fingerprints,
-        Handshake, PublicKey, RevocationSource, Sct, TlsaRecord, TrustResult, TrustStoreKind,
-        UnparseableCertificate, Validity,
+        DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate, FindingId,
+        Fingerprints, Handshake, Preference, PublicKey, Renegotiation, RevocationSource, Scan, Sct, Support,
+        TlsaRecord, TrustResult, TrustStoreKind, UnparseableCertificate, Validity, VersionScan,
     };
     use tls_check_net::DnsError;
 
@@ -480,6 +583,7 @@ mod tests {
             },
             ct: Ct::default(),
             dane: None,
+            scan: None,
             chain,
             findings,
         })
@@ -555,6 +659,137 @@ mod tests {
         report
     }
 
+    fn enumeration(values: Vec<CodePoint>, preference: Option<Preference>) -> Enumeration {
+        Enumeration { values, preference, incomplete: None }
+    }
+
+    /// Full mode: one endpoint with TLS 1.0, 1.2 and 1.3; `SSLv3` unknown, TLS 1.1 rejected.
+    fn scanned_report() -> Report {
+        let mut report = minimal_report();
+        let unprobed = |id: u16, support: Support, detail: &str| VersionScan {
+            version: CodePoint::version(id),
+            support,
+            detail: Some(detail.into()),
+            cipher_suites: None,
+            groups: None,
+            dh_bits: None,
+            signature_schemes: None,
+            renegotiation: None,
+        };
+        let tls10 = VersionScan {
+            version: CodePoint::version(0x0301),
+            support: Support::Supported,
+            detail: None,
+            cipher_suites: Some(enumeration(vec![CodePoint::cipher_suite(0x002f)], None)),
+            groups: None,
+            dh_bits: None,
+            signature_schemes: None,
+            renegotiation: None,
+        };
+        let tls12 = VersionScan {
+            version: CodePoint::version(0x0303),
+            support: Support::Supported,
+            detail: None,
+            cipher_suites: Some(Enumeration {
+                values: [0xc02f, 0xc030, 0x0060].map(CodePoint::cipher_suite).to_vec(),
+                preference: Some(Preference::Server),
+                incomplete: Some("no answer (timeout)".into()),
+            }),
+            groups: Some(enumeration(
+                [0x001d, 0x0017].map(CodePoint::group).to_vec(),
+                Some(Preference::Client),
+            )),
+            dh_bits: Some(2048),
+            signature_schemes: Some(enumeration(
+                [0x0804, 0x0401].map(CodePoint::signature_scheme).to_vec(),
+                Some(Preference::Mixed),
+            )),
+            renegotiation: Some(Renegotiation {
+                secure: Some(true),
+                compression_method: Some(0),
+                detail: None,
+            }),
+        };
+        let tls13 = VersionScan {
+            version: CodePoint::version(0x0304),
+            support: Support::Supported,
+            detail: None,
+            cipher_suites: Some(enumeration(vec![CodePoint::cipher_suite(0x1301)], None)),
+            groups: Some(enumeration(vec![CodePoint::group(0x11ec)], None)),
+            dh_bits: None,
+            signature_schemes: Some(enumeration(Vec::new(), None)),
+            renegotiation: None,
+        };
+        let scan = Scan {
+            versions: vec![
+                unprobed(0x0300, Support::Unknown, "connect: refused"),
+                tls10,
+                unprobed(0x0302, Support::NotSupported, "connection closed without an answer"),
+                tls12,
+                tls13,
+            ],
+        };
+        let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { unreachable!() };
+        endpoint.scan = Some(scan);
+        report
+    }
+
+    #[test]
+    fn human_scanned_report_lists_versions_and_enumerations() {
+        insta::assert_snapshot!(render(&scanned_report(), false));
+    }
+
+    #[test]
+    fn json_scanned_report() {
+        insta::assert_snapshot!(render_json(&scanned_report()));
+    }
+
+    #[test]
+    fn human_failed_handshake_shows_the_scan() {
+        let mut report = scanned_report();
+        let Endpoint::Checked(checked) = &report.endpoints[0] else { unreachable!() };
+        report.endpoints[0] = Endpoint::Failed(FailedEndpoint {
+            peer: checked.peer,
+            error: ErrorInfo { kind: ErrorKind::Handshake, message: "TLS handshake: alert".into() },
+            scan: checked.scan.clone(),
+        });
+        report.findings = vec![Finding::new(
+            FindingId::TlsHandshakeFailed,
+            Severity::Crit,
+            "192.0.2.1:8443: TLS handshake failed",
+        )];
+
+        let out = render(&report, false);
+
+        assert!(out.contains("  Failed       192.0.2.1:8443 (TLS handshake: alert)\n\nProtocols\n"), "{out}");
+        assert!(out.contains("\nTLSv1.2\n  Ciphers      TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256\n"), "{out}");
+        assert!(!out.contains("Handshake\n"), "{out}");
+    }
+
+    #[test]
+    fn renegotiation_rows_per_result() {
+        let rows = |secure, compression_method, detail: Option<&str>| {
+            renegotiation_rows(&Renegotiation {
+                secure,
+                compression_method,
+                detail: detail.map(str::to_owned),
+            })
+        };
+        let owned = |rows: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            rows.iter().map(|&(label, value)| (label, value.to_owned())).collect()
+        };
+        assert_eq!(
+            rows(Some(true), Some(0), None),
+            owned(&[("Secure reneg", "yes"), ("Compression", "none")])
+        );
+        assert_eq!(
+            rows(Some(false), Some(1), None),
+            owned(&[("Secure reneg", "no (RFC 5746 not supported)"), ("Compression", "DEFLATE")])
+        );
+        assert_eq!(rows(Some(true), Some(64), None)[1], ("Compression", "method 64".to_owned()));
+        assert_eq!(rows(None, None, Some("reset")), owned(&[("Secure reneg", "unknown (reset)")]));
+    }
+
     /// `--all-ips` with a failed address and two differing checked ones.
     fn all_ips_report() -> Report {
         let mut report = Report::new("example.com".parse().unwrap());
@@ -575,6 +810,7 @@ mod tests {
                     kind: ErrorKind::Connect,
                     message: "connect: [2001:db8::1]:443: timed out after 10s".into(),
                 },
+                scan: None,
             }),
             checked("192.0.2.1:443", handshake(), leaf(), vec![no_pq()]),
             checked("192.0.2.2:443", tls13, leaf(), Vec::new()),

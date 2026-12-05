@@ -62,11 +62,6 @@ where
         return Exit::Usage;
     }
 
-    if let Some(option) = args.unimplemented_option() {
-        let _ = writeln!(err, "error: {option} is not yet implemented");
-        return Exit::CheckFailed;
-    }
-
     let options = Options {
         timeout: args.timeout,
         expiry: ExpiryThresholds { warn_days: args.warn_days, crit_days: args.crit_days },
@@ -79,6 +74,7 @@ where
         ip: args.ip,
         family: args.family(),
         all_ips: args.all_ips,
+        full: args.full,
         max_connections: args.max_connections,
         alpn: args.alpn_protocols(),
         client_cert: args.client_cert_files(),
@@ -161,14 +157,6 @@ mod tests {
         let (exit, _, err) = run_capture(&["--warn-days", "1", "x"]);
         assert_eq!(exit, Exit::Usage);
         assert_eq!(err.trim(), "error: --warn-days (1) must be greater than --crit-days (3)");
-    }
-
-    #[test]
-    fn unimplemented_options_exit_3() {
-        let (exit, out, err) = run_capture(&["--full", "example.com"]);
-        assert_eq!(exit, Exit::CheckFailed);
-        assert_eq!(out, "");
-        assert_eq!(err.trim(), "error: --full is not yet implemented");
     }
 
     fn check_capture(
@@ -369,6 +357,17 @@ mod tests {
     }
 
     #[test]
+    fn passes_full_to_the_check() {
+        for (args, expected) in [(&["example.com"][..], false), (&["--full", "example.com"], true)] {
+            let (exit, _, err) = check_capture(args, |_, options| {
+                assert_eq!(options.full, expected);
+                Ok(report_with(&[]))
+            });
+            assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "{args:?}");
+        }
+    }
+
+    #[test]
     fn family_filter_against_an_ip_literal_of_the_other_family_exits_4() {
         let (exit, _, err) = check_capture(&["-6", "192.0.2.1"], |_, _| panic!("must not run"));
         assert_eq!(exit, Exit::Usage);
@@ -447,15 +446,13 @@ mod tests {
         let (exit, out, _) = run_capture(&["--json", "foo:bar"]);
         assert_eq!(exit, Exit::Usage);
         assert_eq!(out, "");
-        let (exit, out, _) = run_capture(&["--json", "--full", "x"]);
-        assert_eq!(exit, Exit::CheckFailed);
+        let (exit, out, _) = run_capture(&["--json", "--quick", "--full", "x"]);
+        assert_eq!(exit, Exit::Usage);
         assert_eq!(out, "");
     }
 
     #[test]
     fn usage_errors_do_not_run_the_check() {
-        let (exit, _, _) = check_capture(&["--full", "x"], |_, _| panic!("must not run"));
-        assert_eq!(exit, Exit::CheckFailed);
         let (exit, _, _) = check_capture(&["--warn-days", "1", "x"], |_, _| panic!("must not run"));
         assert_eq!(exit, Exit::Usage);
     }

@@ -209,6 +209,7 @@ mod tests {
             revocation: Revocation::default(),
             ct: Ct::default(),
             dane: None,
+            scan: None,
             findings: Vec::new(),
         })
     }
@@ -225,6 +226,7 @@ mod tests {
             report.endpoints.push(Endpoint::Failed(FailedEndpoint {
                 peer: format!("198.51.100.{}:443", i + 1).parse().unwrap(),
                 error: ErrorInfo { kind: ErrorKind::Connect, message: "refused".into() },
+                scan: None,
             }));
             chains.push(None);
         }

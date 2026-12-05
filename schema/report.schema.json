@@ -351,6 +351,17 @@
           "$ref": "#/$defs/Revocation",
           "description": "Revocation status of the leaf certificate."
         },
+        "scan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Full mode only: protocol versions, cipher suites, groups, signature schemes and renegotiation as\nenumerated by the raw prober; `None` otherwise."
+        },
         "trust": {
           "description": "One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).\nValidated with the certificates in `aia_fetched` appended if that is not empty.",
           "items": {
@@ -602,6 +613,40 @@
         }
       ]
     },
+    "Enumeration": {
+      "description": "Values a server accepts (cipher suites, groups, signature schemes), found by offering them one by one.",
+      "properties": {
+        "incomplete": {
+          "description": "Why the enumeration stopped early (connection failure, timeout, unexpected answer): `values` may then\nbe incomplete; `None` if complete.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Preference"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whose order decides; `None` with fewer than two values or an incomplete enumeration."
+        },
+        "values": {
+          "description": "In the server's preference order with `preference` `server`, otherwise in the order found.",
+          "items": {
+            "$ref": "#/$defs/CodePoint"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "values"
+      ],
+      "type": "object"
+    },
     "ErrorInfo": {
       "description": "Why the check failed.",
       "properties": {
@@ -660,7 +705,7 @@
       ]
     },
     "FailedEndpoint": {
-      "description": "An address that could not be checked: with `--all-ips` (reported as an `ip.failed` finding too), or a\nserver not offering STARTTLS (reported as a `starttls.not_offered` finding too, also without `--all-ips`).",
+      "description": "An address that could not be checked: with `--all-ips` (reported as an `ip.failed` finding too), a\nserver not offering STARTTLS (reported as a `starttls.not_offered` finding too, also without `--all-ips`),\nor, in full mode, a failed handshake (reported as a `tls.handshake_failed` finding too).",
       "properties": {
         "error": {
           "$ref": "#/$defs/ErrorInfo"
@@ -668,6 +713,17 @@
         "peer": {
           "description": "Address and port tried.",
           "type": "string"
+        },
+        "scan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Full mode, failed handshake: what the raw prober found the server to accept (e.g. only legacy\nversions or cipher suites); `None` otherwise."
         }
       },
       "required": [
@@ -760,6 +816,10 @@
         {
           "const": "tls.bad_signature",
           "description": "`CRIT`: the server's handshake signature does not verify against the leaf certificate's key."
+        },
+        {
+          "const": "tls.handshake_failed",
+          "description": "`CRIT`: full mode: the TLS handshake with a current TLS library (rustls: TLS 1.2 and 1.3, modern\n cipher suites) failed, so current clients cannot connect; the address is reported as failed, with the\n raw prober's scan of what the server does accept. Outside full mode this aborts the check (exit code 3)."
         },
         {
           "const": "cert.unparseable",
@@ -920,6 +980,10 @@
         {
           "const": "dane.lookup_failed",
           "description": "`INFO`: the TLSA records could not be looked up (DNS failure or timeout) (online only)."
+        },
+        {
+          "const": "scan.incomplete",
+          "description": "`INFO`: full mode: a protocol version could not be probed or an enumeration (cipher suites, groups,\n signature schemes, renegotiation) stopped early (connection failure, timeout, unexpected answer), so\n the scan results of this endpoint may be incomplete; the absence of a weak setting is not proven."
         }
       ],
       "type": "string"
@@ -1064,6 +1128,26 @@
         }
       ]
     },
+    "Preference": {
+      "description": "Whose preference order decides what is negotiated.",
+      "oneOf": [
+        {
+          "const": "server",
+          "description": "The server's: it chose the same value whatever the client's order.",
+          "type": "string"
+        },
+        {
+          "const": "client",
+          "description": "The client's: it chose the client's first value.",
+          "type": "string"
+        },
+        {
+          "const": "mixed",
+          "description": "Neither consistently (e.g. groups of equally preferred values, ordered by the client within a group).",
+          "type": "string"
+        }
+      ]
+    },
     "PublicKey": {
       "description": "Subject public key.",
       "properties": {
@@ -1091,6 +1175,36 @@
       "required": [
         "algorithm"
       ],
+      "type": "object"
+    },
+    "Renegotiation": {
+      "description": "Secure renegotiation (RFC 5746) and TLS compression, from the `ServerHello` to a hello offering both.",
+      "properties": {
+        "compression_method": {
+          "description": "The compression method selected while `DEFLATE` (1) and `null` (0) were offered; anything but 0 is\ncompression (CRIME); `None` if unknown.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "detail": {
+          "description": "Why the probe failed; `None` if it succeeded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secure": {
+          "description": "Whether the server supports secure renegotiation (`false`: renegotiation, if allowed at all, is\ninsecure); `None` if unknown (see `detail`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "Revocation": {
@@ -1205,6 +1319,22 @@
         }
       ]
     },
+    "Scan": {
+      "description": "Full mode (`--full`): what the raw prober found out about one endpoint, beyond the one handshake.",
+      "properties": {
+        "versions": {
+          "description": "Every probed protocol version (`SSLv3` … TLS 1.3), oldest first.",
+          "items": {
+            "$ref": "#/$defs/VersionScan"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "versions"
+      ],
+      "type": "object"
+    },
     "Sct": {
       "description": "A signed certificate timestamp: a log's promise to publish the certificate.",
       "properties": {
@@ -1267,6 +1397,23 @@
         "crit"
       ],
       "type": "string"
+    },
+    "Support": {
+      "description": "Whether the server accepts a protocol version.",
+      "oneOf": [
+        {
+          "enum": [
+            "supported",
+            "not_supported"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "The probe failed (e.g. no connection): nothing is known.",
+          "type": "string"
+        }
+      ]
     },
     "Target": {
       "description": "What to connect to: host and port.",
@@ -1406,6 +1553,81 @@
       "required": [
         "not_before",
         "not_after"
+      ],
+      "type": "object"
+    },
+    "VersionScan": {
+      "description": "One protocol version in full mode: whether the server accepts it and, if so, what it offers with it.\n\nThe enumerations are `None` where not probed: only for supported versions; groups for TLS 1.3 and the\nhighest supported of TLS 1.0–1.2 (curves and DH parameters rarely differ between those), signature\nschemes for TLS 1.2 and 1.3, renegotiation and compression for the highest supported of TLS 1.0–1.2 and\nfor `SSLv3`.",
+      "properties": {
+        "cipher_suites": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Enumeration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The accepted cipher suites."
+        },
+        "detail": {
+          "description": "How the server turned the version down (not supported), or why it could not be probed (unknown);\n`None` if supported.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dh_bits": {
+          "description": "Size in bits of the DH prime used with DHE suites (probed with `groups`, before TLS 1.3); `None` if\nno DHE suite is accepted or not probed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "groups": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Enumeration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The accepted key exchange groups: TLS 1.3 groups (elliptic curves, `ffdhe*`, ML-KEM and hybrids), or\nthe ECDHE curves before TLS 1.3."
+        },
+        "renegotiation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Renegotiation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signature_schemes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Enumeration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The signature schemes the server signs the handshake with."
+        },
+        "support": {
+          "$ref": "#/$defs/Support"
+        },
+        "version": {
+          "$ref": "#/$defs/CodePoint"
+        }
+      },
+      "required": [
+        "version",
+        "support"
       ],
       "type": "object"
     }

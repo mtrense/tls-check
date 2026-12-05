@@ -326,6 +326,7 @@ mod tests {
                 revocation: Revocation::default(),
                 ct: Ct::default(),
                 dane: None,
+                scan: None,
                 findings: Vec::new(),
             }));
         }

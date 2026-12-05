@@ -104,6 +104,7 @@ mod tests {
             revocation: tls_check_model::Revocation::default(),
             ct: tls_check_model::Ct::default(),
             dane: None,
+            scan: None,
             findings: Vec::new(),
         })
     }
@@ -112,6 +113,7 @@ mod tests {
         Endpoint::Failed(FailedEndpoint {
             peer: peer.parse().unwrap(),
             error: ErrorInfo { kind: ErrorKind::Connect, message: "refused".into() },
+            scan: None,
         })
     }
 

@@ -567,17 +567,124 @@ pub struct CheckedEndpoint {
     /// Whether the chain matches the target's TLSA records (DANE); `None` if not evaluated (no usable TLSA
     /// records, DNSSEC bogus, not looked up).
     pub dane: Option<DaneMatch>,
+    /// Full mode only: protocol versions, cipher suites, groups, signature schemes and renegotiation as
+    /// enumerated by the raw prober; `None` otherwise.
+    pub scan: Option<Scan>,
     /// Findings about this endpoint's handshake and certificate chain.
     pub findings: Vec<Finding>,
 }
 
-/// An address that could not be checked: with `--all-ips` (reported as an `ip.failed` finding too), or a
-/// server not offering STARTTLS (reported as a `starttls.not_offered` finding too, also without `--all-ips`).
+/// Full mode (`--full`): what the raw prober found out about one endpoint, beyond the one handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Scan {
+    /// Every probed protocol version (`SSLv3` … TLS 1.3), oldest first.
+    pub versions: Vec<VersionScan>,
+}
+
+/// One protocol version in full mode: whether the server accepts it and, if so, what it offers with it.
+///
+/// The enumerations are `None` where not probed: only for supported versions; groups for TLS 1.3 and the
+/// highest supported of TLS 1.0–1.2 (curves and DH parameters rarely differ between those), signature
+/// schemes for TLS 1.2 and 1.3, renegotiation and compression for the highest supported of TLS 1.0–1.2 and
+/// for `SSLv3`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VersionScan {
+    pub version: CodePoint,
+    pub support: Support,
+    /// How the server turned the version down (not supported), or why it could not be probed (unknown);
+    /// `None` if supported.
+    pub detail: Option<String>,
+    /// The accepted cipher suites.
+    pub cipher_suites: Option<Enumeration>,
+    /// The accepted key exchange groups: TLS 1.3 groups (elliptic curves, `ffdhe*`, ML-KEM and hybrids), or
+    /// the ECDHE curves before TLS 1.3.
+    pub groups: Option<Enumeration>,
+    /// Size in bits of the DH prime used with DHE suites (probed with `groups`, before TLS 1.3); `None` if
+    /// no DHE suite is accepted or not probed.
+    pub dh_bits: Option<u32>,
+    /// The signature schemes the server signs the handshake with.
+    pub signature_schemes: Option<Enumeration>,
+    pub renegotiation: Option<Renegotiation>,
+}
+
+/// Whether the server accepts a protocol version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Support {
+    Supported,
+    NotSupported,
+    /// The probe failed (e.g. no connection): nothing is known.
+    Unknown,
+}
+
+impl fmt::Display for Support {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Support::Supported => "supported",
+            Support::NotSupported => "not supported",
+            Support::Unknown => "unknown",
+        })
+    }
+}
+
+/// Values a server accepts (cipher suites, groups, signature schemes), found by offering them one by one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Enumeration {
+    /// In the server's preference order with `preference` `server`, otherwise in the order found.
+    pub values: Vec<CodePoint>,
+    /// Whose order decides; `None` with fewer than two values or an incomplete enumeration.
+    pub preference: Option<Preference>,
+    /// Why the enumeration stopped early (connection failure, timeout, unexpected answer): `values` may then
+    /// be incomplete; `None` if complete.
+    pub incomplete: Option<String>,
+}
+
+/// Whose preference order decides what is negotiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Preference {
+    /// The server's: it chose the same value whatever the client's order.
+    Server,
+    /// The client's: it chose the client's first value.
+    Client,
+    /// Neither consistently (e.g. groups of equally preferred values, ordered by the client within a group).
+    Mixed,
+}
+
+impl fmt::Display for Preference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Preference::Server => "server",
+            Preference::Client => "client",
+            Preference::Mixed => "mixed",
+        })
+    }
+}
+
+/// Secure renegotiation (RFC 5746) and TLS compression, from the `ServerHello` to a hello offering both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Renegotiation {
+    /// Whether the server supports secure renegotiation (`false`: renegotiation, if allowed at all, is
+    /// insecure); `None` if unknown (see `detail`).
+    pub secure: Option<bool>,
+    /// The compression method selected while `DEFLATE` (1) and `null` (0) were offered; anything but 0 is
+    /// compression (CRIME); `None` if unknown.
+    pub compression_method: Option<u8>,
+    /// Why the probe failed; `None` if it succeeded.
+    pub detail: Option<String>,
+}
+
+/// An address that could not be checked: with `--all-ips` (reported as an `ip.failed` finding too), a
+/// server not offering STARTTLS (reported as a `starttls.not_offered` finding too, also without `--all-ips`),
+/// or, in full mode, a failed handshake (reported as a `tls.handshake_failed` finding too).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FailedEndpoint {
     /// Address and port tried.
     pub peer: SocketAddr,
     pub error: ErrorInfo,
+    /// Full mode, failed handshake: what the raw prober found the server to accept (e.g. only legacy
+    /// versions or cipher suites); `None` otherwise.
+    pub scan: Option<Scan>,
 }
 
 /// Complete result of a check run (the `--json` output).
@@ -1109,6 +1216,77 @@ mod tests {
     }
 
     #[test]
+    fn scan_json_and_display() {
+        let scan = Scan {
+            versions: vec![
+                VersionScan {
+                    version: CodePoint::version(0x0300),
+                    support: Support::NotSupported,
+                    detail: Some("connection closed without an answer".into()),
+                    cipher_suites: None,
+                    groups: None,
+                    dh_bits: None,
+                    signature_schemes: None,
+                    renegotiation: None,
+                },
+                VersionScan {
+                    version: CodePoint::version(0x0303),
+                    support: Support::Supported,
+                    detail: None,
+                    cipher_suites: Some(Enumeration {
+                        values: vec![CodePoint::cipher_suite(0xc02f), CodePoint::cipher_suite(0x0060)],
+                        preference: Some(Preference::Server),
+                        incomplete: None,
+                    }),
+                    groups: Some(Enumeration {
+                        values: vec![CodePoint::group(0x001d)],
+                        preference: None,
+                        incomplete: Some("timeout".into()),
+                    }),
+                    dh_bits: Some(2048),
+                    signature_schemes: None,
+                    renegotiation: Some(Renegotiation {
+                        secure: Some(true),
+                        compression_method: Some(0),
+                        detail: None,
+                    }),
+                },
+            ],
+        };
+        let json = serde_json::to_value(&scan).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"versions": [
+                {"version": {"id": 0x0300, "name": "SSLv3"}, "support": "not_supported",
+                 "detail": "connection closed without an answer", "cipher_suites": null, "groups": null,
+                 "dh_bits": null, "signature_schemes": null, "renegotiation": null},
+                {"version": {"id": 0x0303, "name": "TLSv1.2"}, "support": "supported", "detail": null,
+                 "cipher_suites": {"values": [
+                     {"id": 0xc02f, "name": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+                     {"id": 0x0060, "name": "0x0060"}], "preference": "server", "incomplete": null},
+                 "groups": {"values": [{"id": 0x001d, "name": "x25519"}], "preference": null,
+                            "incomplete": "timeout"},
+                 "dh_bits": 2048, "signature_schemes": null,
+                 "renegotiation": {"secure": true, "compression_method": 0, "detail": null}}
+            ]})
+        );
+        assert_eq!(serde_json::from_value::<Scan>(json).unwrap(), scan);
+        for (preference, name) in
+            [(Preference::Server, "server"), (Preference::Client, "client"), (Preference::Mixed, "mixed")]
+        {
+            assert_eq!(preference.to_string(), name);
+        }
+        for (support, name) in [
+            (Support::Supported, "supported"),
+            (Support::NotSupported, "not supported"),
+            (Support::Unknown, "unknown"),
+        ] {
+            assert_eq!(support.to_string(), name);
+        }
+        assert_eq!(serde_json::to_value(Support::Unknown).unwrap(), "unknown");
+    }
+
+    #[test]
     fn dane_json_and_display() {
         let record = TlsaRecord { usage: 3, selector: 1, matching_type: 1, data: "ab01".into() };
         assert_eq!(record.to_string(), "3 1 1 ab01");
@@ -1263,6 +1441,7 @@ mod tests {
             revocation: Revocation::default(),
             ct: Ct::default(),
             dane: None,
+            scan: None,
             findings: severities.iter().map(|&s| Finding::new(FindingId::CertExpired, s, "title")).collect(),
         }
     }
@@ -1271,6 +1450,7 @@ mod tests {
         FailedEndpoint {
             peer: peer.parse().unwrap(),
             error: ErrorInfo { kind: ErrorKind::Connect, message: "connect: refused".into() },
+            scan: None,
         }
     }
 
@@ -1314,7 +1494,8 @@ mod tests {
             serde_json::json!({
                 "status": "failed",
                 "peer": "[2001:db8::1]:443",
-                "error": {"kind": "connect", "message": "connect: refused"}
+                "error": {"kind": "connect", "message": "connect: refused"},
+                "scan": null
             })
         );
     }

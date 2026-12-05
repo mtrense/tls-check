@@ -210,12 +210,6 @@ impl Args {
     pub fn policy(&self) -> Policy {
         if self.offline { Policy::Offline } else { Policy::Online }
     }
-
-    /// The first given option that is accepted by the parser but not implemented yet.
-    pub fn unimplemented_option(&self) -> Option<&'static str> {
-        let given = [(self.full, "--full")];
-        given.into_iter().find_map(|(set, name)| set.then_some(name))
-    }
 }
 
 #[cfg(test)]
@@ -465,31 +459,6 @@ mod tests {
             (&["--offline", "x"], Policy::Offline),
         ] {
             assert_eq!(parse(args).unwrap().policy(), policy, "{args:?}");
-        }
-    }
-
-    #[test]
-    fn unimplemented_options() {
-        for args in [
-            &["x"][..],
-            &["--quick", "--online", "--timeout", "1s", "--warn-days", "30", "--no-color", "x"],
-            &["--offline", "x"],
-            &["--json", "x"],
-            &["--sni", "a", "x"],
-            &["--no-sni", "x"],
-            &["--ip", "192.0.2.1", "x"],
-            &["-4", "x"],
-            &["-6", "x"],
-            &["--all-ips", "x"],
-            &["--alpn", "h2", "x"],
-            &["--client-cert", "c", "--client-key", "k", "x"],
-            &["--starttls", "smtp", "--starttls-ehlo", "client.example", "x"],
-            &["--no-starttls", "x"],
-        ] {
-            assert_eq!(parse(args).unwrap().unimplemented_option(), None, "{args:?}");
-        }
-        for (args, name) in [(&["--full", "x"][..], "--full"), (&["--json", "--full", "x"], "--full")] {
-            assert_eq!(parse(args).unwrap().unimplemented_option(), Some(name), "{args:?}");
         }
     }
 }

@@ -167,6 +167,7 @@ expression: render_json(&full_report())
           "data": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
         }
       },
+      "scan": null,
       "findings": [
         {
           "id": "kx.no_pq",

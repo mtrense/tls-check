@@ -3,7 +3,7 @@
 use std::process::{Command, Output};
 
 use tls_check_testkit as testkit;
-use tls_check_testkit::{NamedGroup, TLS13};
+use tls_check_testkit::{NamedGroup, TLS12, TLS13};
 
 fn tls_check(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tls-check")).args(args).output().expect("run tls-check binary")
@@ -36,10 +36,30 @@ fn unreachable_target_exits_3() {
 }
 
 #[test]
-fn unimplemented_option_exits_3() {
-    let out = tls_check(&["--full", "example.com"]);
-    assert_eq!(out.status.code(), Some(3));
-    assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "error: --full is not yet implemented");
+fn full_mode_lists_versions_and_cipher_suites() {
+    let identity = testkit::with_intermediate(&["127.0.0.1"]);
+    let ca_file = testkit::temp_file("full.pem", testkit::pem(identity.root.as_ref().unwrap()).as_bytes());
+    let port = testkit::serve_loopback_many(testkit::server_config(identity, &[&TLS12, &TLS13]));
+
+    let out = tls_check(&[
+        "--full",
+        "--offline",
+        "--no-color",
+        "--ca-file",
+        ca_file.to_str().expect("UTF-8 temp path"),
+        &format!("127.0.0.1:{port}"),
+    ]);
+
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    for line in [
+        "Protocols\n  SSLv3        not supported",
+        "\n  TLSv1.2      supported\n  TLSv1.3      supported\n",
+        "\nTLSv1.3\n  Ciphers      TLS_",
+        "\n  Secure reneg yes\n  Compression  none\n",
+    ] {
+        assert!(text.contains(line), "{line:?} missing:\n{text}");
+    }
 }
 
 /// Runs a quick check of a loopback server serving `config`, trusting `root` via `--ca-file`.

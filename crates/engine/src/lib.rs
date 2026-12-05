@@ -11,6 +11,7 @@ mod dane;
 mod limit;
 mod lookups;
 mod revocation;
+mod scan;
 mod signature;
 
 use std::fmt;
@@ -21,7 +22,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use futures_util::future::join_all;
+use futures_util::future::{OptionFuture, join_all};
 use rustls::pki_types::CertificateDer;
 use time::OffsetDateTime;
 use tls_check_cert as cert;
@@ -29,7 +30,7 @@ use tls_check_cert::TrustStores;
 pub use tls_check_cert::{ExpiryThresholds, TrustStoreError};
 use tls_check_model::{
     CheckedEndpoint, ClientAuthRequest, CodePoint, Endpoint, ErrorInfo, ErrorKind, FailedEndpoint, Finding,
-    FindingId, Handshake, Host, Report, Severity, StartTls, Target,
+    FindingId, Handshake, Host, Report, Scan, Severity, StartTls, Target,
 };
 use tls_check_net::{
     self as net, ClientIdentity, ConnectError, Connected, DnsError, HandshakeError, Lookup, Negotiated,
@@ -37,7 +38,7 @@ use tls_check_net::{
 };
 pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family, Policy};
 use tls_check_online::{AiaClient, CrlClient, LogList, LogListClient, OcspClient};
-use tls_check_probe::{ExtensionScts, ProbeOptions};
+use tls_check_probe::ProbeOptions;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -62,6 +63,9 @@ pub struct Options {
     pub family: Option<Family>,
     /// `--all-ips`: check every address (concurrently) instead of the first reachable one.
     pub all_ips: bool,
+    /// `--full`: enumerate protocol versions, cipher suites, groups, signature schemes and renegotiation
+    /// support per checked endpoint with the raw prober (see [`CheckedEndpoint::scan`]).
+    pub full: bool,
     /// `--max-connections`: connections open to the target at the same time, across all addresses and
     /// probes (see [`DEFAULT_MAX_CONNECTIONS`]). Waiting for a free one does not count against `timeout`.
     pub max_connections: NonZeroUsize,
@@ -354,10 +358,7 @@ async fn check_endpoints<C: Connector, L: Lookup>(
                     chains.push(None);
                     let peer = SocketAddr::new(ip, target.port);
                     report.findings.push(failed_finding(peer, &error));
-                    Endpoint::Failed(FailedEndpoint {
-                        peer,
-                        error: ErrorInfo { kind: error.kind(), message: error.to_string() },
-                    })
+                    failed_endpoint(peer, &error, None)
                 }
             });
         }
@@ -437,27 +438,26 @@ impl<C: Connector> EndpointCheck<'_, C> {
                     Err(StartTlsError::NotOffered(reply)) => {
                         connection_findings.push(not_offered_finding(peer, protocol, &reply));
                         let error = CheckError::StartTls(StartTlsError::NotOffered(reply));
-                        let endpoint = Endpoint::Failed(FailedEndpoint {
-                            peer,
-                            error: ErrorInfo { kind: error.kind(), message: error.to_string() },
-                        });
-                        return Ok((endpoint, connection_findings, None));
+                        return Ok((failed_endpoint(peer, &error, None), connection_findings, None));
                     }
                     Err(e) => return Err(e.into()),
                 }
             }
             None => connected.stream,
         };
-        // The default ALPN offer is for HTTPS; a STARTTLS protocol is not HTTP whatever the port.
-        let default_alpn = if starttls.is_some() { Vec::new() } else { default_alpn(target.port) };
-        let handshake_options = net::HandshakeOptions {
-            server_name: server_name.clone(),
-            send_sni: options.sni != Sni::None,
-            alpn: options.alpn.clone().unwrap_or(default_alpn).into_iter().map(String::into_bytes).collect(),
-            client_identity: self.client.cloned(),
-            timeout: options.timeout,
+        let handshake_options = self.handshake_options(&server_name, starttls);
+        let handshaken = match net::handshake(stream, &handshake_options).await {
+            Ok(handshaken) => handshaken,
+            // Full mode: legacy-only servers are what the raw prober is for.
+            Err(error) if options.full => {
+                let sni = handshake_options.sni().map(str::to_owned);
+                let (endpoint, findings) =
+                    self.scan_failed(peer, starttls, &server_name, sni, error.into()).await;
+                connection_findings.extend(findings);
+                return Ok((endpoint, connection_findings, None));
+            }
+            Err(error) => return Err(error.into()),
         };
-        let handshaken = net::handshake(stream, &handshake_options).await?;
         // The connection is not used any further: closing it now frees its `--max-connections` permit for the
         // raw SCT handshake below.
         drop(handshaken.stream);
@@ -472,11 +472,18 @@ impl<C: Connector> EndpointCheck<'_, C> {
         let lookups = online_lookups(options);
         let lookups = lookups.as_ref().map_err(String::as_str);
         let trust = cert::check_trust(&handshaken.chain, &self.stores.stores, now);
-        // rustls does not request SCTs in the TLS extension: a raw handshake does, meanwhile.
-        let (extension_scts, (trust, fetched)) = tokio::join!(
-            self.extension_scts(peer, starttls, &server_name, handshaken.sni.clone()),
+        let probes = scan::Probes {
+            connector: self.probe_connector(peer, starttls, &server_name),
+            options: ProbeOptions { sni: handshaken.sni.clone(), timeout: options.timeout },
+        };
+        // rustls does not request SCTs in the TLS extension: a raw handshake does, meanwhile; so do the full
+        // scan's raw probes.
+        let (extension_scts, (trust, fetched), scanned) = tokio::join!(
+            tls_check_probe::fetch_extension_scts(&probes.connector, &probes.options),
             aia::complete(&handshaken.chain, trust, &self.stores.stores, lookups, now),
+            OptionFuture::from(options.full.then(|| scan::scan(&probes))),
         );
+        let (scan, scan_finding) = scanned.unzip();
         cert::relax_self_signed(&mut structure_findings, &trust);
         // Revocation responses are verified with the leaf's issuer, which may have been fetched.
         let completed: Vec<_> =
@@ -497,6 +504,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
         findings.extend(trust.findings);
         findings.extend(revocation_findings);
         findings.extend(ct_findings);
+        findings.extend(scan_finding.flatten());
         let endpoint = CheckedEndpoint {
             peer,
             connect_time,
@@ -510,6 +518,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
             revocation,
             ct,
             dane: None,
+            scan,
             findings,
         };
         Ok((Endpoint::Checked(endpoint), connection_findings, Some(handshaken.chain)))
@@ -530,17 +539,50 @@ fn online_lookups(options: &Options) -> Result<lookups::Online, String> {
 }
 
 impl<C: Connector> EndpointCheck<'_, C> {
-    /// Requests the SCTs of the TLS extension in a separate raw handshake with `peer` (after the same
-    /// STARTTLS dialog), sending `sni` like the real handshake did.
-    async fn extension_scts(
+    /// The settings of the real handshake with `server_name`.
+    fn handshake_options(&self, server_name: &Host, starttls: Option<StartTls>) -> net::HandshakeOptions {
+        let options = self.options;
+        // The default ALPN offer is for HTTPS; a STARTTLS protocol is not HTTP whatever the port.
+        let default_alpn = if starttls.is_some() { Vec::new() } else { default_alpn(self.target.port) };
+        net::HandshakeOptions {
+            server_name: server_name.clone(),
+            send_sni: options.sni != Sni::None,
+            alpn: options.alpn.clone().unwrap_or(default_alpn).into_iter().map(String::into_bytes).collect(),
+            client_identity: self.client.cloned(),
+            timeout: options.timeout,
+        }
+    }
+
+    /// Full mode, handshake with `peer` failed with `error`: the failed endpoint with the raw prober's scan,
+    /// and the findings `tls.handshake_failed` and, if so, `scan.incomplete` (both report-level, as failed
+    /// endpoints have no findings of their own).
+    async fn scan_failed(
         &self,
         peer: SocketAddr,
         starttls: Option<StartTls>,
         server_name: &Host,
         sni: Option<String>,
-    ) -> Result<ExtensionScts, String> {
+        error: CheckError,
+    ) -> (Endpoint, Vec<Finding>) {
+        let probes = scan::Probes {
+            connector: self.probe_connector(peer, starttls, server_name),
+            options: ProbeOptions { sni, timeout: self.options.timeout },
+        };
+        let (scan, scan_finding) = scan::scan(&probes).await;
+        let findings = std::iter::once(handshake_failed_finding(peer, &error)).chain(scan_finding).collect();
+        (failed_endpoint(peer, &error, Some(scan)), findings)
+    }
+
+    /// Opens raw probe connections to `peer` (through the run's connection limit), after the same STARTTLS
+    /// dialog as the real handshake.
+    fn probe_connector<'s>(
+        &'s self,
+        peer: SocketAddr,
+        starttls: Option<StartTls>,
+        server_name: &'s Host,
+    ) -> impl tls_check_probe::Connect + Sync + 's {
         let options = self.options;
-        let connect = || async move {
+        move || async move {
             let connected = self
                 .connector
                 .connect(&[peer.ip()], peer.port(), options.timeout)
@@ -554,9 +596,25 @@ impl<C: Connector> EndpointCheck<'_, C> {
                 .map_err(io::Error::other),
                 None => Ok(connected.stream),
             }
-        };
-        tls_check_probe::fetch_extension_scts(&connect, &ProbeOptions { sni, timeout: options.timeout }).await
+        }
     }
+}
+
+/// `peer` failed with `error`; `scan` in full mode after a failed handshake.
+fn failed_endpoint(peer: SocketAddr, error: &CheckError, scan: Option<Scan>) -> Endpoint {
+    Endpoint::Failed(FailedEndpoint {
+        peer,
+        error: ErrorInfo { kind: error.kind(), message: error.to_string() },
+        scan,
+    })
+}
+
+/// `tls.handshake_failed` (`CRIT`, full mode): the handshake with `peer` failed with `error`.
+fn handshake_failed_finding(peer: SocketAddr, error: &CheckError) -> Finding {
+    Finding::new(FindingId::TlsHandshakeFailed, Severity::Crit, format!("{peer}: TLS handshake failed"))
+        .with_detail(format!(
+            "{error}; current clients cannot connect, see the full scan for what the server accepts"
+        ))
 }
 
 /// `starttls.not_offered` (`CRIT`): `peer` answered the `protocol` upgrade with `reply`.
@@ -615,7 +673,8 @@ mod tests {
     use rustls::version::{TLS12, TLS13};
     use tls_check_cert::TrustStore;
     use tls_check_model::{
-        AltName, Certificate, ChainEntry, Finding, FindingId, Severity, TrustResult, TrustStoreKind,
+        AltName, Certificate, ChainEntry, Finding, FindingId, Renegotiation, Severity, Support, TrustResult,
+        TrustStoreKind,
     };
     use tls_check_net::{AttemptError, FailedAttempt, LookupError};
     use tls_check_testkit as testkit;
@@ -634,6 +693,7 @@ mod tests {
             ip: None,
             family: None,
             all_ips: false,
+            full: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             alpn: None,
             client_cert: None,
@@ -2256,6 +2316,31 @@ mod tests {
         assert!(err.to_string().starts_with("TLS handshake:"), "{err}");
     }
 
+    #[tokio::test]
+    async fn full_mode_scans_an_endpoint_whose_handshake_fails() {
+        let client = testkit::serve_bytes(b"220 smtp.example.com ESMTP\r\n");
+        // The probe connections fail: every version is unknown.
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        let options = Options { full: true, ..options() };
+        let target = "example.com".parse().unwrap();
+
+        let report =
+            quick_with(|| Ok(dns_v4("192.0.2.1")), &connector, &target, &options, &no_stores(), now(), None)
+                .await
+                .unwrap();
+
+        let [Endpoint::Failed(failed)] = &report.endpoints[..] else { panic!("{:?}", report.endpoints) };
+        assert_eq!(failed.error.kind, ErrorKind::Handshake);
+        let scan = failed.scan.as_ref().unwrap();
+        assert_eq!(scan.versions.len(), 5);
+        assert!(scan.versions.iter().all(|v| v.support == Support::Unknown), "{scan:?}");
+        assert_eq!(ids(&report), ["tls.handshake_failed", "scan.incomplete"]);
+        let finding = &report.findings[0];
+        assert_eq!(finding.severity, Severity::Crit);
+        assert_eq!(finding.title, "192.0.2.1:443: TLS handshake failed");
+        assert!(finding.detail.as_deref().unwrap().starts_with("TLS handshake: "), "{finding:?}");
+    }
+
     #[test]
     fn runtime_error_message() {
         let err = CheckError::Runtime(io::Error::other("boom"));
@@ -2278,6 +2363,77 @@ mod tests {
         assert_eq!(findings(&report), []);
         assert_eq!(endpoint(&report).trust.len(), 1);
         assert_eq!(endpoint(&report).trust[0].store, TrustStoreKind::Custom);
+    }
+
+    /// Needs local port binding (not available in every sandbox).
+    #[tokio::test]
+    async fn full_mode_scans_the_endpoint_with_the_raw_prober() {
+        let identity = testkit::self_signed(&["localhost"]);
+        let port = testkit::serve_loopback_many(testkit::server_config(identity, &[&TLS12, &TLS13]));
+        let target: Target = format!("localhost:{port}").parse().unwrap();
+        let options = Options { full: true, ip: Some([127, 0, 0, 1].into()), ..options() };
+
+        let report =
+            quick_with(no_resolver, &Tcp, &target, &options, &no_stores(), now(), None).await.unwrap();
+
+        let scan = endpoint(&report).scan.as_ref().unwrap();
+        let support: Vec<_> = scan.versions.iter().map(|v| (v.version.name.as_str(), v.support)).collect();
+        assert_eq!(
+            support,
+            [
+                ("SSLv3", Support::NotSupported),
+                ("TLSv1.0", Support::NotSupported),
+                ("TLSv1.1", Support::NotSupported),
+                ("TLSv1.2", Support::Supported),
+                ("TLSv1.3", Support::Supported),
+            ]
+        );
+        let tls13 = &scan.versions[4];
+        let mut suites: Vec<_> = tls13.cipher_suites.as_ref().unwrap().values.iter().map(|s| s.id).collect();
+        suites.sort_unstable();
+        assert_eq!(suites, [0x1301, 0x1302, 0x1303]);
+        assert!(
+            tls13.groups.as_ref().unwrap().values.iter().any(|g| g.name == "X25519MLKEM768"),
+            "{tls13:?}"
+        );
+        assert!(
+            tls13
+                .signature_schemes
+                .as_ref()
+                .unwrap()
+                .values
+                .iter()
+                .any(|s| s.name == "ecdsa_secp256r1_sha256")
+        );
+        let tls12 = &scan.versions[3];
+        assert!(tls12.cipher_suites.as_ref().unwrap().values.iter().any(|s| s.id == 0xc02b), "{tls12:?}");
+        assert_eq!(
+            tls12.renegotiation,
+            Some(Renegotiation { secure: Some(true), compression_method: Some(0), detail: None })
+        );
+        assert!(!ids(&report).contains(&"scan.incomplete"), "{:?}", findings(&report));
+    }
+
+    #[tokio::test]
+    async fn quick_mode_does_not_scan() {
+        let identity = testkit::self_signed(&["example.com"]);
+        let (stream, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(stream, "192.0.2.1:443", &[]);
+        let target: Target = "example.com".parse().unwrap();
+
+        let report = quick_with(
+            || Ok(dns_v4("192.0.2.1")),
+            &connector,
+            &target,
+            &options(),
+            &no_stores(),
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(endpoint(&report).scan, None);
     }
 
     /// Needs local port binding (not available in every sandbox).

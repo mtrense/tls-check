@@ -128,6 +128,7 @@ expression: render_json(&report_with_unparseable())
         "extension_detail": null
       },
       "dane": null,
+      "scan": null,
       "findings": []
     }
   ],

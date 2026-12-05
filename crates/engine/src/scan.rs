@@ -1,0 +1,499 @@
+//! Full mode: the raw prober's enumerations for one endpoint — protocol versions, then per supported
+//! version cipher suites, groups, signature schemes and renegotiation/compression.
+
+use std::future::Future;
+
+use futures_util::future::{OptionFuture, join_all};
+use tls_check_model::registry::ProtocolVersion;
+use tls_check_model::{
+    CodePoint, Enumeration, Finding, FindingId, Preference, Renegotiation, Scan, Severity, Support,
+    VersionScan,
+};
+use tls_check_probe::{
+    self as probe, Connect, GroupEnumeration, PROBED_VERSIONS, ProbeOptions, RenegotiationCompression,
+    SignatureEnumeration, SuiteEnumeration, VersionSupport,
+};
+
+/// The raw probes of one endpoint; [`Probes`] in production, fakes in tests.
+pub(crate) trait Prober: Sync {
+    fn version(&self, version: ProtocolVersion) -> impl Future<Output = VersionSupport>;
+    fn suites(&self, version: ProtocolVersion) -> impl Future<Output = SuiteEnumeration>;
+    fn groups(&self, version: ProtocolVersion) -> impl Future<Output = GroupEnumeration>;
+    fn signature_schemes(&self, version: ProtocolVersion) -> impl Future<Output = SignatureEnumeration>;
+    fn renegotiation(
+        &self,
+        version: ProtocolVersion,
+    ) -> impl Future<Output = Result<RenegotiationCompression, String>>;
+}
+
+/// [`tls_check_probe`] over connections from `connector`.
+pub(crate) struct Probes<C> {
+    pub(crate) connector: C,
+    pub(crate) options: ProbeOptions,
+}
+
+impl<C: Connect + Sync> Prober for Probes<C> {
+    fn version(&self, version: ProtocolVersion) -> impl Future<Output = VersionSupport> {
+        probe::probe_version(&self.connector, version, &self.options)
+    }
+
+    fn suites(&self, version: ProtocolVersion) -> impl Future<Output = SuiteEnumeration> {
+        probe::enumerate_suites(&self.connector, version, &self.options)
+    }
+
+    fn groups(&self, version: ProtocolVersion) -> impl Future<Output = GroupEnumeration> {
+        probe::enumerate_groups(&self.connector, version, &self.options)
+    }
+
+    fn signature_schemes(&self, version: ProtocolVersion) -> impl Future<Output = SignatureEnumeration> {
+        probe::enumerate_signature_schemes(&self.connector, version, &self.options)
+    }
+
+    fn renegotiation(
+        &self,
+        version: ProtocolVersion,
+    ) -> impl Future<Output = Result<RenegotiationCompression, String>> {
+        probe::probe_renegotiation_compression(&self.connector, version, &self.options)
+    }
+}
+
+/// Which enumerations run for a supported version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Plan {
+    groups: bool,
+    signature_schemes: bool,
+    renegotiation: bool,
+}
+
+impl Plan {
+    /// Groups for TLS 1.3 and the highest supported of TLS 1.0–1.2 (`highest_legacy`: curves and DH
+    /// parameters rarely differ between those), signature schemes for TLS 1.2 and 1.3 (earlier versions do
+    /// not negotiate them), renegotiation for `highest_legacy` and `SSLv3` (which signals it differently).
+    fn for_version(version: ProtocolVersion, highest_legacy: Option<ProtocolVersion>) -> Plan {
+        let is_highest_legacy = Some(version) == highest_legacy;
+        Plan {
+            groups: version == ProtocolVersion::Tls13 || is_highest_legacy,
+            signature_schemes: version >= ProtocolVersion::Tls12,
+            renegotiation: version == ProtocolVersion::Ssl3 || is_highest_legacy,
+        }
+    }
+}
+
+/// Probes every version of [`PROBED_VERSIONS`] concurrently, then runs the enumerations of all supported
+/// versions concurrently (the connector's limit bounds the connections); returns the scan and a
+/// `scan.incomplete` finding if any probe failed or stopped early.
+pub(crate) async fn scan(prober: &impl Prober) -> (Scan, Option<Finding>) {
+    let supports = join_all(PROBED_VERSIONS.map(|version| prober.version(version))).await;
+    let supported = |version: &ProtocolVersion| {
+        PROBED_VERSIONS
+            .iter()
+            .zip(&supports)
+            .any(|(v, support)| v == version && matches!(support, VersionSupport::Supported { .. }))
+    };
+    let highest_legacy = [ProtocolVersion::Tls12, ProtocolVersion::Tls11, ProtocolVersion::Tls10]
+        .into_iter()
+        .find(|version| supported(version));
+    let versions = join_all(PROBED_VERSIONS.into_iter().zip(supports).map(|(version, support)| async move {
+        let VersionSupport::Supported { .. } = support else {
+            return not_supported(version, &support);
+        };
+        let plan = Plan::for_version(version, highest_legacy);
+        let (suites, groups, schemes, renegotiation) = tokio::join!(
+            prober.suites(version),
+            OptionFuture::from(plan.groups.then(|| prober.groups(version))),
+            OptionFuture::from(plan.signature_schemes.then(|| prober.signature_schemes(version))),
+            OptionFuture::from(plan.renegotiation.then(|| prober.renegotiation(version))),
+        );
+        VersionScan {
+            version: CodePoint::version(version.id()),
+            support: Support::Supported,
+            detail: None,
+            cipher_suites: Some(enumeration(
+                &suites.suites,
+                CodePoint::cipher_suite,
+                suites.preference,
+                suites.incomplete,
+            )),
+            dh_bits: groups.as_ref().and_then(|g| g.dh_bits),
+            groups: groups.map(|g| enumeration(&g.groups, CodePoint::group, g.preference, g.incomplete)),
+            signature_schemes: schemes
+                .map(|s| enumeration(&s.schemes, CodePoint::signature_scheme, s.preference, s.incomplete)),
+            renegotiation: renegotiation.map(|result| match result {
+                Ok(r) => Renegotiation {
+                    secure: Some(r.secure_renegotiation),
+                    compression_method: Some(r.compression_method),
+                    detail: None,
+                },
+                Err(reason) => Renegotiation { secure: None, compression_method: None, detail: Some(reason) },
+            }),
+        }
+    }))
+    .await;
+    let scan = Scan { versions };
+    let finding = incomplete_finding(&scan);
+    (scan, finding)
+}
+
+fn not_supported(version: ProtocolVersion, support: &VersionSupport) -> VersionScan {
+    let (support, detail) = match support {
+        VersionSupport::NotSupported(rejection) => (Support::NotSupported, rejection.to_string()),
+        VersionSupport::Failed(reason) => (Support::Unknown, reason.clone()),
+        VersionSupport::Supported { .. } => unreachable!("handled by the caller"),
+    };
+    VersionScan {
+        version: CodePoint::version(version.id()),
+        support,
+        detail: Some(detail),
+        cipher_suites: None,
+        groups: None,
+        dh_bits: None,
+        signature_schemes: None,
+        renegotiation: None,
+    }
+}
+
+fn enumeration(
+    ids: &[u16],
+    code_point: fn(u16) -> CodePoint,
+    preference: Option<probe::Preference>,
+    incomplete: Option<String>,
+) -> Enumeration {
+    Enumeration {
+        values: ids.iter().copied().map(code_point).collect(),
+        preference: preference.map(|p| match p {
+            probe::Preference::Server => Preference::Server,
+            probe::Preference::Client => Preference::Client,
+            probe::Preference::Mixed => Preference::Mixed,
+        }),
+        incomplete,
+    }
+}
+
+/// `scan.incomplete` (`INFO`) listing every version that could not be probed and every enumeration that
+/// stopped early; `None` if there is none.
+fn incomplete_finding(scan: &Scan) -> Option<Finding> {
+    let mut reasons = Vec::new();
+    for v in &scan.versions {
+        if v.support == Support::Unknown {
+            reasons.push(format!("{}: {}", v.version, v.detail.as_deref().unwrap_or("unknown")));
+        }
+        let enumerations = [
+            ("cipher suites", &v.cipher_suites),
+            ("groups", &v.groups),
+            ("signature schemes", &v.signature_schemes),
+        ];
+        for (what, enumeration) in enumerations {
+            if let Some(reason) = enumeration.as_ref().and_then(|e| e.incomplete.as_deref()) {
+                reasons.push(format!("{} {what}: {reason}", v.version));
+            }
+        }
+        if let Some(reason) = v.renegotiation.as_ref().and_then(|r| r.detail.as_deref()) {
+            reasons.push(format!("{} renegotiation: {reason}", v.version));
+        }
+    }
+    (!reasons.is_empty()).then(|| {
+        Finding::new(FindingId::ScanIncomplete, Severity::Info, "full scan incomplete")
+            .with_detail(format!("{}; the results may lack accepted settings", reasons.join("; ")))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use tls_check_probe::{Alert, Rejection};
+
+    use super::*;
+    use ProtocolVersion::{Ssl3, Tls10, Tls11, Tls12, Tls13};
+
+    /// Canned answers per version; records every probe as `"<probe> <version>"`. Every probe takes one
+    /// (virtual) second, so tests with paused time can tell concurrent from sequential runs.
+    #[derive(Default)]
+    struct Fake {
+        versions: HashMap<ProtocolVersion, VersionSupport>,
+        suites: HashMap<ProtocolVersion, SuiteEnumeration>,
+        groups: HashMap<ProtocolVersion, GroupEnumeration>,
+        schemes: HashMap<ProtocolVersion, SignatureEnumeration>,
+        renegotiation: HashMap<ProtocolVersion, Result<RenegotiationCompression, String>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        /// `supported` accept a suite (`0x1301` with TLS 1.3, `0xc02f` before), the others close.
+        fn supporting(supported: &[ProtocolVersion]) -> Fake {
+            let versions = PROBED_VERSIONS
+                .into_iter()
+                .map(|v| {
+                    let support = if supported.contains(&v) {
+                        VersionSupport::Supported { cipher_suite: suite(v) }
+                    } else {
+                        VersionSupport::NotSupported(Rejection::Closed)
+                    };
+                    (v, support)
+                })
+                .collect();
+            Fake { versions, ..Fake::default() }
+        }
+
+        async fn record(&self, probe: &str, version: ProtocolVersion) {
+            self.calls.lock().unwrap().push(format!("{probe} {version}"));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        fn calls(&self) -> Vec<String> {
+            let mut calls = self.calls.lock().unwrap().clone();
+            calls.sort();
+            calls
+        }
+    }
+
+    fn suite(version: ProtocolVersion) -> u16 {
+        if version == Tls13 { 0x1301 } else { 0xc02f }
+    }
+
+    impl Prober for Fake {
+        async fn version(&self, version: ProtocolVersion) -> VersionSupport {
+            self.record("version", version).await;
+            self.versions[&version].clone()
+        }
+
+        async fn suites(&self, version: ProtocolVersion) -> SuiteEnumeration {
+            self.record("suites", version).await;
+            self.suites.get(&version).cloned().unwrap_or(SuiteEnumeration {
+                suites: vec![suite(version)],
+                preference: None,
+                incomplete: None,
+            })
+        }
+
+        async fn groups(&self, version: ProtocolVersion) -> GroupEnumeration {
+            self.record("groups", version).await;
+            self.groups.get(&version).cloned().unwrap_or(GroupEnumeration {
+                groups: vec![0x001d],
+                preference: None,
+                dh_bits: None,
+                incomplete: None,
+            })
+        }
+
+        async fn signature_schemes(&self, version: ProtocolVersion) -> SignatureEnumeration {
+            self.record("signature_schemes", version).await;
+            self.schemes.get(&version).cloned().unwrap_or(SignatureEnumeration {
+                schemes: vec![0x0804],
+                preference: None,
+                incomplete: None,
+            })
+        }
+
+        async fn renegotiation(&self, version: ProtocolVersion) -> Result<RenegotiationCompression, String> {
+            self.record("renegotiation", version).await;
+            self.renegotiation
+                .get(&version)
+                .cloned()
+                .unwrap_or(Ok(RenegotiationCompression { secure_renegotiation: true, compression_method: 0 }))
+        }
+    }
+
+    fn version_scan(scan: &Scan, version: ProtocolVersion) -> &VersionScan {
+        scan.versions.iter().find(|v| v.version.id == version.id()).unwrap()
+    }
+
+    fn names(enumeration: Option<&Enumeration>) -> Vec<&str> {
+        enumeration.unwrap().values.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enumerates_only_supported_versions_concurrently() {
+        let fake = Fake::supporting(&[Ssl3, Tls10, Tls11, Tls12, Tls13]);
+        let start = tokio::time::Instant::now();
+
+        let (scan, finding) = scan(&fake).await;
+
+        // one round of version probes, then one round of enumerations
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert_eq!(finding, None);
+        let ids: Vec<_> = scan.versions.iter().map(|v| (v.version.name.as_str(), v.support)).collect();
+        assert_eq!(
+            ids,
+            [
+                ("SSLv3", Support::Supported),
+                ("TLSv1.0", Support::Supported),
+                ("TLSv1.1", Support::Supported),
+                ("TLSv1.2", Support::Supported),
+                ("TLSv1.3", Support::Supported),
+            ]
+        );
+        let mut expected: Vec<_> = [
+            "version SSLv3",
+            "version TLSv1.0",
+            "version TLSv1.1",
+            "version TLSv1.2",
+            "version TLSv1.3",
+            "suites SSLv3",
+            "suites TLSv1.0",
+            "suites TLSv1.1",
+            "suites TLSv1.2",
+            "suites TLSv1.3",
+            "groups TLSv1.2",
+            "groups TLSv1.3",
+            "signature_schemes TLSv1.2",
+            "signature_schemes TLSv1.3",
+            "renegotiation SSLv3",
+            "renegotiation TLSv1.2",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        expected.sort();
+        assert_eq!(fake.calls(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn groups_and_renegotiation_of_the_highest_version_before_tls13() {
+        let fake = Fake::supporting(&[Tls10, Tls11]);
+
+        let (scan, _) = scan(&fake).await;
+
+        let calls = fake.calls();
+        let probed: Vec<_> =
+            calls.iter().filter(|c| !c.starts_with("version ")).map(String::as_str).collect();
+        assert_eq!(probed, ["groups TLSv1.1", "renegotiation TLSv1.1", "suites TLSv1.0", "suites TLSv1.1"]);
+        let tls10 = version_scan(&scan, Tls10);
+        assert_eq!(names(tls10.cipher_suites.as_ref()), ["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"]);
+        assert_eq!((&tls10.groups, &tls10.signature_schemes, &tls10.renegotiation), (&None, &None, &None));
+        let tls11 = version_scan(&scan, Tls11);
+        assert_eq!(names(tls11.groups.as_ref()), ["x25519"]);
+        assert_eq!(
+            tls11.renegotiation,
+            Some(Renegotiation { secure: Some(true), compression_method: Some(0), detail: None })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_and_unprobed_versions_carry_the_reason() {
+        let mut fake = Fake::supporting(&[Tls13]);
+        fake.versions.insert(
+            Tls10,
+            VersionSupport::NotSupported(Rejection::Alert(Alert { level: 2, description: 70 })),
+        );
+        fake.versions.insert(Tls11, VersionSupport::Failed("connect: refused".into()));
+
+        let (scan, finding) = scan(&fake).await;
+
+        let ssl3 = version_scan(&scan, Ssl3);
+        assert_eq!(ssl3.support, Support::NotSupported);
+        assert_eq!(ssl3.detail.as_deref(), Some("connection closed without an answer"));
+        assert_eq!(ssl3.cipher_suites, None);
+        let tls10 = version_scan(&scan, Tls10);
+        assert_eq!(tls10.support, Support::NotSupported);
+        assert_eq!(tls10.detail, Some(Rejection::Alert(Alert { level: 2, description: 70 }).to_string()));
+        let tls11 = version_scan(&scan, Tls11);
+        assert_eq!((tls11.support, tls11.detail.as_deref()), (Support::Unknown, Some("connect: refused")));
+        let finding = finding.unwrap();
+        assert_eq!((finding.id, finding.severity), (FindingId::ScanIncomplete, Severity::Info));
+        assert_eq!(
+            finding.detail.as_deref(),
+            Some("TLSv1.1: connect: refused; the results may lack accepted settings")
+        );
+        // without TLS 1.0–1.2 nothing has groups or renegotiation probed but TLS 1.3
+        let tls13 = version_scan(&scan, Tls13);
+        assert_eq!(tls13.renegotiation, None);
+        assert_eq!(names(tls13.groups.as_ref()), ["x25519"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enumeration_results_are_mapped_with_names_and_preference() {
+        let mut fake = Fake::supporting(&[Tls12]);
+        fake.suites.insert(
+            Tls12,
+            SuiteEnumeration {
+                suites: vec![0xc030, 0x0060],
+                preference: Some(probe::Preference::Server),
+                incomplete: None,
+            },
+        );
+        fake.groups.insert(
+            Tls12,
+            GroupEnumeration {
+                groups: vec![0x0017, 0x001d],
+                preference: Some(probe::Preference::Client),
+                dh_bits: Some(1024),
+                incomplete: None,
+            },
+        );
+        fake.schemes.insert(
+            Tls12,
+            SignatureEnumeration {
+                schemes: vec![0x0804, 0x0201],
+                preference: Some(probe::Preference::Mixed),
+                incomplete: None,
+            },
+        );
+        fake.renegotiation.insert(
+            Tls12,
+            Ok(RenegotiationCompression { secure_renegotiation: false, compression_method: 1 }),
+        );
+
+        let (scan, finding) = scan(&fake).await;
+
+        assert_eq!(finding, None);
+        let tls12 = version_scan(&scan, Tls12);
+        assert_eq!(names(tls12.cipher_suites.as_ref()), ["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "0x0060"]);
+        assert_eq!(tls12.cipher_suites.as_ref().unwrap().preference, Some(Preference::Server));
+        assert_eq!(names(tls12.groups.as_ref()), ["secp256r1", "x25519"]);
+        assert_eq!(tls12.groups.as_ref().unwrap().preference, Some(Preference::Client));
+        assert_eq!(tls12.dh_bits, Some(1024));
+        assert_eq!(names(tls12.signature_schemes.as_ref()), ["rsa_pss_rsae_sha256", "rsa_pkcs1_sha1"]);
+        assert_eq!(tls12.signature_schemes.as_ref().unwrap().preference, Some(Preference::Mixed));
+        assert_eq!(
+            tls12.renegotiation,
+            Some(Renegotiation { secure: Some(false), compression_method: Some(1), detail: None })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_enumerations_make_the_scan_incomplete() {
+        let mut fake = Fake::supporting(&[Tls12, Tls13]);
+        fake.suites.insert(
+            Tls12,
+            SuiteEnumeration {
+                suites: vec![0xc02f],
+                preference: None,
+                incomplete: Some("no answer (timeout)".into()),
+            },
+        );
+        fake.groups.insert(
+            Tls13,
+            GroupEnumeration {
+                groups: vec![],
+                preference: None,
+                dh_bits: None,
+                incomplete: Some("closed".into()),
+            },
+        );
+        fake.schemes.insert(
+            Tls13,
+            SignatureEnumeration { schemes: vec![], preference: None, incomplete: Some("PQ only".into()) },
+        );
+        fake.renegotiation.insert(Tls12, Err("reset".into()));
+
+        let (scan, finding) = scan(&fake).await;
+
+        assert_eq!(
+            finding.unwrap().detail.as_deref(),
+            Some(
+                "TLSv1.2 cipher suites: no answer (timeout); TLSv1.2 renegotiation: reset; TLSv1.3 groups: \
+                 closed; TLSv1.3 signature schemes: PQ only; the results may lack accepted settings"
+            )
+        );
+        assert_eq!(
+            version_scan(&scan, Tls12).renegotiation,
+            Some(Renegotiation { secure: None, compression_method: None, detail: Some("reset".into()) })
+        );
+        assert_eq!(
+            names(version_scan(&scan, Tls12).cipher_suites.as_ref()),
+            ["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"]
+        );
+    }
+}

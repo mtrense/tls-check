@@ -64,6 +64,10 @@ finding_ids! {
     KxNoPq = "kx.no_pq",
     /// `CRIT`: the server's handshake signature does not verify against the leaf certificate's key.
     TlsBadSignature = "tls.bad_signature",
+    /// `CRIT`: full mode: the TLS handshake with a current TLS library (rustls: TLS 1.2 and 1.3, modern
+    /// cipher suites) failed, so current clients cannot connect; the address is reported as failed, with the
+    /// raw prober's scan of what the server does accept. Outside full mode this aborts the check (exit code 3).
+    TlsHandshakeFailed = "tls.handshake_failed",
     /// `CRIT`: a certificate of the presented chain could not be parsed.
     CertUnparseable = "cert.unparseable",
     /// `CRIT`: the leaf certificate's SANs do not cover the target host.
@@ -160,6 +164,10 @@ finding_ids! {
     DaneUnusable = "dane.unusable",
     /// `INFO`: the TLSA records could not be looked up (DNS failure or timeout) (online only).
     DaneLookupFailed = "dane.lookup_failed",
+    /// `INFO`: full mode: a protocol version could not be probed or an enumeration (cipher suites, groups,
+    /// signature schemes, renegotiation) stopped early (connection failure, timeout, unexpected answer), so
+    /// the scan results of this endpoint may be incomplete; the absence of a weak setting is not proven.
+    ScanIncomplete = "scan.incomplete",
 }
 
 impl fmt::Display for FindingId {
@@ -244,8 +252,11 @@ mod tests {
         for id in FindingId::ALL {
             let (prefix, name) = id.as_str().split_once('.').unwrap();
             assert!(
-                ["dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp", "crl", "ct", "caa", "dane"]
-                    .contains(&prefix),
+                [
+                    "dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp", "crl", "ct", "caa", "dane",
+                    "scan"
+                ]
+                .contains(&prefix),
                 "{id}"
             );
             assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{id}");
