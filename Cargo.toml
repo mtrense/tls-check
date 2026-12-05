@@ -17,6 +17,7 @@ tls-check-engine = { path = "crates/engine" }
 tls-check-net = { path = "crates/net" }
 tls-check-testkit = { path = "crates/testkit" }
 tls-check-cert = { path = "crates/cert" }
+tls-check-online = { path = "crates/online" }
 
 # third-party
 clap = { version = "4", features = ["derive"] }
@@ -44,6 +45,8 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["aws-
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
 rustls-native-certs = "0.8"
+# plain-HTTP client for third-party lookups (OCSP, CRL, AIA) in net; no TLS (those URLs are http://)
+reqwest = { version = "0.13", default-features = false }
 # snapshot tests (cli rendering)
 insta = "1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

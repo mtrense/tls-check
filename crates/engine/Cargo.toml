@@ -11,6 +11,7 @@ publish.workspace = true
 tls-check-model.workspace = true
 tls-check-net.workspace = true
 tls-check-cert.workspace = true
+tls-check-online.workspace = true
 rustls.workspace = true
 futures-util.workspace = true
 time.workspace = true

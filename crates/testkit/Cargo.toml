@@ -12,6 +12,9 @@ rcgen.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt"] }
 tokio-rustls.workspace = true
+time.workspace = true
+x509-parser.workspace = true
+aws-lc-rs.workspace = true
 
 [lints]
 workspace = true

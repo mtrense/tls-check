@@ -5,10 +5,11 @@
 //! [`check_expiry`], key/signature strength of the certificates sent, see [`check_strength`], and the
 //! structure of the chain as sent, see [`check_structure`], the validity of the other certificates sent, see
 //! [`check_chain_validity`], and trust validation against the system store, the Mozilla roots or
-//! `--ca-file`, see [`check_trust`].
+//! `--ca-file`, see [`check_trust`], and the evaluation of OCSP responses, see [`evaluate_ocsp`].
 
 mod expiry;
 mod hostname;
+mod ocsp;
 mod parse;
 mod strength;
 mod structure;
@@ -16,6 +17,10 @@ mod trust;
 
 pub use expiry::{ExpiryThresholds, check_chain_validity, check_expiry};
 pub use hostname::check_hostname;
+pub use ocsp::{
+    CertStatus, OcspError, OcspResponse, RevocationReason, evaluate_ocsp, find_issuer, ocsp_request,
+    ocsp_responder,
+};
 pub use parse::{ParseError, ParsedChain, format_name, parse, parse_chain};
 pub use strength::{check_strength, is_weak_key};
 pub use structure::check_structure;

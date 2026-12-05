@@ -30,6 +30,7 @@ Certificate 192.0.2.1:443
      SHA-256   AB:CD:EF
   Trust        system store: not trusted (no path to a trusted root)
                Mozilla roots: trusted (CN=Example Root)
+  Revocation   unknown (not queried (--offline))
 
 Findings 192.0.2.1:443
   WARN  No post-quantum key exchange (kx.no_pq)
@@ -56,6 +57,7 @@ Certificate 192.0.2.2:443
      SHA-256   AB:CD:EF
   Trust        system store: not trusted (no path to a trusted root)
                Mozilla roots: trusted (CN=Example Root)
+  Revocation   unknown (not queried (--offline))
 
 Findings 192.0.2.2:443
   No findings

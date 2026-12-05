@@ -9,7 +9,8 @@ use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
 use tls_check_model::{
-    ChainEntry, CheckedEndpoint, Endpoint, ErrorReport, Finding, Report, Severity, Target,
+    ChainEntry, CheckedEndpoint, Endpoint, ErrorReport, Finding, Report, Revocation, RevocationStatus,
+    Severity, Target,
 };
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
@@ -36,7 +37,7 @@ const LABEL_WIDTH: usize = 12;
 /// is plain text. Sections without data are omitted (Connection and Findings are always shown). The
 /// Connection section has one `Connected` / `Failed` line per endpoint. The Certificate section lists the
 /// chain as sent (`#i`, unparseable certificates as a placeholder with their fingerprint) and ends with one
-/// `Trust` line per trust store.
+/// `Trust` line per trust store and the leaf's `Revocation` status.
 ///
 /// With one endpoint, its sections are unnamed and the Findings section lists the report's findings followed
 /// by the endpoint's. With several (`--all-ips`), each checked endpoint gets its own `Handshake <peer>`,
@@ -155,7 +156,28 @@ fn endpoint_sections(
         };
         row(out, if i == 0 { "Trust" } else { "" }, format_args!("{}: {status}", result.store))?;
     }
-    Ok(())
+    row(out, "Revocation", revocation(&endpoint.revocation))
+}
+
+/// `good (stapled OCSP response, next update …)`, `revoked 2026-… UTC, keyCompromise (OCSP responder)`,
+/// `unknown (not queried (--offline))`.
+fn revocation(r: &Revocation) -> String {
+    let source = r.source.map(|s| s.to_string());
+    match r.status {
+        RevocationStatus::Good => {
+            let next = r.next_update.map_or_default(|t| format!(", next update {}", utc(t)));
+            format!("good ({}{next})", source.unwrap_or_default())
+        }
+        RevocationStatus::Revoked => {
+            let at = r.revoked_at.map_or_default(|t| format!(" {}", utc(t)));
+            let reason = r.revocation_reason.as_ref().map_or_default(|reason| format!(", {reason}"));
+            format!("revoked{at}{reason} ({})", source.unwrap_or_default())
+        }
+        RevocationStatus::Unknown => {
+            let parts: Vec<_> = source.into_iter().chain(r.detail.clone()).collect();
+            if parts.is_empty() { "unknown".to_owned() } else { format!("unknown ({})", parts.join(": ")) }
+        }
+    }
 }
 
 /// Finding lines (`SEVERITY  title (id)` plus an indented detail line), or `No findings`.
@@ -234,7 +256,8 @@ mod tests {
     use time::OffsetDateTime;
     use tls_check_model::{
         AltName, Certificate, ClientAuthRequest, CodePoint, ErrorInfo, ErrorKind, FailedEndpoint, FindingId,
-        Fingerprints, Handshake, PublicKey, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
+        Fingerprints, Handshake, PublicKey, RevocationSource, TrustResult, TrustStoreKind,
+        UnparseableCertificate, Validity,
     };
     use tls_check_net::DnsError;
 
@@ -305,6 +328,11 @@ mod tests {
             connect_time: Duration::from_micros(12_400),
             handshake,
             trust: if chain.is_empty() { Vec::new() } else { trust() },
+            revocation: Revocation {
+                detail: Some("not queried (--offline)".into()),
+                ocsp_responder: Some("http://ocsp.example.test".into()),
+                ..Revocation::default()
+            },
             chain,
             findings,
         })
@@ -332,6 +360,16 @@ mod tests {
         };
         let handshake = Handshake { client_auth: Some(client_auth), ..handshake() };
         report.endpoints = vec![checked("192.0.2.1:443", handshake, chain, vec![no_pq()])];
+        let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { unreachable!() };
+        endpoint.revocation = Revocation {
+            status: RevocationStatus::Good,
+            source: Some(RevocationSource::OcspStapled),
+            ocsp_responder: Some("http://ocsp.example.test".into()),
+            // 2026-01-02T00:00:00Z, 2026-01-09T00:00:00Z
+            this_update: OffsetDateTime::from_unix_timestamp(1_767_312_000).ok(),
+            next_update: OffsetDateTime::from_unix_timestamp(1_767_916_800).ok(),
+            ..Revocation::default()
+        };
         report.findings = vec![Finding::new(
             FindingId::TcpUnreachableAddress,
             Severity::Info,
@@ -473,6 +511,56 @@ mod tests {
         report.endpoints = vec![checked("192.0.2.1:443", handshake, Vec::new(), Vec::new())];
         let out = render(&report, false);
         assert!(out.contains("  OCSP         stapled\n  SCTs         2\n  Client auth  not requested\n  Time         31 ms\n"), "{out}");
+    }
+
+    #[test]
+    fn revocation_lines() {
+        // 2026-11-01T08:00:00Z
+        let at = OffsetDateTime::from_unix_timestamp(1_793_520_000).ok();
+        let cases = [
+            (Revocation::default(), "unknown"),
+            (
+                Revocation { detail: Some("not queried (--offline)".into()), ..Revocation::default() },
+                "unknown (not queried (--offline))",
+            ),
+            (
+                Revocation {
+                    source: Some(RevocationSource::OcspResponder),
+                    detail: Some("the responder does not know the certificate".into()),
+                    ..Revocation::default()
+                },
+                "unknown (OCSP responder: the responder does not know the certificate)",
+            ),
+            (
+                Revocation {
+                    status: RevocationStatus::Good,
+                    source: Some(RevocationSource::OcspResponder),
+                    ..Revocation::default()
+                },
+                "good (OCSP responder)",
+            ),
+            (
+                Revocation {
+                    status: RevocationStatus::Revoked,
+                    source: Some(RevocationSource::OcspStapled),
+                    revoked_at: at,
+                    revocation_reason: Some("keyCompromise".into()),
+                    ..Revocation::default()
+                },
+                "revoked 2026-11-01 08:00:00 UTC, keyCompromise (stapled OCSP response)",
+            ),
+            (
+                Revocation {
+                    status: RevocationStatus::Revoked,
+                    source: Some(RevocationSource::OcspResponder),
+                    ..Revocation::default()
+                },
+                "revoked (OCSP responder)",
+            ),
+        ];
+        for (r, expected) in cases {
+            assert_eq!(revocation(&r), expected);
+        }
     }
 
     #[test]

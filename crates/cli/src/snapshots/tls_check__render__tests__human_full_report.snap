@@ -37,6 +37,7 @@ Certificate
      SHA-256   AB:CD:EF
   Trust        system store: not trusted (no path to a trusted root)
                Mozilla roots: trusted (CN=Example Root)
+  Revocation   good (stapled OCSP response, next update 2026-01-09 00:00:00 UTC)
 
 Findings
   INFO  1 of 2 addresses unreachable (tcp.unreachable_address)

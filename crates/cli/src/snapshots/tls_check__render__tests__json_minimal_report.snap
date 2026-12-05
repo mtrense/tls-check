@@ -41,6 +41,16 @@ expression: render_json(&minimal_report())
       },
       "chain": [],
       "trust": [],
+      "revocation": {
+        "status": "unknown",
+        "source": null,
+        "ocsp_responder": "http://ocsp.example.test",
+        "this_update": null,
+        "next_update": null,
+        "revoked_at": null,
+        "revocation_reason": null,
+        "detail": "not queried (--offline)"
+      },
       "findings": []
     }
   ],

@@ -4,6 +4,7 @@
 //! with `--all-ips`) exists, see [`quick`].
 
 mod consistency;
+mod revocation;
 mod signature;
 
 use std::fmt;
@@ -27,6 +28,7 @@ use tls_check_net::{
     Resolution, StartTlsError, SystemResolver,
 };
 pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family, Policy};
+use tls_check_online::OcspClient;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -402,6 +404,19 @@ impl<C: Connector> EndpointCheck<'_, C> {
         let validity_findings = cert::check_chain_validity(&chain, now);
         let trust = cert::check_trust(&handshaken.chain, &self.stores.stores, now);
         cert::relax_self_signed(&mut structure_findings, &trust);
+        let responder =
+            options.policy.third_party().map_err(|_| "not queried (--offline)".to_owned()).and_then(
+                |third_party| {
+                    OcspClient::new(third_party, options.timeout).map_err(|e| format!("not queried ({e})"))
+                },
+            );
+        let (revocation, revocation_findings) = revocation::check(
+            &handshaken.chain,
+            negotiated.ocsp_response.as_deref(),
+            responder.as_ref().map_err(String::as_str),
+            now,
+        )
+        .await;
 
         let mut findings = negotiated.findings();
         findings.extend(signature_finding);
@@ -412,12 +427,14 @@ impl<C: Connector> EndpointCheck<'_, C> {
         findings.extend(structure_findings);
         findings.extend(validity_findings);
         findings.extend(trust.findings);
+        findings.extend(revocation_findings);
         let endpoint = CheckedEndpoint {
             peer,
             connect_time,
             handshake: handshake_summary(handshaken.sni, &negotiated),
             chain: chain.entries,
             trust: trust.results,
+            revocation,
             findings,
         };
         Ok((Endpoint::Checked(endpoint), connection_findings))
@@ -1288,6 +1305,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stapled_ocsp_response_is_evaluated() {
+        let pki = testkit::Pki::with_ocsp_url(&["example.com"], "http://ocsp.example.test/");
+        let mut identity = pki.identity(&[&pki.leaf, &pki.intermediate]);
+        let revoked = testkit::ocsp::Status::Revoked(time::macros::datetime!(2026-11-01 00:00 UTC), None);
+        let response = testkit::ocsp::Response::new(
+            revoked,
+            time::macros::datetime!(2026-12-04 00:00 UTC),
+            time::macros::datetime!(2026-12-11 00:00 UTC),
+        );
+        identity.ocsp = Some(pki.ocsp(&response));
+        let stores = trusting(&identity);
+
+        let report = check(identity, &stores).await;
+
+        assert_eq!(ids(&report), ["cert.revoked"]);
+        let endpoint = endpoint(&report);
+        assert!(endpoint.handshake.ocsp_stapled);
+        assert_eq!(endpoint.revocation.status, tls_check_model::RevocationStatus::Revoked);
+        assert_eq!(endpoint.revocation.source, Some(tls_check_model::RevocationSource::OcspStapled));
+    }
+
+    #[tokio::test]
+    async fn offline_without_stapled_response_the_revocation_status_is_unknown() {
+        let pki = testkit::Pki::with_ocsp_url(&["example.com"], "http://ocsp.example.test/");
+        let identity = pki.identity(&[&pki.leaf, &pki.intermediate]);
+        let stores = trusting(&identity);
+
+        let report = check(identity, &stores).await;
+
+        assert_eq!(ids(&report), ["ocsp.not_stapled"]);
+        let revocation = &endpoint(&report).revocation;
+        assert_eq!(revocation.status, tls_check_model::RevocationStatus::Unknown);
+        assert_eq!(revocation.ocsp_responder.as_deref(), Some("http://ocsp.example.test/"));
+        assert_eq!(revocation.detail.as_deref(), Some("not queried (--offline)"));
+    }
+
+    #[tokio::test]
     async fn trust_results_are_reported_per_store() {
         let identity = testkit::with_intermediate(&["example.com"]);
         let stores = trusting(&identity);
@@ -1929,6 +1983,45 @@ mod tests {
         assert_eq!(findings(&report), []);
         assert_eq!(endpoint(&report).trust.len(), 1);
         assert_eq!(endpoint(&report).trust[0].store, TrustStoreKind::Custom);
+    }
+
+    /// Needs local port binding (not available in every sandbox).
+    #[tokio::test]
+    async fn online_the_ocsp_responder_is_queried() {
+        let listener = testkit::HttpListener::bind();
+        let url = format!("http://127.0.0.1:{}/ocsp", listener.port());
+        let pki = testkit::Pki::with_ocsp_url(&["example.com"], &url);
+        let response = testkit::ocsp::Response::new(
+            testkit::ocsp::Status::Good,
+            time::macros::datetime!(2026-12-04 00:00 UTC),
+            time::macros::datetime!(2026-12-11 00:00 UTC),
+        );
+        let responder = listener.respond(200, "application/ocsp-response", pki.ocsp(&response));
+        let identity = pki.identity(&[&pki.leaf, &pki.intermediate]);
+        let stores = trusting(&identity);
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        let options = Options { policy: Policy::Online, ..options() };
+
+        let report = quick_with(
+            || Ok(dns_v4("192.0.2.1")),
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options,
+            &stores,
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ids(&report), ["ocsp.not_stapled"]);
+        let revocation = &endpoint(&report).revocation;
+        assert_eq!(revocation.status, tls_check_model::RevocationStatus::Good);
+        assert_eq!(revocation.source, Some(tls_check_model::RevocationSource::OcspResponder));
+        let exchange = responder.join().unwrap();
+        assert_eq!(exchange.request_line, "POST /ocsp HTTP/1.1");
+        assert_eq!(exchange.body, cert::ocsp_request(&pki.leaf, &pki.intermediate).unwrap());
     }
 
     #[test]

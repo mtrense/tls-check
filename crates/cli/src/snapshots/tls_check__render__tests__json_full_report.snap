@@ -115,6 +115,16 @@ expression: render_json(&full_report())
           "error": null
         }
       ],
+      "revocation": {
+        "status": "good",
+        "source": "ocsp_stapled",
+        "ocsp_responder": "http://ocsp.example.test",
+        "this_update": "2026-01-02T00:00:00Z",
+        "next_update": "2026-01-09T00:00:00Z",
+        "revoked_at": null,
+        "revocation_reason": null,
+        "detail": null
+      },
       "findings": [
         {
           "id": "kx.no_pq",

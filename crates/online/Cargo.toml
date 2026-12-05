@@ -10,5 +10,9 @@ publish.workspace = true
 [dependencies]
 tls-check-net.workspace = true
 
+[dev-dependencies]
+tls-check-testkit.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
 [lints]
 workspace = true

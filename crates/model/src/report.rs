@@ -264,6 +264,72 @@ pub struct Validity {
     pub not_after: OffsetDateTime,
 }
 
+/// Revocation status of the leaf certificate, from a stapled OCSP response or (online) the OCSP responder.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Revocation {
+    pub status: RevocationStatus,
+    /// Where the status comes from; `None` if no usable answer was obtained.
+    pub source: Option<RevocationSource>,
+    /// OCSP responder named by the leaf certificate (Authority Information Access); `None` if it names none.
+    pub ocsp_responder: Option<String>,
+    /// Time the status was known to be correct (`thisUpdate`).
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[schemars(with = "Option<Rfc3339>")]
+    pub this_update: Option<OffsetDateTime>,
+    /// Time newer information will be available (`nextUpdate`); `None` if not given.
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[schemars(with = "Option<Rfc3339>")]
+    pub next_update: Option<OffsetDateTime>,
+    /// Time of the revocation (status `revoked`).
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[schemars(with = "Option<Rfc3339>")]
+    pub revoked_at: Option<OffsetDateTime>,
+    /// RFC 5280 `CRLReason` of the revocation (e.g. `keyCompromise`), if given.
+    pub revocation_reason: Option<String>,
+    /// Why the status is unknown (e.g. "not queried (--offline)"); `None` otherwise.
+    pub detail: Option<String>,
+}
+
+/// Revocation status of a certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RevocationStatus {
+    Good,
+    Revoked,
+    /// Not determined (see `detail`), or the responder does not know the certificate.
+    #[default]
+    Unknown,
+}
+
+impl fmt::Display for RevocationStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            RevocationStatus::Good => "good",
+            RevocationStatus::Revoked => "revoked",
+            RevocationStatus::Unknown => "unknown",
+        })
+    }
+}
+
+/// Where a revocation status comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RevocationSource {
+    /// The OCSP response stapled by the server.
+    OcspStapled,
+    /// The OCSP responder, queried by tls-check (online only).
+    OcspResponder,
+}
+
+impl fmt::Display for RevocationSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            RevocationSource::OcspStapled => "stapled OCSP response",
+            RevocationSource::OcspResponder => "OCSP responder",
+        })
+    }
+}
+
 /// A set of trust anchors the presented chain is validated against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -349,6 +415,8 @@ pub struct CheckedEndpoint {
     pub chain: Vec<ChainEntry>,
     /// One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).
     pub trust: Vec<TrustResult>,
+    /// Revocation status of the leaf certificate.
+    pub revocation: Revocation,
     /// Findings about this endpoint's handshake and certificate chain.
     pub findings: Vec<Finding>,
 }
@@ -664,6 +732,50 @@ mod tests {
     }
 
     #[test]
+    fn revocation_json() {
+        let revoked = Revocation {
+            status: RevocationStatus::Revoked,
+            source: Some(RevocationSource::OcspStapled),
+            ocsp_responder: Some("http://ocsp.example.test".into()),
+            this_update: OffsetDateTime::from_unix_timestamp(1_767_225_600).ok(),
+            next_update: None,
+            revoked_at: OffsetDateTime::from_unix_timestamp(1_767_225_600).ok(),
+            revocation_reason: Some("keyCompromise".into()),
+            detail: None,
+        };
+        let json = serde_json::to_value(&revoked).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "status": "revoked",
+                "source": "ocsp_stapled",
+                "ocsp_responder": "http://ocsp.example.test",
+                "this_update": "2026-01-01T00:00:00Z",
+                "next_update": null,
+                "revoked_at": "2026-01-01T00:00:00Z",
+                "revocation_reason": "keyCompromise",
+                "detail": null,
+            })
+        );
+        assert_eq!(serde_json::from_value::<Revocation>(json).unwrap(), revoked);
+        let unknown = serde_json::to_value(Revocation::default()).unwrap();
+        assert_eq!(
+            (&unknown["status"], &unknown["source"]),
+            (&serde_json::json!("unknown"), &serde_json::Value::Null)
+        );
+        assert_eq!(serde_json::to_value(RevocationSource::OcspResponder).unwrap(), "ocsp_responder");
+    }
+
+    #[test]
+    fn revocation_display() {
+        assert_eq!(format!("{:<8}|", RevocationStatus::Good), "good    |");
+        assert_eq!(RevocationStatus::Revoked.to_string(), "revoked");
+        assert_eq!(RevocationStatus::Unknown.to_string(), "unknown");
+        assert_eq!(RevocationSource::OcspStapled.to_string(), "stapled OCSP response");
+        assert_eq!(RevocationSource::OcspResponder.to_string(), "OCSP responder");
+    }
+
+    #[test]
     fn chain_entry_accessors_and_json() {
         let parsed = ChainEntry::Parsed(certificate());
         assert_eq!(parsed.certificate(), Some(&certificate()));
@@ -729,6 +841,7 @@ mod tests {
             handshake: handshake(),
             chain: vec![ChainEntry::Parsed(certificate())],
             trust: Vec::new(),
+            revocation: Revocation::default(),
             findings: severities.iter().map(|&s| Finding::new(FindingId::CertExpired, s, "title")).collect(),
         }
     }

@@ -198,6 +198,10 @@
           "description": "Address and port connected to.",
           "type": "string"
         },
+        "revocation": {
+          "$ref": "#/$defs/Revocation",
+          "description": "Revocation status of the leaf certificate."
+        },
         "trust": {
           "description": "One result per trust store used; empty if the chain was not validated (e.g. unparseable leaf).",
           "items": {
@@ -212,6 +216,7 @@
         "handshake",
         "chain",
         "trust",
+        "revocation",
         "findings"
       ],
       "type": "object"
@@ -504,6 +509,26 @@
         {
           "const": "cert.untrusted",
           "description": "`CRIT`: the chain is not trusted by any trust store used."
+        },
+        {
+          "const": "cert.revoked",
+          "description": "`CRIT`: the leaf certificate is revoked (stated by a verified OCSP response)."
+        },
+        {
+          "const": "ocsp.not_stapled",
+          "description": "`INFO`: the leaf certificate names an OCSP responder, but the server staples no OCSP response."
+        },
+        {
+          "const": "ocsp.invalid",
+          "description": "`WARN`: an OCSP response (stapled or from the responder) is unusable: malformed, unsuccessful, not\n about the leaf, wrongly signed or outside its validity period."
+        },
+        {
+          "const": "ocsp.unknown",
+          "description": "`WARN`: the OCSP responder states that it does not know the leaf certificate."
+        },
+        {
+          "const": "ocsp.query_failed",
+          "description": "`INFO`: the OCSP responder could not be queried (unreachable, HTTP error, timeout)."
         }
       ],
       "type": "string"
@@ -676,6 +701,106 @@
         "algorithm"
       ],
       "type": "object"
+    },
+    "Revocation": {
+      "description": "Revocation status of the leaf certificate, from a stapled OCSP response or (online) the OCSP responder.",
+      "properties": {
+        "detail": {
+          "description": "Why the status is unknown (e.g. \"not queried (--offline)\"); `None` otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next_update": {
+          "description": "Time newer information will be available (`nextUpdate`); `None` if not given.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ocsp_responder": {
+          "description": "OCSP responder named by the leaf certificate (Authority Information Access); `None` if it names none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revocation_reason": {
+          "description": "RFC 5280 `CRLReason` of the revocation (e.g. `keyCompromise`), if given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revoked_at": {
+          "description": "Time of the revocation (status `revoked`).",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevocationSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the status comes from; `None` if no usable answer was obtained."
+        },
+        "status": {
+          "$ref": "#/$defs/RevocationStatus"
+        },
+        "this_update": {
+          "description": "Time the status was known to be correct (`thisUpdate`).",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    "RevocationSource": {
+      "description": "Where a revocation status comes from.",
+      "oneOf": [
+        {
+          "const": "ocsp_stapled",
+          "description": "The OCSP response stapled by the server.",
+          "type": "string"
+        },
+        {
+          "const": "ocsp_responder",
+          "description": "The OCSP responder, queried by tls-check (online only).",
+          "type": "string"
+        }
+      ]
+    },
+    "RevocationStatus": {
+      "description": "Revocation status of a certificate.",
+      "oneOf": [
+        {
+          "enum": [
+            "good",
+            "revoked"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Not determined (see `detail`), or the responder does not know the certificate.",
+          "type": "string"
+        }
+      ]
     },
     "Severity": {
       "description": "Severity of a finding, ordered from harmless to critical.",

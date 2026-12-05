@@ -100,6 +100,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             trust: Vec::new(),
+            revocation: tls_check_model::Revocation::default(),
             findings: Vec::new(),
         })
     }

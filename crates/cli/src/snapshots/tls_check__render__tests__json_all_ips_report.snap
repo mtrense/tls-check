@@ -92,6 +92,16 @@ expression: render_json(&all_ips_report())
           "error": null
         }
       ],
+      "revocation": {
+        "status": "unknown",
+        "source": null,
+        "ocsp_responder": "http://ocsp.example.test",
+        "this_update": null,
+        "next_update": null,
+        "revoked_at": null,
+        "revocation_reason": null,
+        "detail": "not queried (--offline)"
+      },
       "findings": [
         {
           "id": "kx.no_pq",
@@ -168,6 +178,16 @@ expression: render_json(&all_ips_report())
           "error": null
         }
       ],
+      "revocation": {
+        "status": "unknown",
+        "source": null,
+        "ocsp_responder": "http://ocsp.example.test",
+        "this_update": null,
+        "next_update": null,
+        "revoked_at": null,
+        "revocation_reason": null,
+        "detail": "not queried (--offline)"
+      },
       "findings": []
     }
   ],

@@ -10,6 +10,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use crate::http::{Http, HttpError};
 use crate::tcp::{self, ConnectError, Connected};
 
 /// `--online` (default) / `--offline`: whether hosts other than the target may be contacted.
@@ -73,6 +74,15 @@ impl ThirdParty {
         timeout: Duration,
     ) -> Result<Connected, ConnectError> {
         tcp::connect(addresses, port, timeout).await
+    }
+
+    /// An HTTP client for third-party hosts (OCSP responders, …); each request is limited by `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError::Request`] if the client cannot be built.
+    pub fn http(self, timeout: Duration) -> Result<Http, HttpError> {
+        Http::new(timeout)
     }
 }
 

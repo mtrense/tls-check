@@ -3,6 +3,9 @@
 //! Panics freely: this crate is only used from tests.
 #![allow(clippy::missing_panics_doc, clippy::unwrap_used, clippy::expect_used)]
 
+mod http;
+pub mod ocsp;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -17,6 +20,7 @@ use rustls::{RootCertStore, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
+pub use http::{HttpExchange, HttpListener, http_responder};
 pub use rustls::version::{TLS12, TLS13};
 pub use rustls::{NamedGroup, ProtocolVersion};
 
@@ -110,6 +114,7 @@ pub struct Pki {
     pub intermediate: CertificateDer<'static>,
     pub leaf: CertificateDer<'static>,
     leaf_key: KeyPair,
+    intermediate_issuer: Issuer<'static, KeyPair>,
 }
 
 impl fmt::Debug for Pki {
@@ -132,10 +137,27 @@ impl Pki {
         Pki::from_ca(Ca::with_intermediate_params(params), names)
     }
 
+    /// Like [`Pki::new`], but the leaf names `url` as its OCSP responder (Authority Information Access).
+    pub fn with_ocsp_url(names: &[&str], url: &str) -> Self {
+        let mut params = leaf_params(names);
+        params.custom_extensions.push(ocsp::aia_extension(url));
+        Pki::from_ca_with_leaf_params(Ca::new(), &params)
+    }
+
     fn from_ca(ca: Ca, names: &[&str]) -> Self {
+        Pki::from_ca_with_leaf_params(ca, &leaf_params(names))
+    }
+
+    fn from_ca_with_leaf_params(ca: Ca, params: &CertificateParams) -> Self {
         let leaf_key = KeyPair::generate().unwrap();
-        let leaf = leaf_params(names).signed_by(&leaf_key, &ca.intermediate_issuer).unwrap().der().clone();
-        Pki { root: ca.root, intermediate: ca.intermediate, leaf, leaf_key }
+        let leaf = params.signed_by(&leaf_key, &ca.intermediate_issuer).unwrap().der().clone();
+        Pki {
+            root: ca.root,
+            intermediate: ca.intermediate,
+            leaf,
+            leaf_key,
+            intermediate_issuer: ca.intermediate_issuer,
+        }
     }
 
     /// Serves `chain` (any certificates, in the order given) with the leaf's key.

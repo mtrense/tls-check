@@ -102,6 +102,17 @@ finding_ids! {
     CertChainIncomplete = "cert.chain_incomplete",
     /// `CRIT`: the chain is not trusted by any trust store used.
     CertUntrusted = "cert.untrusted",
+    /// `CRIT`: the leaf certificate is revoked (stated by a verified OCSP response).
+    CertRevoked = "cert.revoked",
+    /// `INFO`: the leaf certificate names an OCSP responder, but the server staples no OCSP response.
+    OcspNotStapled = "ocsp.not_stapled",
+    /// `WARN`: an OCSP response (stapled or from the responder) is unusable: malformed, unsuccessful, not
+    /// about the leaf, wrongly signed or outside its validity period.
+    OcspInvalid = "ocsp.invalid",
+    /// `WARN`: the OCSP responder states that it does not know the leaf certificate.
+    OcspUnknown = "ocsp.unknown",
+    /// `INFO`: the OCSP responder could not be queried (unreachable, HTTP error, timeout).
+    OcspQueryFailed = "ocsp.query_failed",
 }
 
 impl fmt::Display for FindingId {
@@ -185,7 +196,7 @@ mod tests {
         assert_eq!(strings.len(), FindingId::ALL.len());
         for id in FindingId::ALL {
             let (prefix, name) = id.as_str().split_once('.').unwrap();
-            assert!(["dns", "tcp", "starttls", "ip", "kx", "tls", "cert"].contains(&prefix), "{id}");
+            assert!(["dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp"].contains(&prefix), "{id}");
             assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{id}");
         }
     }

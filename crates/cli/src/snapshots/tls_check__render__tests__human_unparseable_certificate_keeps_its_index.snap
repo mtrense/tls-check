@@ -35,6 +35,7 @@ Certificate
      SHA-256   AB:CD:EF
   Trust        system store: not trusted (no path to a trusted root)
                Mozilla roots: trusted (CN=Example Root)
+  Revocation   unknown (not queried (--offline))
 
 Findings
   No findings
