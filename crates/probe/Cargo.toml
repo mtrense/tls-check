@@ -12,6 +12,8 @@ publish.workspace = true
 [dev-dependencies]
 # cross-check: rustls' server-side Acceptor must parse the ClientHellos built here
 rustls.workspace = true
+# self-signed certificate for the rustls server answering in the ServerHello parser tests
+tls-check-testkit.workspace = true
 
 [lints]
 workspace = true

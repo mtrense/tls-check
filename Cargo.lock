@@ -1893,6 +1893,7 @@ name = "tls-check-probe"
 version = "0.1.0"
 dependencies = [
  "rustls",
+ "tls-check-testkit",
 ]
 
 [[package]]
