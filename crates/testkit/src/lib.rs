@@ -3,6 +3,7 @@
 //! Panics freely: this crate is only used from tests.
 #![allow(clippy::missing_panics_doc, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod crl;
 mod http;
 pub mod ocsp;
 
@@ -139,8 +140,24 @@ impl Pki {
 
     /// Like [`Pki::new`], but the leaf names `url` as its OCSP responder (Authority Information Access).
     pub fn with_ocsp_url(names: &[&str], url: &str) -> Self {
+        Pki::with_revocation_urls(names, Some(url), &[])
+    }
+
+    /// Like [`Pki::new`], but the leaf names `url` as its CRL distribution point.
+    pub fn with_crl_url(names: &[&str], url: &str) -> Self {
+        Pki::with_revocation_urls(names, None, &[url])
+    }
+
+    /// Like [`Pki::new`], but the leaf names `ocsp` as its OCSP responder (Authority Information Access)
+    /// and `crls` as the URIs of one CRL distribution point (if any).
+    pub fn with_revocation_urls(names: &[&str], ocsp: Option<&str>, crls: &[&str]) -> Self {
         let mut params = leaf_params(names);
-        params.custom_extensions.push(ocsp::aia_extension(url));
+        if let Some(url) = ocsp {
+            params.custom_extensions.push(ocsp::aia_extension(url));
+        }
+        if !crls.is_empty() {
+            params.crl_distribution_points = vec![crl::distribution_point(crls)];
+        }
         Pki::from_ca_with_leaf_params(Ca::new(), &params)
     }
 

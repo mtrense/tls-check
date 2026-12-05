@@ -20,7 +20,7 @@ One handshake against one IP address:
 - **Handshake** – negotiated TLS version, cipher suite, key exchange group (incl. post-quantum hybrid `X25519MLKEM768`), ALPN protocol, stapled OCSP response, SCTs
 - **Certificate chain** – subject, SANs, issuer, serial, SHA-256 fingerprints, key type and size, signature algorithm, validity period and remaining lifetime, hostname match, chain order, missing intermediates, self-signed certificates
 - **Trust** – validated against both the operating system's trust store and the bundled Mozilla root set; any disagreement between the two is reported
-- **Revocation** – the stapled OCSP response (signature, validity period and status checked); online, the certificate's OCSP responder is queried when nothing usable is stapled
+- **Revocation** – the stapled OCSP response (signature, validity period and status checked); online, the certificate's OCSP responder is queried when nothing usable is stapled, and its CRL (`http://` distribution points; signature, validity period and scope checked) is downloaded when OCSP gives no answer (e.g. Let's Encrypt certificates name no OCSP responder)
 
 ### Full mode (`--full`)
 
@@ -157,8 +157,8 @@ Examples of findings:
 | CAA record does not permit the actual issuer | `WARN` |
 | DANE/TLSA record does not match | `CRIT` |
 | No HSTS header or `max-age` below 6 months (full mode, HTTP only) | `WARN` |
-| OCSP response invalid (stapled or from the responder), responder does not know the certificate | `WARN` |
-| No stapled OCSP response (certificate names a responder), OCSP responder unreachable, no SCTs | `INFO` |
+| OCSP response invalid (stapled or from the responder), responder does not know the certificate, downloaded CRL invalid | `WARN` |
+| No stapled OCSP response (certificate names a responder), OCSP responder unreachable, CRL download failed, no SCTs | `INFO` |
 
 Each finding carries a stable machine-readable ID (e.g. `cert.expired`, `kx.no_pq`) shown in the human output and in the `id` field of the JSON output; the complete list with descriptions is `FindingId` in `crates/model/src/finding_id.rs`.
 
@@ -166,7 +166,7 @@ Each finding carries a stable machine-readable ID (e.g. `cert.expired`, `kx.no_p
 
 `--json` prints the complete report as one pretty-printed JSON document on stdout (never colored); the exit code is the same as without `--json`. If the check cannot be performed (exit code `3`), stdout carries `{"schema_version": 1, "target": …, "error": {"kind": "dns"|"connect"|"starttls"|"handshake"|"trust_store"|"client_cert"|"runtime", "message": "<message>"}}` instead and the message is also printed to stderr. Usage errors (exit code `4`) print nothing on stdout.
 
-The report lists the target's `addresses` and one entry per checked address in `endpoints` (only the address connected to, or every address with `--all-ips`): `{"status": "checked", "peer", "connect_time_ms", "handshake", "chain", "trust", "revocation", "findings"}` (`revocation`: `{"status": "good"|"revoked"|"unknown", "source": "ocsp_stapled"|"ocsp_responder"|null, "ocsp_responder", "this_update", "next_update", "revoked_at", "revocation_reason", "detail"}`) or `{"status": "failed", "peer", "error": {"kind", "message"}}` (an unreachable or failing address with `--all-ips`, or a server not offering STARTTLS). Findings about one endpoint's handshake and certificates are in its `findings`; the top-level `findings` hold the rest (DNS, skipped or failed addresses, trust stores, differences between addresses). The exit code reflects all of them.
+The report lists the target's `addresses` and one entry per checked address in `endpoints` (only the address connected to, or every address with `--all-ips`): `{"status": "checked", "peer", "connect_time_ms", "handshake", "chain", "trust", "revocation", "findings"}` (`revocation`: `{"status": "good"|"revoked"|"unknown", "source": "ocsp_stapled"|"ocsp_responder"|"crl"|null, "ocsp_responder", "crl_distribution_point", "this_update", "next_update", "revoked_at", "revocation_reason", "detail"}`) or `{"status": "failed", "peer", "error": {"kind", "message"}}` (an unreachable or failing address with `--all-ips`, or a server not offering STARTTLS). Findings about one endpoint's handshake and certificates are in its `findings`; the top-level `findings` hold the rest (DNS, skipped or failed addresses, trust stores, differences between addresses). The exit code reflects all of them.
 
 Both documents start with `schema_version` (currently `1`), which is incremented on incompatible changes; new fields and new finding IDs do not change it. The formats are described by JSON Schemas (draft 2020-12) generated from the code: [`schema/report.schema.json`](schema/report.schema.json) and [`schema/error.schema.json`](schema/error.schema.json) (finding IDs with their descriptions included). Durations are fractional milliseconds (`connect_time_ms`, `handshake_time_ms`), timestamps RFC 3339 strings, TLS code points `{"id": <decimal>, "name": …}`.
 

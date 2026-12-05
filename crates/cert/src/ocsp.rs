@@ -17,7 +17,7 @@ use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::prelude::FromDer;
 
 /// Tolerated clock difference for `thisUpdate` lying in the future.
-const CLOCK_SKEW: Duration = Duration::from_mins(5);
+pub(crate) const CLOCK_SKEW: Duration = Duration::from_mins(5);
 
 /// The status of a certificate as stated by a verified OCSP response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +113,7 @@ impl fmt::Display for OcspError {
 
 impl std::error::Error for OcspError {}
 
-fn rfc3339(t: OffsetDateTime) -> String {
+pub(crate) fn rfc3339(t: OffsetDateTime) -> String {
     t.format(&Rfc3339).unwrap_or_else(|_| t.to_string())
 }
 
@@ -150,7 +150,7 @@ pub fn find_issuer(chain: &[CertificateDer<'_>]) -> Option<usize> {
 }
 
 /// Whether the signature of `cert` (DER) verifies with the key of `issuer` (DER).
-fn signed_by(cert: &[u8], issuer: &[u8]) -> bool {
+pub(crate) fn signed_by(cert: &[u8], issuer: &[u8]) -> bool {
     let parts = Reader::new(cert).single(0x30).and_then(|content| {
         let mut cert = Reader::new(content);
         let (tbs, _) = cert.read_with_header(0x30)?;

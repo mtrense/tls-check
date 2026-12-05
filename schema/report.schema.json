@@ -512,7 +512,7 @@
         },
         {
           "const": "cert.revoked",
-          "description": "`CRIT`: the leaf certificate is revoked (stated by a verified OCSP response)."
+          "description": "`CRIT`: the leaf certificate is revoked (stated by a verified OCSP response or CRL)."
         },
         {
           "const": "ocsp.not_stapled",
@@ -529,6 +529,14 @@
         {
           "const": "ocsp.query_failed",
           "description": "`INFO`: the OCSP responder could not be queried (unreachable, HTTP error, timeout)."
+        },
+        {
+          "const": "crl.invalid",
+          "description": "`WARN`: a downloaded CRL is unusable: malformed, issued by another CA, wrongly signed, outside its\n validity period, not covering the leaf or of an unsupported kind (e.g. delta CRL)."
+        },
+        {
+          "const": "crl.fetch_failed",
+          "description": "`INFO`: a CRL could not be downloaded (unreachable, HTTP error, timeout, too large, not `http://`)."
         }
       ],
       "type": "string"
@@ -703,8 +711,15 @@
       "type": "object"
     },
     "Revocation": {
-      "description": "Revocation status of the leaf certificate, from a stapled OCSP response or (online) the OCSP responder.",
+      "description": "Revocation status of the leaf certificate, from a stapled OCSP response or (online) the OCSP responder,\nelse (online) the CRL.",
       "properties": {
+        "crl_distribution_point": {
+          "description": "CRL distribution point of the leaf certificate: the one the status comes from, else the first one named\n(full names only); `None` if it names none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "detail": {
           "description": "Why the status is unknown (e.g. \"not queried (--offline)\"); `None` otherwise.",
           "type": [
@@ -781,6 +796,11 @@
         {
           "const": "ocsp_responder",
           "description": "The OCSP responder, queried by tls-check (online only).",
+          "type": "string"
+        },
+        {
+          "const": "crl",
+          "description": "The CRL, downloaded by tls-check when no OCSP answer was usable (online only).",
           "type": "string"
         }
       ]

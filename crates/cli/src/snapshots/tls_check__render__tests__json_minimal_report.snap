@@ -45,6 +45,7 @@ expression: render_json(&minimal_report())
         "status": "unknown",
         "source": null,
         "ocsp_responder": "http://ocsp.example.test",
+        "crl_distribution_point": null,
         "this_update": null,
         "next_update": null,
         "revoked_at": null,

@@ -541,6 +541,15 @@ mod tests {
             ),
             (
                 Revocation {
+                    status: RevocationStatus::Good,
+                    source: Some(RevocationSource::Crl),
+                    next_update: at,
+                    ..Revocation::default()
+                },
+                "good (CRL, next update 2026-11-01 08:00:00 UTC)",
+            ),
+            (
+                Revocation {
                     status: RevocationStatus::Revoked,
                     source: Some(RevocationSource::OcspStapled),
                     revoked_at: at,

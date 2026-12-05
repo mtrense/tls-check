@@ -28,7 +28,7 @@ use tls_check_net::{
     Resolution, StartTlsError, SystemResolver,
 };
 pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family, Policy};
-use tls_check_online::OcspClient;
+use tls_check_online::{CrlClient, OcspClient};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -404,16 +404,19 @@ impl<C: Connector> EndpointCheck<'_, C> {
         let validity_findings = cert::check_chain_validity(&chain, now);
         let trust = cert::check_trust(&handshaken.chain, &self.stores.stores, now);
         cert::relax_self_signed(&mut structure_findings, &trust);
-        let responder =
+        let lookups =
             options.policy.third_party().map_err(|_| "not queried (--offline)".to_owned()).and_then(
                 |third_party| {
-                    OcspClient::new(third_party, options.timeout).map_err(|e| format!("not queried ({e})"))
+                    let ocsp = OcspClient::new(third_party, options.timeout);
+                    let crl = CrlClient::new(third_party, options.timeout);
+                    ocsp.and_then(|ocsp| Ok(revocation::Online { ocsp, crl: crl? }))
+                        .map_err(|e| format!("not queried ({e})"))
                 },
             );
         let (revocation, revocation_findings) = revocation::check(
             &handshaken.chain,
             negotiated.ocsp_response.as_deref(),
-            responder.as_ref().map_err(String::as_str),
+            lookups.as_ref().map_err(String::as_str),
             now,
         )
         .await;
@@ -2022,6 +2025,46 @@ mod tests {
         let exchange = responder.join().unwrap();
         assert_eq!(exchange.request_line, "POST /ocsp HTTP/1.1");
         assert_eq!(exchange.body, cert::ocsp_request(&pki.leaf, &pki.intermediate).unwrap());
+    }
+
+    /// Needs local port binding (not available in every sandbox).
+    #[tokio::test]
+    async fn online_the_crl_is_downloaded_without_ocsp_responder() {
+        let listener = testkit::HttpListener::bind();
+        let url = format!("http://127.0.0.1:{}/1.crl", listener.port());
+        let pki = testkit::Pki::with_crl_url(&["example.com"], &url);
+        let crl = testkit::crl::Crl {
+            leaf_revoked: Some((time::macros::datetime!(2026-11-01 08:00 UTC), Some(1))),
+            ..testkit::crl::Crl::new(
+                time::macros::datetime!(2026-12-04 00:00 UTC),
+                time::macros::datetime!(2026-12-11 00:00 UTC),
+            )
+        };
+        let server = listener.respond(200, "application/pkix-crl", pki.crl(&crl));
+        let identity = pki.identity(&[&pki.leaf, &pki.intermediate]);
+        let stores = trusting(&identity);
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        let options = Options { policy: Policy::Online, ..options() };
+
+        let report = quick_with(
+            || Ok(dns_v4("192.0.2.1")),
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options,
+            &stores,
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ids(&report), ["cert.revoked"]);
+        let revocation = &endpoint(&report).revocation;
+        assert_eq!(revocation.status, tls_check_model::RevocationStatus::Revoked);
+        assert_eq!(revocation.source, Some(tls_check_model::RevocationSource::Crl));
+        assert_eq!(revocation.crl_distribution_point.as_deref(), Some(url.as_str()));
+        assert_eq!(server.join().unwrap().request_line, "GET /1.crl HTTP/1.1");
     }
 
     #[test]

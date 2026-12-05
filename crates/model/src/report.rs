@@ -264,7 +264,8 @@ pub struct Validity {
     pub not_after: OffsetDateTime,
 }
 
-/// Revocation status of the leaf certificate, from a stapled OCSP response or (online) the OCSP responder.
+/// Revocation status of the leaf certificate, from a stapled OCSP response or (online) the OCSP responder,
+/// else (online) the CRL.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Revocation {
     pub status: RevocationStatus,
@@ -272,6 +273,9 @@ pub struct Revocation {
     pub source: Option<RevocationSource>,
     /// OCSP responder named by the leaf certificate (Authority Information Access); `None` if it names none.
     pub ocsp_responder: Option<String>,
+    /// CRL distribution point of the leaf certificate: the one the status comes from, else the first one named
+    /// (full names only); `None` if it names none.
+    pub crl_distribution_point: Option<String>,
     /// Time the status was known to be correct (`thisUpdate`).
     #[serde(with = "time::serde::rfc3339::option")]
     #[schemars(with = "Option<Rfc3339>")]
@@ -319,6 +323,8 @@ pub enum RevocationSource {
     OcspStapled,
     /// The OCSP responder, queried by tls-check (online only).
     OcspResponder,
+    /// The CRL, downloaded by tls-check when no OCSP answer was usable (online only).
+    Crl,
 }
 
 impl fmt::Display for RevocationSource {
@@ -326,6 +332,7 @@ impl fmt::Display for RevocationSource {
         f.pad(match self {
             RevocationSource::OcspStapled => "stapled OCSP response",
             RevocationSource::OcspResponder => "OCSP responder",
+            RevocationSource::Crl => "CRL",
         })
     }
 }
@@ -737,6 +744,7 @@ mod tests {
             status: RevocationStatus::Revoked,
             source: Some(RevocationSource::OcspStapled),
             ocsp_responder: Some("http://ocsp.example.test".into()),
+            crl_distribution_point: Some("http://crl.example.test/1.crl".into()),
             this_update: OffsetDateTime::from_unix_timestamp(1_767_225_600).ok(),
             next_update: None,
             revoked_at: OffsetDateTime::from_unix_timestamp(1_767_225_600).ok(),
@@ -750,6 +758,7 @@ mod tests {
                 "status": "revoked",
                 "source": "ocsp_stapled",
                 "ocsp_responder": "http://ocsp.example.test",
+                "crl_distribution_point": "http://crl.example.test/1.crl",
                 "this_update": "2026-01-01T00:00:00Z",
                 "next_update": null,
                 "revoked_at": "2026-01-01T00:00:00Z",
@@ -764,6 +773,7 @@ mod tests {
             (&serde_json::json!("unknown"), &serde_json::Value::Null)
         );
         assert_eq!(serde_json::to_value(RevocationSource::OcspResponder).unwrap(), "ocsp_responder");
+        assert_eq!(serde_json::to_value(RevocationSource::Crl).unwrap(), "crl");
     }
 
     #[test]
@@ -773,6 +783,7 @@ mod tests {
         assert_eq!(RevocationStatus::Unknown.to_string(), "unknown");
         assert_eq!(RevocationSource::OcspStapled.to_string(), "stapled OCSP response");
         assert_eq!(RevocationSource::OcspResponder.to_string(), "OCSP responder");
+        assert_eq!(RevocationSource::Crl.to_string(), "CRL");
     }
 
     #[test]

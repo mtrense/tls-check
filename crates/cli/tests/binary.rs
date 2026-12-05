@@ -275,6 +275,19 @@ fn live_quick_check() {
     assert!(stdout.contains("\n  Version      TLSv1."), "{stdout}");
 }
 
+/// `revoked.badssl.com` serves a deliberately revoked Let's Encrypt certificate, which names no OCSP
+/// responder: only the CRL tells.
+#[test]
+#[ignore = "needs internet access"]
+fn live_revoked_certificate_is_found_via_the_crl() {
+    let out = tls_check(&["--no-color", "revoked.badssl.com"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("\n  Revocation   revoked "), "{stdout}");
+    assert!(stdout.contains(" (CRL)\n"), "{stdout}");
+    assert!(stdout.contains("(cert.revoked)"), "{stdout}");
+}
+
 #[test]
 fn alpn_list_is_offered_and_the_selected_protocol_shown() {
     let identity = testkit::with_intermediate(&["127.0.0.1"]);

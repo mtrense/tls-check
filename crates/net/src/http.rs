@@ -1,4 +1,4 @@
-//! Plain-HTTP client for third-party lookups (OCSP, later CRL and AIA), obtainable only through
+//! Plain-HTTP client for third-party lookups (OCSP, CRL, later AIA), obtainable only through
 //! [`ThirdParty::http`](crate::ThirdParty::http).
 //!
 //! Only `http://` URLs are supported: OCSP, CRL and AIA URLs are plain HTTP by convention (RFC 5280,
@@ -7,7 +7,7 @@
 use std::fmt;
 use std::time::Duration;
 
-/// Largest response body accepted.
+/// Largest response body accepted by [`Http::post`].
 pub const MAX_BODY: usize = 1024 * 1024;
 
 /// An HTTP request to a third-party host failed.
@@ -23,8 +23,8 @@ pub enum HttpError {
     Timeout(Duration),
     /// The server answered with a non-success status.
     Status(u16),
-    /// The response body exceeds [`MAX_BODY`].
-    TooLarge,
+    /// The response body exceeds the limit (in bytes).
+    TooLarge(usize),
 }
 
 impl fmt::Display for HttpError {
@@ -37,7 +37,7 @@ impl fmt::Display for HttpError {
             HttpError::Request(reason) => f.write_str(reason),
             HttpError::Timeout(timeout) => write!(f, "no response within {}s", timeout.as_secs_f64()),
             HttpError::Status(status) => write!(f, "HTTP status {status}"),
-            HttpError::TooLarge => write!(f, "response larger than {MAX_BODY} bytes"),
+            HttpError::TooLarge(limit) => write!(f, "response larger than {limit} bytes"),
         }
     }
 }
@@ -61,7 +61,8 @@ impl Http {
         Ok(Http { client, timeout })
     }
 
-    /// POSTs `body` with `content_type` to `url`; returns the response body of a success status.
+    /// POSTs `body` with `content_type` to `url`; returns the response body (at most [`MAX_BODY`] bytes) of a
+    /// success status.
     ///
     /// # Errors
     ///
@@ -70,14 +71,32 @@ impl Http {
     pub async fn post(&self, url: &str, content_type: &str, body: Vec<u8>) -> Result<Vec<u8>, HttpError> {
         let url = check_url(url)?;
         let request = self.client.post(url).header(reqwest::header::CONTENT_TYPE, content_type).body(body);
+        self.send(request, MAX_BODY).await
+    }
+
+    /// GETs `url`; returns the response body (at most `max_body` bytes) of a success status.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError`] if the URL is unusable, the request fails or times out, the status is no success or the
+    /// body is too large.
+    pub async fn get(&self, url: &str, max_body: usize) -> Result<Vec<u8>, HttpError> {
+        let url = check_url(url)?;
+        self.send(self.client.get(url), max_body).await
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder, max_body: usize) -> Result<Vec<u8>, HttpError> {
         let mut response = request.send().await.map_err(|e| self.error(&e))?;
         if !response.status().is_success() {
             return Err(HttpError::Status(response.status().as_u16()));
         }
+        if response.content_length().is_some_and(|length| length > max_body as u64) {
+            return Err(HttpError::TooLarge(max_body));
+        }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| self.error(&e))? {
-            if body.len() + chunk.len() > MAX_BODY {
-                return Err(HttpError::TooLarge);
+            if body.len() + chunk.len() > max_body {
+                return Err(HttpError::TooLarge(max_body));
             }
             body.extend_from_slice(&chunk);
         }
@@ -129,6 +148,10 @@ mod tests {
             http.post("https://ocsp.example.test/", "a/b", Vec::new()).await,
             Err(HttpError::UnsupportedScheme("https".into()))
         );
+        assert_eq!(
+            http.get("ldap://crl.example.test/", 1).await,
+            Err(HttpError::UnsupportedScheme("ldap".into()))
+        );
     }
 
     #[test]
@@ -139,7 +162,7 @@ mod tests {
             (HttpError::Request("connection refused".into()), "connection refused"),
             (HttpError::Timeout(Duration::from_millis(1500)), "no response within 1.5s"),
             (HttpError::Status(503), "HTTP status 503"),
-            (HttpError::TooLarge, "response larger than 1048576 bytes"),
+            (HttpError::TooLarge(1024), "response larger than 1024 bytes"),
         ];
         for (error, message) in messages {
             assert_eq!(error.to_string(), message);
@@ -176,7 +199,24 @@ mod tests {
         async fn too_large_body() {
             let (port, _server) = http_responder(200, "a/b", vec![0; MAX_BODY + 1]);
             let result = http().post(&format!("http://127.0.0.1:{port}/"), "a/b", Vec::new()).await;
-            assert_eq!(result, Err(HttpError::TooLarge));
+            assert_eq!(result, Err(HttpError::TooLarge(MAX_BODY)));
+        }
+
+        #[tokio::test]
+        async fn gets_the_url_and_returns_the_response() {
+            let (port, server) = http_responder(200, "application/pkix-crl", b"list".to_vec());
+            let body = http().get(&format!("http://127.0.0.1:{port}/a.crl"), 4).await.unwrap();
+            assert_eq!(body, b"list");
+            let exchange = server.join().unwrap();
+            assert_eq!(exchange.request_line, "GET /a.crl HTTP/1.1");
+            assert!(exchange.header("user-agent").unwrap().starts_with("tls-check/"));
+        }
+
+        #[tokio::test]
+        async fn get_limits_the_body() {
+            let (port, _server) = http_responder(200, "a/b", vec![0; 5]);
+            let result = http().get(&format!("http://127.0.0.1:{port}/"), 4).await;
+            assert_eq!(result, Err(HttpError::TooLarge(4)));
         }
 
         #[tokio::test]

@@ -7,6 +7,7 @@
 //! [`check_chain_validity`], and trust validation against the system store, the Mozilla roots or
 //! `--ca-file`, see [`check_trust`], and the evaluation of OCSP responses, see [`evaluate_ocsp`].
 
+mod crl;
 mod expiry;
 mod hostname;
 mod ocsp;
@@ -15,6 +16,7 @@ mod strength;
 mod structure;
 mod trust;
 
+pub use crl::{CrlError, CrlStatus, crl_distribution_points, evaluate_crl};
 pub use expiry::{ExpiryThresholds, check_chain_validity, check_expiry};
 pub use hostname::check_hostname;
 pub use ocsp::{
