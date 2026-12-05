@@ -47,7 +47,7 @@
         },
         {
           "const": "starttls",
-          "description": "The STARTTLS dialog before the handshake failed.",
+          "description": "The STARTTLS dialog before the handshake failed (a server not offering STARTTLS is a failed endpoint\nwith this kind, not an error).",
           "type": "string"
         },
         {

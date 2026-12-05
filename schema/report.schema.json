@@ -334,7 +334,7 @@
         },
         {
           "const": "starttls",
-          "description": "The STARTTLS dialog before the handshake failed.",
+          "description": "The STARTTLS dialog before the handshake failed (a server not offering STARTTLS is a failed endpoint\nwith this kind, not an error).",
           "type": "string"
         },
         {
@@ -345,7 +345,7 @@
       ]
     },
     "FailedEndpoint": {
-      "description": "An address that could not be checked (only with `--all-ips`; reported as an `ip.failed` finding too).",
+      "description": "An address that could not be checked: with `--all-ips` (reported as an `ip.failed` finding too), or a\nserver not offering STARTTLS (reported as a `starttls.not_offered` finding too, also without `--all-ips`).",
       "properties": {
         "error": {
           "$ref": "#/$defs/ErrorInfo"
@@ -400,6 +400,10 @@
         {
           "const": "tcp.unreachable_address",
           "description": "`INFO`: some addresses could not be connected to before one succeeded."
+        },
+        {
+          "const": "starttls.not_offered",
+          "description": "`CRIT`: the server does not offer the STARTTLS upgrade (capability not advertised, upgrade command\n refused, IMAP `PREAUTH`, LDAP `resultCode` other than 0, PostgreSQL `N`); the address is reported as\n failed, there is no handshake."
         },
         {
           "const": "ip.failed",
@@ -800,14 +804,14 @@
       "type": "array"
     },
     "endpoints": {
-      "description": "Checked addresses: the first reachable one, or every address with `--all-ips` (in `addresses` order).",
+      "description": "Checked addresses: the first reachable one, or every address with `--all-ips` (in `addresses` order);\nfailed if the check of that address failed (`--all-ips`) or it does not offer STARTTLS.",
       "items": {
         "$ref": "#/$defs/Endpoint"
       },
       "type": "array"
     },
     "findings": {
-      "description": "Findings not tied to a single endpoint: DNS, skipped addresses, trust stores, failed addresses and\ndifferences between addresses. Each endpoint's own findings are in its `findings`.",
+      "description": "Findings not tied to a single endpoint: DNS, skipped addresses, trust stores, failed addresses (also\nSTARTTLS not offered) and differences between addresses. Each endpoint's own findings are in its `findings`.",
       "items": {
         "$ref": "#/$defs/Finding"
       },

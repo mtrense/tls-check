@@ -353,7 +353,8 @@ pub struct CheckedEndpoint {
     pub findings: Vec<Finding>,
 }
 
-/// An address that could not be checked (only with `--all-ips`; reported as an `ip.failed` finding too).
+/// An address that could not be checked: with `--all-ips` (reported as an `ip.failed` finding too), or a
+/// server not offering STARTTLS (reported as a `starttls.not_offered` finding too, also without `--all-ips`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FailedEndpoint {
     /// Address and port tried.
@@ -371,10 +372,11 @@ pub struct Report {
     /// Addresses of the target: all the hostname resolved to (after `-4`/`-6`), the IP-literal target or the
     /// `--ip` address.
     pub addresses: Vec<IpAddr>,
-    /// Checked addresses: the first reachable one, or every address with `--all-ips` (in `addresses` order).
+    /// Checked addresses: the first reachable one, or every address with `--all-ips` (in `addresses` order);
+    /// failed if the check of that address failed (`--all-ips`) or it does not offer STARTTLS.
     pub endpoints: Vec<Endpoint>,
-    /// Findings not tied to a single endpoint: DNS, skipped addresses, trust stores, failed addresses and
-    /// differences between addresses. Each endpoint's own findings are in its `findings`.
+    /// Findings not tied to a single endpoint: DNS, skipped addresses, trust stores, failed addresses (also
+    /// STARTTLS not offered) and differences between addresses. Each endpoint's own findings are in its `findings`.
     pub findings: Vec<Finding>,
     /// Only set in full mode.
     pub grade: Option<Grade>,
@@ -418,7 +420,8 @@ pub enum ErrorKind {
     Dns,
     /// No address could be connected to.
     Connect,
-    /// The STARTTLS dialog before the handshake failed.
+    /// The STARTTLS dialog before the handshake failed (a server not offering STARTTLS is a failed endpoint
+    /// with this kind, not an error).
     #[serde(rename = "starttls")]
     StartTls,
     /// The TLS handshake failed.

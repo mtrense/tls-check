@@ -207,7 +207,9 @@ pub fn quick_blocking(target: &Target, options: &Options) -> Result<Report, Chec
 /// # Errors
 ///
 /// With `--all-ips`, connection and handshake errors abort only if every address fails.
-/// [`CheckError`] if `--ca-file` or `--client-cert`/`--client-key` cannot be used, or resolution, connection or handshake fails.
+/// [`CheckError`] if `--ca-file` or `--client-cert`/`--client-key` cannot be used, or resolution, connection,
+/// the STARTTLS dialog or the handshake fails. A server not offering STARTTLS is no error but a failed
+/// endpoint with a `starttls.not_offered` finding.
 pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckError> {
     let stores = TrustStores::load(options.ca_file.as_deref())?;
     let client = options.client_cert.as_ref().map(ClientIdentity::from_pem_files).transpose()?;
@@ -279,7 +281,11 @@ async fn quick_with<C: Connector, L: Lookup>(
         }
         for (result, &ip) in results.into_iter().zip(&resolution.addresses) {
             report.endpoints.push(match result {
-                Ok((endpoint, _)) => Endpoint::Checked(endpoint),
+                // A single address: no connection findings, only `starttls.not_offered`.
+                Ok((endpoint, findings)) => {
+                    report.findings.extend(findings);
+                    endpoint
+                }
                 Err(error) => {
                     let peer = SocketAddr::new(ip, target.port);
                     report.findings.push(failed_finding(peer, &error));
@@ -294,7 +300,7 @@ async fn quick_with<C: Connector, L: Lookup>(
     } else {
         let (endpoint, connection_findings) = check.run(&resolution.addresses).await?;
         report.findings.extend(connection_findings);
-        report.endpoints.push(Endpoint::Checked(endpoint));
+        report.endpoints.push(endpoint);
     }
     report.findings.extend(stores.findings.iter().cloned());
     report.addresses = resolution.addresses;
@@ -337,12 +343,13 @@ struct EndpointCheck<'a, C> {
 impl<C: Connector> EndpointCheck<'_, C> {
     /// Connects to the first reachable of `addresses`, performs one handshake and judges the chain.
     ///
-    /// Returns the endpoint and the connection findings (`tcp.unreachable_address`), which belong to the
-    /// report rather than the endpoint.
-    async fn run(&self, addresses: &[IpAddr]) -> Result<(CheckedEndpoint, Vec<Finding>), CheckError> {
+    /// Returns the endpoint and the findings that belong to the report rather than the endpoint: the
+    /// connection findings (`tcp.unreachable_address`) and, if the server does not offer STARTTLS,
+    /// `starttls.not_offered` with a failed endpoint (no handshake happens).
+    async fn run(&self, addresses: &[IpAddr]) -> Result<(Endpoint, Vec<Finding>), CheckError> {
         let (target, options, now) = (self.target, self.options, self.now);
         let connected = self.connector.connect(addresses, target.port, options.timeout).await?;
-        let connection_findings = connected.findings();
+        let mut connection_findings = connected.findings();
         let (peer, connect_time) = (connected.peer, connected.connect_time);
         let server_name = match &options.sni {
             Sni::Name(name) => Host::Name(name.clone()),
@@ -351,10 +358,23 @@ impl<C: Connector> EndpointCheck<'_, C> {
         let starttls = options.starttls.protocol(target.port);
         let stream = match starttls {
             Some(protocol) => {
-                net::upgrade(connected.stream, options.timeout, async |c| {
+                let upgraded = net::upgrade(connected.stream, options.timeout, async |c| {
                     starttls_dialog(c, protocol, &options.ehlo_name, &server_name).await
                 })
-                .await?
+                .await;
+                match upgraded {
+                    Ok(stream) => stream,
+                    Err(StartTlsError::NotOffered(reply)) => {
+                        connection_findings.push(not_offered_finding(peer, protocol, &reply));
+                        let error = CheckError::StartTls(StartTlsError::NotOffered(reply));
+                        let endpoint = Endpoint::Failed(FailedEndpoint {
+                            peer,
+                            error: ErrorInfo { kind: error.kind(), message: error.to_string() },
+                        });
+                        return Ok((endpoint, connection_findings));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             None => connected.stream,
         };
@@ -397,8 +417,17 @@ impl<C: Connector> EndpointCheck<'_, C> {
             trust: trust.results,
             findings,
         };
-        Ok((endpoint, connection_findings))
+        Ok((Endpoint::Checked(endpoint), connection_findings))
     }
+}
+
+/// `starttls.not_offered` (`CRIT`): `peer` answered the `protocol` upgrade with `reply`.
+fn not_offered_finding(peer: SocketAddr, protocol: StartTls, reply: &str) -> Finding {
+    Finding::new(FindingId::StarttlsNotOffered, Severity::Crit, format!("{peer} does not offer STARTTLS"))
+        .with_detail(format!(
+            "{} reply: {reply:?}; clients cannot upgrade this connection to TLS",
+            protocol.name()
+        ))
 }
 
 /// Runs the plaintext dialog of `protocol`; the XMPP service domain is the server name (`--sni` or the
@@ -614,13 +643,17 @@ mod tests {
         async fn connect(
             &self,
             addresses: &[IpAddr],
-            _port: u16,
+            port: u16,
             _timeout: Duration,
         ) -> Result<Connected<DuplexStream>, ConnectError> {
             self.asked.lock().unwrap().push(addresses.to_vec());
             let mut results = self.results.lock().unwrap();
             let index = results.iter().position(|(ip, _)| addresses == [*ip]).expect("prepared address");
-            results.remove(index).1
+            // prepared for port 443; the peer follows the requested port
+            results
+                .remove(index)
+                .1
+                .map(|connected| Connected { peer: SocketAddr::new(connected.peer.ip(), port), ..connected })
         }
     }
 
@@ -1420,18 +1453,81 @@ mod tests {
         assert_eq!(served.unwrap().received, Vec::<u8>::new());
     }
 
+    /// SMTP server whose `EHLO` reply lacks `STARTTLS`.
+    const SMTP_WITHOUT_STARTTLS: [testkit::Step; 3] = [
+        testkit::Step::Send(b"220 mail.example ESMTP\r\n"),
+        testkit::Step::Expect(b"EHLO localhost\r\n"),
+        testkit::Step::Send(b"250 mail.example\r\n"),
+    ];
+
     #[tokio::test]
-    async fn failed_starttls_dialog_is_a_check_error() {
-        let steps = [
-            testkit::Step::Send(b"220 mail.example ESMTP\r\n"),
-            testkit::Step::Expect(b"EHLO localhost\r\n"),
-            testkit::Step::Send(b"250 mail.example\r\n"),
-        ];
+    async fn starttls_not_offered_is_a_critical_finding_of_a_failed_endpoint() {
+        let (result, _) = check_starttls("example.com:25", &SMTP_WITHOUT_STARTTLS, options()).await;
+        let report = result.unwrap();
+
+        assert_eq!(report.addresses, ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        let [Endpoint::Failed(failed)] = report.endpoints.as_slice() else {
+            panic!("{:?}", report.endpoints)
+        };
+        assert_eq!(failed.peer, "192.0.2.1:25".parse().unwrap());
+        assert_eq!(failed.error.kind, ErrorKind::StartTls);
+        assert_eq!(failed.error.message, "STARTTLS: not offered by the server: \"250 mail.example\"");
+        assert_eq!(
+            report.findings,
+            [Finding::new(
+                FindingId::StarttlsNotOffered,
+                Severity::Crit,
+                "192.0.2.1:25 does not offer STARTTLS"
+            )
+            .with_detail("smtp reply: \"250 mail.example\"; clients cannot upgrade this connection to TLS")]
+        );
+        assert_eq!(report.worst_severity(), Some(Severity::Crit));
+    }
+
+    #[tokio::test]
+    async fn other_starttls_failures_are_check_errors() {
+        let steps = [testkit::Step::Send(b"554 go away\r\n")];
         let (result, _) = check_starttls("example.com:25", &steps, options()).await;
         let error = result.unwrap_err();
-        assert!(matches!(error, CheckError::StartTls(StartTlsError::NotOffered(_))), "{error:?}");
+        assert!(matches!(error, CheckError::StartTls(StartTlsError::Unexpected(_))), "{error:?}");
         assert_eq!(error.kind(), ErrorKind::StartTls);
-        assert_eq!(error.to_string(), "STARTTLS: not offered by the server: \"250 mail.example\"");
+    }
+
+    #[tokio::test]
+    async fn all_ips_reports_starttls_not_offered_per_address() {
+        let config = || testkit::server_config(testkit::self_signed(&["example.com"]), &[&TLS13]);
+        let (offering, _s1) = testkit::serve_after(&SMTP_DIALOG, config());
+        let (refusing, _s2) = testkit::serve_after(&SMTP_WITHOUT_STARTTLS, config());
+        let connector =
+            PerAddressConnector::new().serving("192.0.2.1", offering).serving("192.0.2.2", refusing);
+        let lookup = dns(&["192.0.2.1", "192.0.2.2"], &[]);
+        let target: Target = "example.com:25".parse().unwrap();
+
+        let report = quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(status(&report), [("192.0.2.1:25".into(), true), ("192.0.2.2:25".into(), false)]);
+        let global: Vec<_> = report.findings.iter().map(|f| (f.id.as_str(), f.severity)).collect();
+        assert_eq!(global, [("starttls.not_offered", Severity::Crit)]);
+        assert_eq!(report.findings[0].title, "192.0.2.2:25 does not offer STARTTLS");
+    }
+
+    #[tokio::test]
+    async fn all_ips_with_starttls_not_offered_anywhere_is_a_report() {
+        let config = || testkit::server_config(testkit::self_signed(&["example.com"]), &[&TLS13]);
+        let (first, _s1) = testkit::serve_after(&SMTP_WITHOUT_STARTTLS, config());
+        let (second, _s2) = testkit::serve_after(&SMTP_WITHOUT_STARTTLS, config());
+        let connector = PerAddressConnector::new().serving("192.0.2.1", first).serving("192.0.2.2", second);
+        let lookup = dns(&["192.0.2.1", "192.0.2.2"], &[]);
+        let target: Target = "example.com:25".parse().unwrap();
+
+        let report = quick_with(|| Ok(lookup), &connector, &target, &all_ips(), &no_stores(), now(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(status(&report), [("192.0.2.1:25".into(), false), ("192.0.2.2:25".into(), false)]);
+        assert_eq!(ids(&report), ["starttls.not_offered", "starttls.not_offered"]);
     }
 
     #[test]

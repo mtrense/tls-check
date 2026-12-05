@@ -97,6 +97,8 @@ STARTTLS is selected automatically for well-known ports and can always be overri
 
 Ports with implicit TLS (443, 465, 993, 995, 636, …) use direct TLS. For XMPP, the stream is opened to the `--sni` name if given, otherwise to the target host.
 
+A server that does not offer the upgrade (capability not advertised, upgrade command refused, IMAP `PREAUTH`, LDAP error result, PostgreSQL `N`) is a `CRIT` finding `starttls.not_offered`; the address is listed as failed (`"status": "failed"`, error kind `starttls`) as there is no handshake to check. Any other STARTTLS failure (timeout, unexpected reply, data injected after the go-ahead) means the check failed (exit code `3`).
+
 ### Examples
 
 ```sh
@@ -147,6 +149,7 @@ Examples of findings:
 | TLS 1.3 not supported | `WARN` |
 | No post-quantum hybrid key exchange (`X25519MLKEM768`) | `WARN` |
 | RSA key < 2048 bit, SHA-1 signature on a non-root certificate | `CRIT` |
+| Server on a STARTTLS port does not offer STARTTLS | `CRIT` |
 | Handshake signature does not verify against the leaf certificate's key (server uses a key that does not belong to its certificate) | `CRIT` |
 | Missing intermediate certificate that could be fetched via AIA (online mode), wrong chain order | `WARN` |
 | Trusted by the system store but not by Mozilla (or vice versa) | `WARN` |
@@ -159,9 +162,9 @@ Each finding carries a stable machine-readable ID (e.g. `cert.expired`, `kx.no_p
 
 ### JSON output
 
-`--json` prints the complete report as one pretty-printed JSON document on stdout (never colored); the exit code is the same as without `--json`. If the check cannot be performed (exit code `3`), stdout carries `{"schema_version": 1, "target": …, "error": {"kind": "dns"|"connect"|"handshake"|"trust_store"|"client_cert"|"runtime", "message": "<message>"}}` instead and the message is also printed to stderr. Usage errors (exit code `4`) print nothing on stdout.
+`--json` prints the complete report as one pretty-printed JSON document on stdout (never colored); the exit code is the same as without `--json`. If the check cannot be performed (exit code `3`), stdout carries `{"schema_version": 1, "target": …, "error": {"kind": "dns"|"connect"|"starttls"|"handshake"|"trust_store"|"client_cert"|"runtime", "message": "<message>"}}` instead and the message is also printed to stderr. Usage errors (exit code `4`) print nothing on stdout.
 
-The report lists the target's `addresses` and one entry per checked address in `endpoints` (only the address connected to, or every address with `--all-ips`): `{"status": "checked", "peer", "connect_time_ms", "handshake", "chain", "trust", "findings"}` or `{"status": "failed", "peer", "error": {"kind", "message"}}`. Findings about one endpoint's handshake and certificates are in its `findings`; the top-level `findings` hold the rest (DNS, skipped or failed addresses, trust stores, differences between addresses). The exit code reflects all of them.
+The report lists the target's `addresses` and one entry per checked address in `endpoints` (only the address connected to, or every address with `--all-ips`): `{"status": "checked", "peer", "connect_time_ms", "handshake", "chain", "trust", "findings"}` or `{"status": "failed", "peer", "error": {"kind", "message"}}` (an unreachable or failing address with `--all-ips`, or a server not offering STARTTLS). Findings about one endpoint's handshake and certificates are in its `findings`; the top-level `findings` hold the rest (DNS, skipped or failed addresses, trust stores, differences between addresses). The exit code reflects all of them.
 
 Both documents start with `schema_version` (currently `1`), which is incremented on incompatible changes; new fields and new finding IDs do not change it. The formats are described by JSON Schemas (draft 2020-12) generated from the code: [`schema/report.schema.json`](schema/report.schema.json) and [`schema/error.schema.json`](schema/error.schema.json) (finding IDs with their descriptions included). Durations are fractional milliseconds (`connect_time_ms`, `handshake_time_ms`), timestamps RFC 3339 strings, TLS code points `{"id": <decimal>, "name": …}`.
 
