@@ -348,17 +348,21 @@ Demo: `tls-check revoked.badssl.com` → `Revocation  revoked … keyCompromise 
 
 ## M7 – Full scan: raw prober
 
-- [ ] `probe`: ClientHello builder: arbitrary record/handshake version, cipher list, extensions (SNI, supported_groups, signature_algorithms, supported_versions, key_share, ec_point_formats, renegotiation_info, compression)
-- [ ] `probe`: ServerHello / HelloRetryRequest / alert parser (incl. SSLv3)
+- [x] `probe`: ClientHello builder: arbitrary record/handshake version, cipher list, extensions (SNI, supported_groups, signature_algorithms, supported_versions, key_share, ec_point_formats, renegotiation_info, compression)
+- [ ] `probe`: ServerHello / HelloRetryRequest / alert parser (incl. SSLv3) (rustls is already a dev-dependency of `probe`; its client side could produce real ServerHellos for parser tests via an in-memory `ServerConnection`)
 - [ ] `model`: cipher suite registry (IANA IDs, names, kx/auth/enc/mac properties, weakness classification); replace or back `model::CodePoint` in `Handshake` (version/cipher suite/group) with the registry types, keeping the JSON shape stable
-- [ ] `probe`: protocol version enumeration: SSLv3, TLS 1.0, 1.1, 1.2, 1.3
+- [ ] `probe`: protocol version enumeration: SSLv3, TLS 1.0, 1.1, 1.2, 1.3 (the builder takes the `random` and key share bytes as given, no RNG or key generation in `probe` yet: X25519 accepts any 32 bytes, NIST curves need a valid point (e.g. the generator), ML-KEM hybrids a valid encapsulation key (aws-lc-rs) — or send an empty `key_share` and accept a `HelloRetryRequest` as "TLS 1.3 supported"; some servers (F5) hang on ClientHellos of 256–511 bytes, pad with `Extension::Padding` to ≥ 512 like browsers do; SSLv3 hellos: no extensions, the block is then omitted entirely)
 - [ ] `probe`: cipher suite enumeration per version (iterative removal of the accepted suite), server preference detection
 - [ ] `probe`: supported groups enumeration (incl. `X25519MLKEM768`, finite-field DHE groups and DH parameter size)
 - [ ] `probe`: signature algorithm enumeration
-- [ ] `probe`: secure renegotiation and TLS compression detection
-- [ ] `probe` + `engine`: SCTs from the TLS extension (`signed_certificate_timestamp`, RFC 6962 §3.3.1): request it in a ClientHello and read the `Certificate` message (TLS 1.3: per-certificate extension; TLS 1.2: ServerHello extension) — rustls does not request them, so `engine::ct::collect` sees embedded and stapled SCTs only; add `model::SctSource::TlsExtension` and count them like stapled ones in `engine::ct` (policy: 2 from 2 operators)
+- [ ] `probe`: secure renegotiation and TLS compression detection (builder: `Extension::RenegotiationInfo(vec![])` or the SCSV `0x00ff` in `cipher_suites`; `compression_methods: vec![1, 0]` offers DEFLATE)
+- [ ] `probe` + `engine`: SCTs from the TLS extension (`signed_certificate_timestamp`, RFC 6962 §3.3.1): request it in a ClientHello (builder: `Extension::Raw { kind: 18, data: vec![] }`) and read the `Certificate` message (TLS 1.3: per-certificate extension; TLS 1.2: ServerHello extension) — rustls does not request them, so `engine::ct::collect` sees embedded and stapled SCTs only; add `model::SctSource::TlsExtension` and count them like stapled ones in `engine::ct` (policy: 2 from 2 operators)
 - [ ] `engine`: bounded parallelism and per-probe timeout so a full scan stays fast and polite (`--all-ips` currently runs all addresses at once via `join_all` in `engine::quick_with`; put it under the same limit)
 - [ ] `testkit` raw-socket servers replaying canned ServerHellos for unit tests; test against local legacy servers (OpenSSL with legacy config in a container) (container infrastructure exists since M5: add a service to `tests/containers/compose.yml` and tests to `crates/cli/tests/containers.rs`, run by `just test-containers`; `testkit::script` plays plaintext `Send`/`Expect` steps without TLS and may fit replaying canned bytes)
+
+Notes / deviations:
+
+- ClientHello builder (`probe::ClientHello`, pure, no dependencies): public fields `record_version`, `version`, `random`, `session_id`, `cipher_suites: Vec<u16>`, `compression_methods`, `extensions: Vec<Extension>` (wire order kept); `Extension` variants for SNI (single `host_name`), `supported_groups`, `ec_point_formats`, `signature_algorithms`, `padding` (RFC 7685), `supported_versions`, `key_share` (`KeyShareEntry { group, key_exchange }`, empty list allowed), `renegotiation_info`, plus `Raw { kind, data }` for anything else. Nothing is validated beyond the wire-format length limits (`EncodeError { field, len, max }`), so inconsistent/legacy hellos are possible on purpose. `handshake_message()` gives the message without framing, `encode()` the records (split at 2^14 bytes, record version from `record_version`). IDs are plain `u16`; `probe` does not depend on `model` yet (the registry task decides on typed IDs). Tests: exact byte vectors per field/extension plus a cross-check that rustls' server `Acceptor` parses a TLS 1.3 hello (SNI, suites, sigalgs, groups) — rustls is a dev-dependency of `probe`.
 
 Demo: `tls-check --full tls-v1-0.badssl.com:1010`, `rc4.badssl.com`, `3des.badssl.com` list the expected versions/ciphers.
 

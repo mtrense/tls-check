@@ -9,5 +9,9 @@ publish.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+# cross-check: rustls' server-side Acceptor must parse the ClientHellos built here
+rustls.workspace = true
+
 [lints]
 workspace = true
