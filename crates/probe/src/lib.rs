@@ -1,4 +1,4 @@
-//! Raw TLS wire protocol: `ClientHello` builder, `ServerHello`/`HelloRetryRequest`/alert parser and version/cipher/group/sigalg enumeration.
+//! Raw TLS wire protocol: `ClientHello` builder, `ServerHello`/`HelloRetryRequest`/alert parser and version/cipher/group/sigalg enumeration, renegotiation/compression detection.
 //!
 //! Currently: the [`ClientHello`] builder, which encodes arbitrary (also invalid or legacy) hellos into TLS
 //! records, see [`ClientHello::encode`], and the parser of the server's answer, [`ServerResponse::parse`]
@@ -6,11 +6,13 @@
 //! by a [`Connect`] implementation, see [`enumerate`], and cipher suite enumeration with server preference
 //! detection per version, see [`enumerate_suites`], supported groups, see [`enumerate_groups`], and
 //! signature schemes (TLS 1.2 and 1.3; for TLS 1.3 the probe decrypts the server's handshake to read the
-//! `CertificateVerify`), see [`enumerate_signature_schemes`].
+//! `CertificateVerify`), see [`enumerate_signature_schemes`], and secure renegotiation and compression
+//! support, see [`probe_renegotiation_compression`].
 
 mod client_hello;
 mod groups;
 mod removal;
+mod renegotiation;
 mod server_hello;
 mod signatures;
 mod suites;
@@ -21,6 +23,9 @@ mod versions;
 
 pub use client_hello::{ClientHello, EncodeError, Extension, KeyShareEntry, MAX_FRAGMENT_LEN};
 pub use groups::{GroupEnumeration, enumerate_groups};
+pub use renegotiation::{
+    COMPRESSION_DEFLATE, COMPRESSION_NULL, RenegotiationCompression, probe_renegotiation_compression,
+};
 pub use server_hello::{
     Alert, HELLO_RETRY_REQUEST_RANDOM, ParseError, RawExtension, ServerFlight, ServerHello,
     ServerKeyExchange, ServerResponse,

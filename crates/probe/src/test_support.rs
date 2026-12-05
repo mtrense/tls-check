@@ -198,3 +198,38 @@ pub(crate) fn sent_signature_schemes(hello: &[u8]) -> Vec<u16> {
     sent_extension(hello, 13)
         .map_or_else(Vec::new, |data| data[2..].chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
 }
+
+/// A TLS ≤ 1.2 `ServerHello` for `version`/`suite` with `compression` and the extensions `(kind, data)`
+/// (none: the extensions block is omitted).
+pub(crate) fn legacy_server_hello(
+    version: u16,
+    suite: u16,
+    compression: u8,
+    extensions: &[(u16, &[u8])],
+) -> Vec<u8> {
+    let mut body = version.to_be_bytes().to_vec();
+    body.extend([1; 32]);
+    body.push(0); // session_id
+    body.extend(suite.to_be_bytes());
+    body.push(compression);
+    if !extensions.is_empty() {
+        let block: Vec<u8> = extensions
+            .iter()
+            .flat_map(|(kind, data)| {
+                [&kind.to_be_bytes()[..], &u16::try_from(data.len()).unwrap().to_be_bytes(), data].concat()
+            })
+            .collect();
+        body.extend(u16::try_from(block.len()).unwrap().to_be_bytes());
+        body.extend(block);
+    }
+    let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+    record(22, &[&[2][..], &len[1..], &body].concat())
+}
+
+/// The compression methods of a `ClientHello` record.
+pub(crate) fn sent_compression_methods(hello: &[u8]) -> Vec<u8> {
+    let at = 5 + 4 + 2 + 32;
+    let at = at + 1 + usize::from(hello[at]); // session_id
+    let at = at + 2 + usize::from(u16::from_be_bytes([hello[at], hello[at + 1]])); // cipher_suites
+    hello[at + 1..at + 1 + usize::from(hello[at])].to_vec()
+}
