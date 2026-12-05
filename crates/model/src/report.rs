@@ -525,6 +525,14 @@ impl Endpoint {
         }
     }
 
+    /// The full-mode scan: of a checked endpoint, or of a failed one whose handshake failed; `None` otherwise.
+    pub fn scan(&self) -> Option<&Scan> {
+        match self {
+            Self::Checked(endpoint) => endpoint.scan.as_ref(),
+            Self::Failed(endpoint) => endpoint.scan.as_ref(),
+        }
+    }
+
     /// Findings about this endpoint (none for a failed one; its failure is a finding of the report).
     pub fn findings(&self) -> &[Finding] {
         match self {

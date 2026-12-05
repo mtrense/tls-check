@@ -204,6 +204,37 @@ fn all_ips_checks_every_address_of_localhost() {
 }
 
 #[test]
+fn full_mode_checks_every_address_of_localhost() {
+    // As with `--all-ips`: an address nothing listens on (`::1`, if `localhost` resolves to it) fails.
+    let identity = testkit::with_intermediate(&["localhost"]);
+    let ca_file =
+        testkit::temp_file("full-ips.pem", testkit::pem(identity.root.as_ref().unwrap()).as_bytes());
+    let port = testkit::serve_loopback_many(testkit::server_config(identity, &[&TLS12, &TLS13]));
+
+    let out = tls_check(&[
+        "--full",
+        "--offline",
+        "--json",
+        "--timeout",
+        "2s",
+        "--ca-file",
+        ca_file.to_str().expect("UTF-8 temp path"),
+        &format!("localhost:{port}"),
+    ]);
+
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON report");
+    let addresses = report["addresses"].as_array().expect("addresses");
+    let endpoints = report["endpoints"].as_array().expect("endpoints");
+    assert_eq!(endpoints.len(), addresses.len(), "{report}");
+    for (endpoint, address) in endpoints.iter().zip(addresses) {
+        let expected = if address == "127.0.0.1" { "checked" } else { "failed" };
+        assert_eq!(endpoint["status"], expected, "{report}");
+    }
+    let checked = endpoints.iter().find(|e| e["status"] == "checked").expect("a checked endpoint");
+    assert!(checked["scan"]["versions"].is_array(), "{report}");
+}
+
+#[test]
 fn family_filter_contradicting_an_ip_target_is_a_usage_error() {
     let out = tls_check(&["-6", "127.0.0.1"]);
     assert_eq!(out.status.code(), Some(4));

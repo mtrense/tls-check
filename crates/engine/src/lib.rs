@@ -62,7 +62,8 @@ pub struct Options {
     /// `-4` / `-6`: resolve (and so connect to) addresses of this family only. Not applied to IP-literal
     /// targets or `--ip`; the CLI rejects a literal target of the other family.
     pub family: Option<Family>,
-    /// `--all-ips`: check every address (concurrently) instead of the first reachable one.
+    /// `--all-ips`: check every address (concurrently) instead of the first reachable one; implied by
+    /// `full` (see [`Options::checks_all_ips`]).
     pub all_ips: bool,
     /// `--full`: enumerate protocol versions, cipher suites, groups, signature schemes and renegotiation
     /// support per checked endpoint with the raw prober (see [`CheckedEndpoint::scan`]).
@@ -83,6 +84,14 @@ pub struct Options {
     /// `--online` / `--offline`: third-party lookups (OCSP, CRL, AIA, CT, CAA, DANE) obtain their
     /// [`net::ThirdParty`] token only from [`Policy::third_party`] on this field, so none happens offline.
     pub policy: Policy,
+}
+
+impl Options {
+    /// Whether every address is checked: `--all-ips`, or `--full`. With `--ip` (or an IP target) there is only
+    /// one address; `-4`/`-6` still filter the resolved ones.
+    pub fn checks_all_ips(&self) -> bool {
+        self.all_ips || self.full
+    }
 }
 
 /// Whether and how the connection is upgraded via STARTTLS before the handshake.
@@ -341,7 +350,7 @@ async fn check_endpoints<C: Connector, L: Lookup>(
     let mut report = Report::new(target.clone());
     let mut chains = Vec::new();
     report.findings.extend(resolution.findings());
-    if options.all_ips {
+    if options.checks_all_ips() {
         let results =
             join_all(resolution.addresses.iter().map(|ip| check.run(std::slice::from_ref(ip)))).await;
         if results.iter().all(Result::is_err) {
@@ -2170,6 +2179,44 @@ mod tests {
         assert_eq!(asked, [vec![addresses[1]], vec![addresses[0]]]);
         assert_eq!(status(&report), [("[2001:db8::1]:443".into(), true), ("192.0.2.1:443".into(), true)]);
         assert_eq!(ids(&report), Vec::<&str>::new());
+    }
+
+    #[tokio::test]
+    async fn full_mode_checks_every_address() {
+        let identity = || testkit::self_signed(&["example.com"]);
+        let (first, _s1) = testkit::serve(testkit::server_config(identity(), &[&TLS13]));
+        let (second, _s2) = testkit::serve(testkit::server_config(identity(), &[&TLS13]));
+        let connector = PerAddressConnector::new().serving("192.0.2.1", first).serving("192.0.2.2", second);
+        let target: Target = "example.com".parse().unwrap();
+        let options = Options { full: true, ..options() };
+
+        let report = quick_with(
+            || Ok(dns(&["192.0.2.1", "192.0.2.2"], &[])),
+            &connector,
+            &target,
+            &options,
+            &no_stores(),
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status(&report), [("192.0.2.1:443".into(), true), ("192.0.2.2:443".into(), true)]);
+    }
+
+    #[tokio::test]
+    async fn full_mode_with_a_pinned_address_checks_only_that_one() {
+        let identity = testkit::self_signed(&["example.com"]);
+        let (stream, _s) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let connector = PerAddressConnector::new().serving("192.0.2.2", stream);
+        let target: Target = "example.com".parse().unwrap();
+        let options = Options { full: true, ip: Some("192.0.2.2".parse().unwrap()), ..options() };
+
+        let report =
+            quick_with(no_resolver, &connector, &target, &options, &no_stores(), now(), None).await.unwrap();
+
+        assert_eq!(status(&report), [("192.0.2.2:443".into(), true)]);
     }
 
     #[tokio::test]
