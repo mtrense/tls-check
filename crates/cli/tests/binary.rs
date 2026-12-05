@@ -327,6 +327,29 @@ fn live_scts_are_checked_against_the_log_list() {
     assert!(stdout.contains("\n               log list not checked (--offline)\n"), "{stdout}");
 }
 
+/// Live: google.com's CAA records name `pki.goog`, which CCADB lists for Google Trust Services, its CA;
+/// offline they are not looked up.
+#[test]
+#[ignore = "needs internet access"]
+fn live_caa_records_permit_the_issuer() {
+    let out = tls_check(&["--no-color", "google.com"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("\nCAA\n  Records      0 issue \"pki.goog\" (at google.com)\n"),
+        "{stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("O=Google Trust Services, CN=") && stdout.contains(": permitted (pki.goog)\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("(caa."), "{stdout}");
+
+    let out = tls_check(&["--no-color", "--offline", "google.com"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\nCAA\n  Records      not looked up (--offline)\n"), "{stdout}");
+}
+
 #[test]
 fn alpn_list_is_offered_and_the_selected_protocol_shown() {
     let identity = testkit::with_intermediate(&["127.0.0.1"]);

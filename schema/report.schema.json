@@ -87,9 +87,129 @@
         }
       ]
     },
+    "Caa": {
+      "description": "CAA (RFC 8659): which certificate authorities the target's DNS permits to issue certificates for it,\nlooked up online and judged against the issuers of the publicly trusted leaf certificates.",
+      "properties": {
+        "detail": {
+          "description": "Why the records were not looked up or not judged (e.g. \"not looked up (--offline)\"); `None` otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "issuers": {
+          "description": "One entry per distinct issuer of the publicly trusted leaf certificates checked (only when the\nrecords restrict issuance).",
+          "items": {
+            "$ref": "#/$defs/CaaIssuer"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "The name looked up (the target host).",
+          "type": "string"
+        },
+        "owner": {
+          "description": "The name the relevant records were found at: the target or its closest ancestor with CAA records;\n`None` if there are none (any CA may issue) or they were not looked up (see `detail`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "records": {
+          "description": "The relevant CAA records (empty if there are none).",
+          "items": {
+            "$ref": "#/$defs/CaaRecord"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "records",
+        "issuers"
+      ],
+      "type": "object"
+    },
+    "CaaIssuer": {
+      "description": "The issuer of a leaf certificate judged against the CAA records.",
+      "properties": {
+        "domains": {
+          "description": "The CAA issuer domains the CA has disclosed to CCADB for this issuer; empty if unknown.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "issuer": {
+          "description": "The leaf's issuer (distinguished name).",
+          "type": "string"
+        },
+        "key_id": {
+          "description": "The leaf's authority key identifier, by which the issuer is looked up in CCADB.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permitted": {
+          "description": "Whether the records permit the issuer; `None` if it could not be determined.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "permitted_by": {
+          "description": "The issuer domain of the record permitting the issuer; `None` if not permitted, unknown, or permitted\nbecause no record restricts this kind of certificate.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wildcard": {
+          "description": "The leaf covers the target only with a wildcard name, so `issuewild` records apply (if any).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "issuer",
+        "wildcard",
+        "domains"
+      ],
+      "type": "object"
+    },
+    "CaaRecord": {
+      "description": "A CAA record.",
+      "properties": {
+        "critical": {
+          "description": "Issuer critical flag: a CA not understanding the tag must not issue.",
+          "type": "boolean"
+        },
+        "tag": {
+          "description": "Property tag (`issue`, `issuewild`, `iodef`, …).",
+          "type": "string"
+        },
+        "value": {
+          "description": "Property value as sent (e.g. `letsencrypt.org; validationmethods=dns-01`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "critical",
+        "tag",
+        "value"
+      ],
+      "type": "object"
+    },
     "Certificate": {
       "description": "One certificate of the presented chain, as parsed (not judged).",
       "properties": {
+        "authority_key_id": {
+          "description": "Key identifier of the authority key identifier extension (the issuer's subject key identifier),\ncolon-separated uppercase hex; `None` if absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "fingerprints": {
           "$ref": "#/$defs/Fingerprints"
         },
@@ -120,6 +240,13 @@
             "$ref": "#/$defs/AltName"
           },
           "type": "array"
+        },
+        "subject_key_id": {
+          "description": "Subject key identifier extension, colon-separated uppercase hex (`9F:2B:…`); `None` if absent.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "validity": {
           "$ref": "#/$defs/Validity"
@@ -651,6 +778,22 @@
         {
           "const": "ct.log_list_failed",
           "description": "`INFO`: the CT log list could not be downloaded, so SCTs were not checked against it (online only)."
+        },
+        {
+          "const": "caa.not_permitted",
+          "description": "`WARN`: the target's CAA records do not permit the CA that issued the (publicly trusted) leaf\n certificate; CAs check CAA at issuance, so the records may have changed since, but renewing with this\n CA would fail (online only)."
+        },
+        {
+          "const": "caa.unknown_issuer",
+          "description": "`INFO`: the target has CAA records restricting issuance, but the leaf's issuer is not in CCADB's list\n of CAA identifiers, so it cannot be judged (online only)."
+        },
+        {
+          "const": "caa.lookup_failed",
+          "description": "`INFO`: the CAA records could not be looked up (DNS failure or timeout) (online only)."
+        },
+        {
+          "const": "caa.identifiers_failed",
+          "description": "`INFO`: CCADB's list of CAA identifiers could not be downloaded, so the issuers were not judged against\n the CAA records (online only)."
         }
       ],
       "type": "string"
@@ -1109,6 +1252,17 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "caa": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Caa"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The target's CAA records and whether they permit the issuers of the checked certificates; `None` for\nIP targets."
     },
     "endpoints": {
       "description": "Checked addresses: the first reachable one, or every address with `--all-ips` (in `addresses` order);\nfailed if the check of that address failed (`--all-ips`) or it does not offer STARTTLS.",

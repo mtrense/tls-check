@@ -3,8 +3,9 @@
 
 use tls_check_model::{Finding, FindingId, Severity};
 use x509_parser::certificate::X509Certificate;
-use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::FromDer;
+
+use crate::parse::KeyIds;
 
 /// Whether `cert` is issued by itself; see [`Certificate::self_signed`](tls_check_model::Certificate).
 pub(crate) fn is_self_signed(cert: &X509Certificate<'_>) -> bool {
@@ -203,17 +204,7 @@ struct Node<'a> {
 
 impl<'a> Node<'a> {
     fn new(index: usize, der: &'a [u8], x509: &'a X509Certificate<'a>) -> Self {
-        let mut subject_key_id = None;
-        let mut authority_key_id = None;
-        for ext in x509.extensions() {
-            match ext.parsed_extension() {
-                ParsedExtension::SubjectKeyIdentifier(id) => subject_key_id = Some(id.0),
-                ParsedExtension::AuthorityKeyIdentifier(aki) => {
-                    authority_key_id = aki.key_identifier.as_ref().map(|id| id.0);
-                }
-                _ => {}
-            }
-        }
+        let KeyIds { subject: subject_key_id, authority: authority_key_id } = KeyIds::of(x509);
         let mut node = Node {
             index,
             der,

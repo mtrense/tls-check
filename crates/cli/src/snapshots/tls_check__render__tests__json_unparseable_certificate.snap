@@ -58,7 +58,9 @@ expression: render_json(&report_with_unparseable())
           "validity": {
             "not_before": "2026-01-01T00:00:00Z",
             "not_after": "2026-04-01T12:30:05Z"
-          }
+          },
+          "subject_key_id": null,
+          "authority_key_id": null
         },
         {
           "status": "unparseable",
@@ -88,7 +90,9 @@ expression: render_json(&report_with_unparseable())
           "validity": {
             "not_before": "2026-01-01T00:00:00Z",
             "not_after": "2026-04-01T12:30:05Z"
-          }
+          },
+          "subject_key_id": null,
+          "authority_key_id": null
         }
       ],
       "trust": [
@@ -126,5 +130,6 @@ expression: render_json(&report_with_unparseable())
     }
   ],
   "findings": [],
-  "grade": null
+  "grade": null,
+  "caa": null
 }

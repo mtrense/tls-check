@@ -9,8 +9,8 @@ use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
 use tls_check_model::{
-    ChainEntry, CheckedEndpoint, Ct, Endpoint, ErrorReport, Finding, Report, Revocation, RevocationStatus,
-    SctSource, Severity, Target,
+    Caa, ChainEntry, CheckedEndpoint, Ct, Endpoint, ErrorReport, Finding, Report, Revocation,
+    RevocationStatus, SctSource, Severity, Target,
 };
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
@@ -69,6 +69,14 @@ pub(crate) fn human(report: &Report, color: bool, out: &mut impl Write) -> io::R
             writeln!(out)?;
             p.heading(out, &format!("Findings{suffix}"))?;
             findings(&p, &endpoint.findings, out)?;
+        }
+    }
+
+    if let Some(caa) = &report.caa {
+        writeln!(out)?;
+        p.heading(out, "CAA")?;
+        for (label, value) in caa_rows(caa) {
+            row(out, label, value)?;
         }
     }
 
@@ -203,6 +211,38 @@ fn ct_lines(ct: &Ct) -> Vec<String> {
     lines
 }
 
+/// Rows of the CAA section: one per record (`0 issue "letsencrypt.org" (at example.com)`; `none (any CA may
+/// issue)` or why not looked up without records), one per judged issuer (`CN=R13, … (letsencrypt.org):
+/// permitted`), then the detail if the issuers could not be judged.
+fn caa_rows(caa: &Caa) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    let owner = caa.owner.as_deref().unwrap_or(&caa.name);
+    for (i, record) in caa.records.iter().enumerate() {
+        rows.push((if i == 0 { "Records" } else { "" }, format!("{record} (at {owner})")));
+    }
+    if caa.records.is_empty() {
+        let value = caa.detail.clone().unwrap_or_else(|| "none (any CA may issue)".to_owned());
+        return vec![("Records", value)];
+    }
+    for (i, issuer) in caa.issuers.iter().enumerate() {
+        let wildcard = if issuer.wildcard { " (wildcard)" } else { "" };
+        let verdict = match (issuer.permitted, &issuer.permitted_by) {
+            (Some(true), Some(domain)) => format!("permitted ({domain})"),
+            (Some(true), None) => "permitted".to_owned(),
+            (Some(false), _) if issuer.domains.is_empty() => {
+                "not permitted (no CAA domains disclosed)".to_owned()
+            }
+            (Some(false), _) => format!("not permitted (CAA domains: {})", issuer.domains.join(", ")),
+            (None, _) => "unknown".to_owned(),
+        };
+        rows.push((if i == 0 { "Issuer" } else { "" }, format!("{}{wildcard}: {verdict}", issuer.issuer)));
+    }
+    if let Some(detail) = &caa.detail {
+        rows.push(("", detail.clone()));
+    }
+    rows
+}
+
 /// `good (stapled OCSP response, next update …)`, `revoked 2026-… UTC, keyCompromise (OCSP responder)`,
 /// `unknown (not queried (--offline))`.
 fn revocation(r: &Revocation) -> String {
@@ -299,9 +339,9 @@ mod tests {
 
     use time::OffsetDateTime;
     use tls_check_model::{
-        AltName, Certificate, ClientAuthRequest, CodePoint, CtLog, CtLogState, ErrorInfo, ErrorKind,
-        FailedEndpoint, FetchedCertificate, FindingId, Fingerprints, Handshake, PublicKey, RevocationSource,
-        Sct, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
+        AltName, CaaIssuer, CaaRecord, Certificate, ClientAuthRequest, CodePoint, CtLog, CtLogState,
+        ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate, FindingId, Fingerprints, Handshake,
+        PublicKey, RevocationSource, Sct, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
     };
     use tls_check_net::DnsError;
 
@@ -346,6 +386,8 @@ mod tests {
                 not_before: OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap(),
                 not_after: OffsetDateTime::from_unix_timestamp(1_775_046_605).unwrap(),
             },
+            subject_key_id: None,
+            authority_key_id: None,
         }
     }
 
@@ -430,6 +472,17 @@ mod tests {
             Severity::Info,
             "1 of 2 addresses unreachable",
         )];
+        report.caa = Some(Caa {
+            name: "example.com".into(),
+            owner: Some("example.com".into()),
+            records: vec![CaaRecord {
+                critical: false,
+                tag: "issue".into(),
+                value: "ca.example.test".into(),
+            }],
+            issuers: vec![caa_issuer(Some(true), false, &["ca.example.test"])],
+            detail: None,
+        });
         report
     }
 
@@ -476,6 +529,7 @@ mod tests {
             Finding::new(FindingId::IpVersionMismatch, Severity::Warn, "Addresses negotiate different protocol versions")
                 .with_detail("TLSv1.2: 192.0.2.1:443; TLSv1.3: 192.0.2.2:443"),
         ];
+        report.caa = Some(Caa { name: "example.com".into(), ..Caa::default() });
         report
     }
 
@@ -639,6 +693,61 @@ mod tests {
             ["log AQ==, embedded 2026-01-01 00:00:00 UTC", "log list not checked (--offline)"]
         );
         assert_eq!(ct_lines(&Ct::default()), Vec::<String>::new());
+    }
+
+    fn caa_issuer(permitted: Option<bool>, wildcard: bool, domains: &[&str]) -> CaaIssuer {
+        CaaIssuer {
+            issuer: "CN=Example CA".into(),
+            key_id: Some("01:02".into()),
+            wildcard,
+            domains: domains.iter().map(ToString::to_string).collect(),
+            permitted,
+            permitted_by: (permitted == Some(true))
+                .then(|| domains.last().map(ToString::to_string))
+                .flatten(),
+        }
+    }
+
+    #[test]
+    fn caa_rows_per_record_and_issuer() {
+        let name = || "www.example.com".to_owned();
+        let none = Caa { name: name(), ..Caa::default() };
+        assert_eq!(caa_rows(&none), [("Records", "none (any CA may issue)".to_owned())]);
+        let offline =
+            Caa { name: name(), detail: Some("not looked up (--offline)".into()), ..Caa::default() };
+        assert_eq!(caa_rows(&offline), [("Records", "not looked up (--offline)".to_owned())]);
+
+        let records = vec![
+            CaaRecord { critical: false, tag: "issue".into(), value: "letsencrypt.org".into() },
+            CaaRecord { critical: false, tag: "iodef".into(), value: "mailto:x@example.com".into() },
+        ];
+        let found = Caa {
+            name: name(),
+            owner: Some("example.com".into()),
+            records,
+            issuers: vec![
+                caa_issuer(Some(true), false, &["letsencrypt.org"]),
+                caa_issuer(Some(false), true, &["sectigo.com", "comodoca.com"]),
+                caa_issuer(Some(false), false, &[]),
+                caa_issuer(None, false, &[]),
+                caa_issuer(Some(true), false, &[]),
+            ],
+            detail: Some("issuer not checked (CAA identifiers: HTTP status 503)".into()),
+        };
+        let rows: Vec<_> = caa_rows(&found).into_iter().map(|(l, v)| format!("{l}|{v}")).collect();
+        assert_eq!(
+            rows,
+            [
+                "Records|0 issue \"letsencrypt.org\" (at example.com)",
+                "|0 iodef \"mailto:x@example.com\" (at example.com)",
+                "Issuer|CN=Example CA: permitted (letsencrypt.org)",
+                "|CN=Example CA (wildcard): not permitted (CAA domains: sectigo.com, comodoca.com)",
+                "|CN=Example CA: not permitted (no CAA domains disclosed)",
+                "|CN=Example CA: unknown",
+                "|CN=Example CA: permitted",
+                "|issuer not checked (CAA identifiers: HTTP status 503)",
+            ]
+        );
     }
 
     #[test]

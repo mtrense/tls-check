@@ -13,7 +13,7 @@ use tls_check_model::{
 };
 use x509_parser::certificate::X509Certificate;
 use x509_parser::der_parser::oid::Oid;
-use x509_parser::extensions::GeneralName;
+use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::oid_registry::{self, OidRegistry};
 use x509_parser::prelude::FromDer;
 use x509_parser::x509::SubjectPublicKeyInfo;
@@ -70,6 +70,7 @@ pub fn parse(der: &[u8]) -> Result<Certificate, ParseError> {
         Ok(None) => Vec::new(),
         Err(e) => return Err(ParseError(format!("subject alternative names: {e}"))),
     };
+    let key_ids = KeyIds::of(&x509);
     Ok(Certificate {
         subject: x509.subject().to_string(),
         subject_alt_names,
@@ -83,6 +84,8 @@ pub fn parse(der: &[u8]) -> Result<Certificate, ParseError> {
             not_before: datetime(x509.validity().not_before.timestamp())?,
             not_after: datetime(x509.validity().not_after.timestamp())?,
         },
+        subject_key_id: key_ids.subject.map(hex),
+        authority_key_id: key_ids.authority.map(hex),
     })
 }
 
@@ -137,9 +140,35 @@ fn datetime(timestamp: i64) -> Result<OffsetDateTime, ParseError> {
 
 /// Colon-separated uppercase hex digest of `data`.
 fn fingerprint(algorithm: &'static digest::Algorithm, data: &[u8]) -> String {
-    let digest = digest::digest(algorithm, data);
-    let mut out = String::with_capacity(digest.as_ref().len() * 3);
-    for (i, byte) in digest.as_ref().iter().enumerate() {
+    hex(digest::digest(algorithm, data).as_ref())
+}
+
+/// Subject and authority key identifiers of a certificate.
+pub(crate) struct KeyIds<'a> {
+    pub(crate) subject: Option<&'a [u8]>,
+    pub(crate) authority: Option<&'a [u8]>,
+}
+
+impl<'a> KeyIds<'a> {
+    pub(crate) fn of(x509: &'a X509Certificate<'a>) -> Self {
+        let mut ids = KeyIds { subject: None, authority: None };
+        for ext in x509.extensions() {
+            match ext.parsed_extension() {
+                ParsedExtension::SubjectKeyIdentifier(id) => ids.subject = Some(id.0),
+                ParsedExtension::AuthorityKeyIdentifier(aki) => {
+                    ids.authority = aki.key_identifier.as_ref().map(|id| id.0);
+                }
+                _ => {}
+            }
+        }
+        ids
+    }
+}
+
+/// Colon-separated uppercase hex (`AB:CD:…`).
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (i, byte) in bytes.iter().enumerate() {
         if i > 0 {
             out.push(':');
         }
@@ -332,6 +361,29 @@ mod tests {
         let cert = parse(leaf.der()).unwrap();
         assert_eq!(cert.issuer, "CN=Example CA");
         assert!(!cert.self_signed);
+    }
+
+    #[test]
+    fn key_identifiers_as_colon_separated_hex() {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params.distinguished_name.push(DnType::CommonName, "Example CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(vec![0x9f, 0x2b, 0x05]);
+        let ca_der = ca_params.self_signed(&ca_key).unwrap().der().to_vec();
+        let ca = rcgen::Issuer::new(ca_params, ca_key);
+        let mut leaf_params = CertificateParams::new(vec!["example.com".to_owned()]).unwrap();
+        leaf_params.use_authority_key_identifier_extension = true;
+        let leaf = leaf_params.signed_by(&KeyPair::generate().unwrap(), &ca).unwrap();
+
+        let ca = parse(&ca_der).unwrap();
+        assert_eq!(ca.subject_key_id.as_deref(), Some("9F:2B:05"));
+        let leaf = parse(leaf.der()).unwrap();
+        assert_eq!(leaf.authority_key_id.as_deref(), Some("9F:2B:05"));
+
+        // rcgen adds no AKI unless asked to; a self-signed certificate without one has `None`.
+        let plain = parse(&generate(&rcgen::PKCS_ECDSA_P256_SHA256, |_| {})).unwrap();
+        assert_eq!(plain.authority_key_id, None);
     }
 
     #[test]

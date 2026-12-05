@@ -133,6 +133,18 @@ finding_ids! {
     CtPolicyNotMet = "ct.policy_not_met",
     /// `INFO`: the CT log list could not be downloaded, so SCTs were not checked against it (online only).
     CtLogListFailed = "ct.log_list_failed",
+    /// `WARN`: the target's CAA records do not permit the CA that issued the (publicly trusted) leaf
+    /// certificate; CAs check CAA at issuance, so the records may have changed since, but renewing with this
+    /// CA would fail (online only).
+    CaaNotPermitted = "caa.not_permitted",
+    /// `INFO`: the target has CAA records restricting issuance, but the leaf's issuer is not in CCADB's list
+    /// of CAA identifiers, so it cannot be judged (online only).
+    CaaUnknownIssuer = "caa.unknown_issuer",
+    /// `INFO`: the CAA records could not be looked up (DNS failure or timeout) (online only).
+    CaaLookupFailed = "caa.lookup_failed",
+    /// `INFO`: CCADB's list of CAA identifiers could not be downloaded, so the issuers were not judged against
+    /// the CAA records (online only).
+    CaaIdentifiersFailed = "caa.identifiers_failed",
 }
 
 impl fmt::Display for FindingId {
@@ -217,7 +229,8 @@ mod tests {
         for id in FindingId::ALL {
             let (prefix, name) = id.as_str().split_once('.').unwrap();
             assert!(
-                ["dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp", "crl", "ct"].contains(&prefix),
+                ["dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp", "crl", "ct", "caa"]
+                    .contains(&prefix),
                 "{id}"
             );
             assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{id}");

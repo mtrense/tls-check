@@ -75,7 +75,9 @@ expression: render_json(&all_ips_report())
           "validity": {
             "not_before": "2026-01-01T00:00:00Z",
             "not_after": "2026-04-01T12:30:05Z"
-          }
+          },
+          "subject_key_id": null,
+          "authority_key_id": null
         }
       ],
       "trust": [
@@ -168,7 +170,9 @@ expression: render_json(&all_ips_report())
           "validity": {
             "not_before": "2026-01-01T00:00:00Z",
             "not_after": "2026-04-01T12:30:05Z"
-          }
+          },
+          "subject_key_id": null,
+          "authority_key_id": null
         }
       ],
       "trust": [
@@ -231,5 +235,12 @@ expression: render_json(&all_ips_report())
       "detail": "TLSv1.2: 192.0.2.1:443; TLSv1.3: 192.0.2.2:443"
     }
   ],
-  "grade": null
+  "grade": null,
+  "caa": {
+    "name": "example.com",
+    "owner": null,
+    "records": [],
+    "issuers": [],
+    "detail": null
+  }
 }

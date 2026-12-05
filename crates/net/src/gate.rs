@@ -10,6 +10,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use crate::dns::{Dns, DnsError};
 use crate::http::{Http, HttpError, Https};
 use crate::tcp::{self, ConnectError, Connected};
 
@@ -93,6 +94,16 @@ impl ThirdParty {
     /// [`HttpError::Request`] if the client cannot be built.
     pub fn https(self, timeout: Duration) -> Result<Https, HttpError> {
         Https::new(timeout)
+    }
+
+    /// A DNS client for third-party lookups (CAA) using the system resolver configuration; each query is
+    /// limited by `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// [`DnsError::Config`] if the system resolver configuration cannot be loaded.
+    pub fn dns(self, timeout: Duration) -> Result<Dns, DnsError> {
+        Dns::new(timeout)
     }
 }
 

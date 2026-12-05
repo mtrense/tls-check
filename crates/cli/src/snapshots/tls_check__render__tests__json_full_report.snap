@@ -76,7 +76,9 @@ expression: render_json(&full_report())
           "validity": {
             "not_before": "2026-01-01T00:00:00Z",
             "not_after": "2026-04-01T12:30:05Z"
-          }
+          },
+          "subject_key_id": null,
+          "authority_key_id": null
         },
         {
           "status": "parsed",
@@ -98,7 +100,9 @@ expression: render_json(&full_report())
           "validity": {
             "not_before": "2026-01-01T00:00:00Z",
             "not_after": "2026-04-01T12:30:05Z"
-          }
+          },
+          "subject_key_id": null,
+          "authority_key_id": null
         }
       ],
       "trust": [
@@ -171,5 +175,29 @@ expression: render_json(&full_report())
       "detail": null
     }
   ],
-  "grade": null
+  "grade": null,
+  "caa": {
+    "name": "example.com",
+    "owner": "example.com",
+    "records": [
+      {
+        "critical": false,
+        "tag": "issue",
+        "value": "ca.example.test"
+      }
+    ],
+    "issuers": [
+      {
+        "issuer": "CN=Example CA",
+        "key_id": "01:02",
+        "wildcard": false,
+        "domains": [
+          "ca.example.test"
+        ],
+        "permitted": true,
+        "permitted_by": "ca.example.test"
+      }
+    ],
+    "detail": null
+  }
 }

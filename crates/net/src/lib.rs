@@ -9,7 +9,10 @@ pub mod tcp;
 pub mod tls;
 
 pub use client_auth::{ClientAuthRequest, ClientCertFiles, ClientIdentity, ClientIdentityError};
-pub use dns::{DnsError, Family, Lookup, LookupError, PartialFailure, Resolution, SystemResolver, resolve};
+pub use dns::{
+    CaaLookup, Dns, DnsError, Family, Lookup, LookupError, PartialFailure, Resolution, SystemResolver,
+    resolve,
+};
 pub use gate::{Offline, Policy, ThirdParty};
 pub use http::{Http, HttpError, Https};
 pub use starttls::{Conversation, StartTlsError, upgrade};

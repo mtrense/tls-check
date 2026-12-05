@@ -43,6 +43,10 @@ Certificate
                Sectigo 'Elephant2026h1' (qualified), embedded 2026-01-01 00:00:00 UTC
                policy met
 
+CAA
+  Records      0 issue "ca.example.test" (at example.com)
+  Issuer       CN=Example CA: permitted (ca.example.test)
+
 Findings
   INFO  1 of 2 addresses unreachable (tcp.unreachable_address)
   WARN  No post-quantum key exchange (kx.no_pq)

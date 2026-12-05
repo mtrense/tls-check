@@ -4,6 +4,7 @@
 //! with `--all-ips`) exists, see [`quick`].
 
 mod aia;
+mod caa;
 mod consistency;
 mod ct;
 mod lookups;
@@ -221,8 +222,8 @@ pub fn quick_blocking(target: &Target, options: &Options) -> Result<Report, Chec
 pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckError> {
     let stores = TrustStores::load(options.ca_file.as_deref())?;
     let client = options.client_cert.as_ref().map(ClientIdentity::from_pem_files).transpose()?;
-    // The log list is needed once per run, whatever the number of endpoints; it downloads meanwhile.
-    let (report, log_list) = tokio::join!(
+    // The log list and CAA are needed once per run, whatever the number of endpoints; they download meanwhile.
+    let (report, log_list, caa) = tokio::join!(
         quick_with(
             SystemResolver::new,
             &Tcp,
@@ -233,9 +234,11 @@ pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckEr
             client.as_ref(),
         ),
         log_list(options),
+        caa::lookup(target, options),
     );
     let mut report = report?;
     ct::apply_log_list(&mut report, log_list.as_ref());
+    caa::apply(&mut report, caa);
     Ok(report)
 }
 
@@ -542,7 +545,7 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
-    fn options() -> Options {
+    pub(crate) fn options() -> Options {
         Options {
             timeout: TIMEOUT,
             expiry: ExpiryThresholds::default(),

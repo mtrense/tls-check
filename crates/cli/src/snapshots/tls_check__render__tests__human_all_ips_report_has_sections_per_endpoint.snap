@@ -64,6 +64,9 @@ Findings 192.0.2.2:443
   WARN  Issuer certificate missing from the chain (completed via AIA) (cert.chain_incomplete)
         CN=example.com is issued by CN=Example CA, which the server does not send; …
 
+CAA
+  Records      none (any CA may issue)
+
 Findings
   WARN  [2001:db8::1]:443 could not be checked (ip.failed)
         connect: [2001:db8::1]:443: timed out after 10s; clients using this address cannot connect

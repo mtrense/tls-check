@@ -1,4 +1,4 @@
-//! DNS resolution of the target host (A + AAAA).
+//! DNS resolution of the target host (A + AAAA), and CAA queries for third-party lookups ([`Dns`]).
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
 use hickory_resolver::net::NetError;
-use hickory_resolver::proto::rr::RData;
-use tls_check_model::{Finding, FindingId, Host, Severity};
+use hickory_resolver::proto::rr::rdata::CAA;
+use hickory_resolver::proto::rr::{RData, RecordType};
+use tls_check_model::{CaaRecord, Finding, FindingId, Host, Severity};
 
 use crate::tcp::format_duration;
 
@@ -77,6 +78,68 @@ impl Lookup for SystemResolver {
                 _ => None,
             })
             .collect())
+    }
+}
+
+/// Source of CAA records of a single name (no tree climbing); implemented by [`Dns`] and by fakes in tests.
+pub trait CaaLookup {
+    /// The CAA records at `name`; empty if the name exists but has none.
+    fn caa(&self, name: &str) -> impl Future<Output = Result<Vec<CaaRecord>, LookupError>> + Send;
+}
+
+/// DNS client for third-party lookups (CAA), obtained from [`ThirdParty::dns`](crate::ThirdParty::dns): the
+/// operating system's resolver configuration, each query limited by a timeout. Names are queried fully
+/// qualified (no search domains); CNAMEs are followed by the resolver. DNSSEC is not validated.
+#[derive(Clone)]
+pub struct Dns {
+    inner: TokioResolver,
+    timeout: Duration,
+}
+
+impl fmt::Debug for Dns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dns").field("timeout", &self.timeout).finish_non_exhaustive()
+    }
+}
+
+impl Dns {
+    pub(crate) fn new(timeout: Duration) -> Result<Self, DnsError> {
+        Ok(Dns { inner: SystemResolver::new()?.inner, timeout })
+    }
+}
+
+impl CaaLookup for Dns {
+    async fn caa(&self, name: &str) -> Result<Vec<CaaRecord>, LookupError> {
+        let query = async {
+            match self.inner.lookup(fqdn(name).as_str(), RecordType::CAA).await {
+                Ok(lookup) => Ok(lookup
+                    .answers()
+                    .iter()
+                    .filter_map(|r| match &r.data {
+                        RData::CAA(caa) => Some(caa_record(caa)),
+                        _ => None,
+                    })
+                    .collect()),
+                Err(e) => match classify(&e) {
+                    LookupError::NoRecords => Ok(Vec::new()),
+                    other => Err(other),
+                },
+            }
+        };
+        limit(self.timeout, query).await
+    }
+}
+
+/// `name` with a trailing dot, so the resolver does not try search domains.
+fn fqdn(name: &str) -> String {
+    if name.ends_with('.') { name.to_owned() } else { format!("{name}.") }
+}
+
+fn caa_record(caa: &CAA) -> CaaRecord {
+    CaaRecord {
+        critical: caa.issuer_critical,
+        tag: caa.tag.clone(),
+        value: String::from_utf8_lossy(&caa.value).into_owned(),
     }
 }
 
@@ -695,6 +758,61 @@ mod tests {
             let result =
                 resolve(&resolver, &Host::Name(name.into()), None, TIMEOUT).await.map(|r| r.addresses);
             assert_eq!(result, Err(DnsError::NxDomain { name: name.into() }));
+        }
+    }
+
+    mod caa {
+        use hickory_resolver::proto::rr::Name;
+        use hickory_resolver::proto::rr::rdata::CAA;
+        use hickory_resolver::proto::rr::rdata::caa::KeyValue;
+
+        use super::*;
+        use crate::Policy;
+
+        #[test]
+        fn records_keep_tag_value_and_critical_flag() {
+            let issue = CAA::new_issue(
+                false,
+                Some(Name::from_ascii("letsencrypt.org").unwrap()),
+                vec![KeyValue::new("validationmethods", "dns-01")],
+            );
+            assert_eq!(
+                caa_record(&issue),
+                CaaRecord {
+                    critical: false,
+                    tag: "issue".into(),
+                    value: "letsencrypt.org; validationmethods=dns-01".into()
+                }
+            );
+            let mut unknown = CAA::new_issue(true, None, Vec::new());
+            unknown.tag = "tbs".into();
+            unknown.value = b"\xffx".to_vec();
+            assert_eq!(
+                caa_record(&unknown),
+                CaaRecord { critical: true, tag: "tbs".into(), value: "\u{fffd}x".into() }
+            );
+        }
+
+        #[test]
+        fn names_are_queried_fully_qualified() {
+            assert_eq!(fqdn("example.com"), "example.com.");
+            assert_eq!(fqdn("example.com."), "example.com.");
+        }
+
+        #[tokio::test]
+        async fn client_from_the_gate() {
+            let dns = Policy::Online.third_party().unwrap().dns(TIMEOUT).unwrap();
+            assert!(format!("{dns:?}").starts_with("Dns"));
+        }
+
+        #[tokio::test]
+        #[ignore = "needs live DNS"]
+        async fn live_caa_records() {
+            let dns = Policy::Online.third_party().unwrap().dns(TIMEOUT).unwrap();
+            let records = dns.caa("google.com").await.unwrap();
+            assert!(records.iter().any(|r| r.tag == "issue" && r.value == "pki.goog"), "{records:?}");
+            assert_eq!(dns.caa("www.example.com").await, Ok(Vec::new()));
+            assert_eq!(dns.caa("tls-check.invalid").await, Err(LookupError::NxDomain));
         }
     }
 

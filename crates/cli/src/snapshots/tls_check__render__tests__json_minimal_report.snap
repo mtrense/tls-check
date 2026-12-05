@@ -62,5 +62,6 @@ expression: render_json(&minimal_report())
     }
   ],
   "findings": [],
-  "grade": null
+  "grade": null,
+  "caa": null
 }

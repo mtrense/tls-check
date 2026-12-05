@@ -148,6 +148,10 @@ pub struct ClientAuthRequest {
 /// JSON: the certificate's fields plus `"status": "parsed"`, or `{"status": "unparseable", "error", "fingerprints"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "lowercase")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every entry is parsed; boxing would only add indirection"
+)]
 pub enum ChainEntry {
     Parsed(Certificate),
     Unparseable(UnparseableCertificate),
@@ -196,6 +200,11 @@ pub struct Certificate {
     /// Signature algorithm name (e.g. `sha256WithRSAEncryption`, `ecdsa-with-SHA256`), dotted OID if unknown.
     pub signature_algorithm: String,
     pub validity: Validity,
+    /// Subject key identifier extension, colon-separated uppercase hex (`9F:2B:…`); `None` if absent.
+    pub subject_key_id: Option<String>,
+    /// Key identifier of the authority key identifier extension (the issuer's subject key identifier),
+    /// colon-separated uppercase hex; `None` if absent.
+    pub authority_key_id: Option<String>,
 }
 
 /// A subject alternative name entry.
@@ -552,6 +561,64 @@ pub struct Report {
     pub findings: Vec<Finding>,
     /// Only set in full mode.
     pub grade: Option<Grade>,
+    /// The target's CAA records and whether they permit the issuers of the checked certificates; `None` for
+    /// IP targets.
+    pub caa: Option<Caa>,
+}
+
+/// CAA (RFC 8659): which certificate authorities the target's DNS permits to issue certificates for it,
+/// looked up online and judged against the issuers of the publicly trusted leaf certificates.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Caa {
+    /// The name looked up (the target host).
+    pub name: String,
+    /// The name the relevant records were found at: the target or its closest ancestor with CAA records;
+    /// `None` if there are none (any CA may issue) or they were not looked up (see `detail`).
+    pub owner: Option<String>,
+    /// The relevant CAA records (empty if there are none).
+    pub records: Vec<CaaRecord>,
+    /// One entry per distinct issuer of the publicly trusted leaf certificates checked (only when the
+    /// records restrict issuance).
+    pub issuers: Vec<CaaIssuer>,
+    /// Why the records were not looked up or not judged (e.g. "not looked up (--offline)"); `None` otherwise.
+    pub detail: Option<String>,
+}
+
+/// A CAA record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CaaRecord {
+    /// Issuer critical flag: a CA not understanding the tag must not issue.
+    pub critical: bool,
+    /// Property tag (`issue`, `issuewild`, `iodef`, …).
+    pub tag: String,
+    /// Property value as sent (e.g. `letsencrypt.org; validationmethods=dns-01`).
+    pub value: String,
+}
+
+impl fmt::Display for CaaRecord {
+    /// Presentation format: `<flags> <tag> "<value>"`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let flags = if self.critical { 128 } else { 0 };
+        write!(f, "{flags} {} \"{}\"", self.tag, self.value)
+    }
+}
+
+/// The issuer of a leaf certificate judged against the CAA records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CaaIssuer {
+    /// The leaf's issuer (distinguished name).
+    pub issuer: String,
+    /// The leaf's authority key identifier, by which the issuer is looked up in CCADB.
+    pub key_id: Option<String>,
+    /// The leaf covers the target only with a wildcard name, so `issuewild` records apply (if any).
+    pub wildcard: bool,
+    /// The CAA issuer domains the CA has disclosed to CCADB for this issuer; empty if unknown.
+    pub domains: Vec<String>,
+    /// Whether the records permit the issuer; `None` if it could not be determined.
+    pub permitted: Option<bool>,
+    /// The issuer domain of the record permitting the issuer; `None` if not permitted, unknown, or permitted
+    /// because no record restricts this kind of certificate.
+    pub permitted_by: Option<String>,
 }
 
 impl Report {
@@ -564,6 +631,7 @@ impl Report {
             endpoints: Vec::new(),
             findings: Vec::new(),
             grade: None,
+            caa: None,
         }
     }
 
@@ -787,6 +855,8 @@ mod tests {
                 not_before: OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap(),
                 not_after: OffsetDateTime::from_unix_timestamp(1_775_001_600).unwrap(),
             },
+            subject_key_id: None,
+            authority_key_id: None,
         }
     }
 
@@ -900,6 +970,54 @@ mod tests {
             assert_eq!(serde_json::to_value(state).unwrap(), name);
         }
         assert_eq!(serde_json::to_value(SctSource::OcspStapled).unwrap(), "ocsp_stapled");
+    }
+
+    #[test]
+    fn caa_json_and_display() {
+        let caa = Caa {
+            name: "www.example.com".into(),
+            owner: Some("example.com".into()),
+            records: vec![CaaRecord {
+                critical: false,
+                tag: "issue".into(),
+                value: "letsencrypt.org".into(),
+            }],
+            issuers: vec![CaaIssuer {
+                issuer: "CN=R13, O=Let's Encrypt, C=US".into(),
+                key_id: Some("E5:10".into()),
+                wildcard: false,
+                domains: vec!["letsencrypt.org".into()],
+                permitted: Some(true),
+                permitted_by: Some("letsencrypt.org".into()),
+            }],
+            detail: None,
+        };
+        let json = serde_json::to_value(&caa).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "name": "www.example.com",
+                "owner": "example.com",
+                "records": [{"critical": false, "tag": "issue", "value": "letsencrypt.org"}],
+                "issuers": [{
+                    "issuer": "CN=R13, O=Let's Encrypt, C=US",
+                    "key_id": "E5:10",
+                    "wildcard": false,
+                    "domains": ["letsencrypt.org"],
+                    "permitted": true,
+                    "permitted_by": "letsencrypt.org",
+                }],
+                "detail": null,
+            })
+        );
+        assert_eq!(serde_json::from_value::<Caa>(json).unwrap(), caa);
+        assert_eq!(caa.records[0].to_string(), "0 issue \"letsencrypt.org\"");
+        let critical = CaaRecord { critical: true, tag: "tbs".into(), value: "x".into() };
+        assert_eq!(critical.to_string(), "128 tbs \"x\"");
+        assert_eq!(
+            serde_json::to_value(Report::new("example.com".parse().unwrap())).unwrap()["caa"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]
