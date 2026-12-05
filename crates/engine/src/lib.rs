@@ -1,13 +1,14 @@
 //! Orchestration of quick/full/online runs, multi-IP handling, cross-cutting findings and grading.
 //!
-//! Currently only the quick run (trust stores → resolve → connect → handshake → report, once or per address
-//! with `--all-ips`) exists, see [`quick`].
+//! One entry point, [`quick`] (trust stores → resolve → connect → handshake → report, once or per address with
+//! `--all-ips`); `--full` adds the raw-prober scan, HSTS and the grade to the same run.
 
 mod aia;
 mod caa;
 mod consistency;
 mod ct;
 mod dane;
+mod grade;
 mod hsts;
 mod limit;
 mod lookups;
@@ -238,7 +239,8 @@ pub fn quick_blocking(target: &Target, options: &Options) -> Result<Report, Chec
 
 /// Quick run: load the trust stores, resolve the host (unless pinned by `--ip`), connect to the first
 /// reachable address (to every address with `--all-ips`), perform one handshake and judge the certificate
-/// chain; online, the CT log list is downloaded meanwhile and the SCTs are judged with it.
+/// chain; online, the CT log list is downloaded meanwhile and the SCTs are judged with it. In full mode (also
+/// scan, HSTS) the report is graded last.
 ///
 /// # Errors
 ///
@@ -268,6 +270,9 @@ pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckEr
     ct::apply_log_list(&mut report, log_list.as_ref());
     caa::apply(&mut report, caa);
     dane::apply(&mut report, tlsa, &chains);
+    if options.full {
+        grade::apply(&mut report);
+    }
     Ok(report)
 }
 
@@ -753,8 +758,8 @@ mod tests {
     use rustls::version::{TLS12, TLS13};
     use tls_check_cert::TrustStore;
     use tls_check_model::{
-        AltName, Certificate, ChainEntry, Finding, FindingId, Renegotiation, Severity, Support, TrustResult,
-        TrustStoreKind,
+        AltName, Certificate, ChainEntry, Finding, FindingId, Grade, GradeCap, Renegotiation, Severity,
+        Support, TrustResult, TrustStoreKind,
     };
     use tls_check_net::{AttemptError, FailedAttempt, LookupError};
     use tls_check_testkit as testkit;
@@ -2489,6 +2494,26 @@ mod tests {
         assert_eq!(findings(&report), []);
         assert_eq!(endpoint(&report).trust.len(), 1);
         assert_eq!(endpoint(&report).trust[0].store, TrustStoreKind::Custom);
+    }
+
+    /// The grade comes last, after CAA and DANE, in full mode only. Needs local port binding.
+    #[test]
+    fn full_mode_grades_the_report() {
+        let identity = testkit::with_intermediate(&["127.0.0.1"]);
+        let ca_file =
+            testkit::temp_file("grade-ca.pem", testkit::pem(identity.root.as_ref().unwrap()).as_bytes());
+        let port = testkit::serve_loopback_many(testkit::server_config(identity, &[&TLS12]));
+        let target: Target = format!("127.0.0.1:{port}").parse().unwrap();
+        let options = Options { ca_file: Some(ca_file), full: true, ..options() };
+
+        let report = quick_blocking(&target, &options).unwrap();
+
+        assert_eq!(report.grade, Some(Grade::AMinus), "{:?}", findings(&report));
+        assert!(
+            report.grade_caps.contains(&GradeCap { id: FindingId::ProtoNoTls13, grade: Grade::AMinus }),
+            "{:?}",
+            report.grade_caps
+        );
     }
 
     /// Needs local port binding (not available in every sandbox).

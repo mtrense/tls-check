@@ -52,6 +52,15 @@ pub enum Grade {
     F,
 }
 
+/// A finding that caps the grade (full mode): the best grade the report can get because of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct GradeCap {
+    /// The finding (by id; it may occur once per endpoint, e.g. `proto.legacy_tls`, but caps only once).
+    pub id: FindingId,
+    /// The grade it caps at, e.g. `C` for `proto.legacy_tls` or `F` for any `CRIT` finding.
+    pub grade: Grade,
+}
+
 impl fmt::Display for Grade {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(match self {
@@ -754,6 +763,9 @@ pub struct Report {
     pub findings: Vec<Finding>,
     /// Only set in full mode.
     pub grade: Option<Grade>,
+    /// Why `grade` is not better (full mode): the findings that cap it, one per id, worst first; empty when
+    /// not graded or nothing caps it.
+    pub grade_caps: Vec<GradeCap>,
     /// The target's CAA records and whether they permit the issuers of the checked certificates; `None` for
     /// IP targets.
     pub caa: Option<Caa>,
@@ -894,6 +906,7 @@ impl Report {
             endpoints: Vec::new(),
             findings: Vec::new(),
             grade: None,
+            grade_caps: Vec::new(),
             caa: None,
             dane: None,
         }

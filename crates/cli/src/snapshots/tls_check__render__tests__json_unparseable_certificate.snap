@@ -135,6 +135,7 @@ expression: render_json(&report_with_unparseable())
   ],
   "findings": [],
   "grade": null,
+  "grade_caps": [],
   "caa": null,
   "dane": null
 }

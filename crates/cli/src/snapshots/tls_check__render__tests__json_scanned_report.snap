@@ -220,6 +220,7 @@ expression: render_json(&scanned_report())
   ],
   "findings": [],
   "grade": null,
+  "grade_caps": [],
   "caa": null,
   "dane": null
 }

@@ -188,6 +188,7 @@ expression: render_json(&full_report())
     }
   ],
   "grade": null,
+  "grade_caps": [],
   "caa": {
     "name": "example.com",
     "owner": "example.com",

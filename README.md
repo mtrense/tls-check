@@ -176,16 +176,18 @@ Both documents start with `schema_version` (currently `1`), which is incremented
 
 ## Grade (full mode only)
 
-The grade starts at `A` and is capped by the worst finding:
+The grade starts at `A` and is capped by the worst finding of any checked address (each finding caps once, however many addresses it occurs on):
 
 | Grade | Condition |
 |---|---|
-| `A+` | No `WARN`/`CRIT` findings and HSTS with `max-age` ≥ 6 months |
+| `A+` | No `WARN`/`CRIT` findings and HSTS with `max-age` ≥ 6 months on every address (HTTP targets only) |
 | `A` | No `WARN`/`CRIT` findings |
-| `A-` | Only "modern best practice" warnings: no TLS 1.3, no post-quantum key exchange, short HSTS |
-| `B` | Weak but not broken: cipher suites without forward secrecy, 64-bit block ciphers, chain problems |
+| `A-` | Only "modern best practice" warnings: no TLS 1.3, no post-quantum key exchange, missing, invalid or short HSTS |
+| `B` | Any other `WARN` finding, i.e. weak but not broken: cipher suites without forward secrecy, 64-bit block ciphers, chain problems, … |
 | `C` | TLS 1.0 or 1.1 enabled |
 | `F` | Any `CRIT` finding |
+
+`INFO` findings do not cap the grade, except that a failed HSTS request rules out `A+`; neither do TLSA records whose DNSSEC status could not be determined (`dane.insecure` when the resolver does not pass DNSSEC records). The JSON report lists the capping findings in `grade_caps` (`[{"id", "grade"}]`, worst first).
 
 ## Exit codes
 

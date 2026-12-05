@@ -1087,6 +1087,24 @@
       ],
       "type": "string"
     },
+    "GradeCap": {
+      "description": "A finding that caps the grade (full mode): the best grade the report can get because of it.",
+      "properties": {
+        "grade": {
+          "$ref": "#/$defs/Grade",
+          "description": "The grade it caps at, e.g. `C` for `proto.legacy_tls` or `F` for any `CRIT` finding."
+        },
+        "id": {
+          "$ref": "#/$defs/FindingId",
+          "description": "The finding (by id; it may occur once per endpoint, e.g. `proto.legacy_tls`, but caps only once)."
+        }
+      },
+      "required": [
+        "id",
+        "grade"
+      ],
+      "type": "object"
+    },
     "Handshake": {
       "description": "Negotiated handshake parameters.",
       "properties": {
@@ -1810,6 +1828,13 @@
       ],
       "description": "Only set in full mode."
     },
+    "grade_caps": {
+      "description": "Why `grade` is not better (full mode): the findings that cap it, one per id, worst first; empty when\nnot graded or nothing caps it.",
+      "items": {
+        "$ref": "#/$defs/GradeCap"
+      },
+      "type": "array"
+    },
     "schema_version": {
       "const": 1,
       "description": "Version of the JSON format (`SCHEMA_VERSION` in the model); incremented on incompatible changes.",
@@ -1826,7 +1851,8 @@
     "target",
     "addresses",
     "endpoints",
-    "findings"
+    "findings",
+    "grade_caps"
   ],
   "title": "Report",
   "type": "object"

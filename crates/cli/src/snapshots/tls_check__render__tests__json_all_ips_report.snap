@@ -245,6 +245,7 @@ expression: render_json(&all_ips_report())
     }
   ],
   "grade": null,
+  "grade_caps": [],
   "caa": {
     "name": "example.com",
     "owner": null,
