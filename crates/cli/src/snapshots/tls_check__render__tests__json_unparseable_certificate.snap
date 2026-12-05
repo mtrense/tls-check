@@ -29,7 +29,7 @@ expression: render_json(&report_with_unparseable())
         },
         "key_exchange_group": {
           "id": 29,
-          "name": "X25519"
+          "name": "x25519"
         },
         "alpn": null,
         "ocsp_stapled": true,

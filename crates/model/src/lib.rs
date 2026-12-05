@@ -1,6 +1,7 @@
 //! Shared data types for tls-check. No I/O.
 
 pub mod finding_id;
+pub mod registry;
 pub mod report;
 pub mod schema;
 pub mod starttls;

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::finding_id::FindingId;
+use crate::registry::{CipherSuite, NamedGroup, ProtocolVersion};
 use crate::target::Target;
 
 /// Version of the JSON format, the `schema_version` field of [`Report`] and [`ErrorReport`].
@@ -88,9 +89,10 @@ impl Finding {
     }
 }
 
-/// A TLS registry value: IANA code point plus display name (hex code point if unnamed).
+/// A TLS registry value: IANA code point plus display name (hex code point if unregistered).
 ///
-/// Displays as its name. Placeholder until the M7 registry types exist.
+/// Displays as its name. Names come from the IANA registries; details such as a cipher suite's algorithms
+/// are looked up by `id` (`registry::CipherSuite::from_id`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct CodePoint {
     pub id: u16,
@@ -100,6 +102,25 @@ pub struct CodePoint {
 impl CodePoint {
     pub fn new(id: u16, name: impl Into<String>) -> Self {
         CodePoint { id, name: name.into() }
+    }
+
+    /// A protocol version, named by [`ProtocolVersion`](crate::registry::ProtocolVersion).
+    pub fn version(id: u16) -> Self {
+        Self::named(id, ProtocolVersion::from_id(id).map(ProtocolVersion::name))
+    }
+
+    /// A cipher suite, named by [`CipherSuite`](crate::registry::CipherSuite).
+    pub fn cipher_suite(id: u16) -> Self {
+        Self::named(id, CipherSuite::from_id(id).map(|s| s.name))
+    }
+
+    /// A key exchange group, named by [`NamedGroup`](crate::registry::NamedGroup).
+    pub fn group(id: u16) -> Self {
+        Self::named(id, NamedGroup::from_id(id).map(|g| g.name))
+    }
+
+    fn named(id: u16, name: Option<&str>) -> Self {
+        CodePoint { id, name: name.map_or_else(|| format!("{id:#06x}"), str::to_owned) }
     }
 }
 
@@ -906,6 +927,29 @@ mod tests {
         let group = CodePoint::new(0x11ec, "X25519MLKEM768");
         assert_eq!(group.to_string(), "X25519MLKEM768");
         assert_eq!(serde_json::to_string(&group).unwrap(), r#"{"id":4588,"name":"X25519MLKEM768"}"#);
+    }
+
+    #[test]
+    fn code_points_from_the_registries() {
+        assert_eq!(CodePoint::version(0x0304), CodePoint::new(0x0304, "TLSv1.3"));
+        assert_eq!(CodePoint::version(0x0300), CodePoint::new(0x0300, "SSLv3"));
+        assert_eq!(
+            CodePoint::cipher_suite(0xc02b),
+            CodePoint::new(0xc02b, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256")
+        );
+        assert_eq!(CodePoint::group(0x11ec), CodePoint::new(0x11ec, "X25519MLKEM768"));
+        assert_eq!(CodePoint::group(0x001d), CodePoint::new(0x001d, "x25519"));
+    }
+
+    #[test]
+    fn unregistered_code_points_are_named_in_hex() {
+        assert_eq!(CodePoint::version(0x7f1c), CodePoint::new(0x7f1c, "0x7f1c"));
+        assert_eq!(
+            CodePoint::cipher_suite(0x00ab),
+            CodePoint::new(0x00ab, "TLS_DHE_PSK_WITH_AES_256_GCM_SHA384")
+        );
+        assert_eq!(CodePoint::cipher_suite(0xabcd), CodePoint::new(0xabcd, "0xabcd"));
+        assert_eq!(CodePoint::group(0x0001 - 1), CodePoint::new(0, "0x0000"));
     }
 
     fn certificate() -> Certificate {

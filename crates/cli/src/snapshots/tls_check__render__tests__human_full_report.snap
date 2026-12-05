@@ -11,7 +11,7 @@ Handshake
   SNI          example.com
   Version      TLSv1.2
   Cipher       TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-  Group        X25519
+  Group        x25519
   ALPN         -
   OCSP         stapled
   SCTs         2 (2 embedded)
@@ -56,4 +56,4 @@ DANE
 Findings
   INFO  1 of 2 addresses unreachable (tcp.unreachable_address)
   WARN  No post-quantum key exchange (kx.no_pq)
-        Negotiated X25519 with TLSv1.2
+        Negotiated x25519 with TLSv1.2

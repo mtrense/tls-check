@@ -14,7 +14,7 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 pub use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
-use tls_check_model::{Finding, FindingId, Host, Severity};
+use tls_check_model::{CodePoint, Finding, FindingId, Host, Severity, registry};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
@@ -93,25 +93,20 @@ pub struct Negotiated {
 }
 
 impl Negotiated {
-    /// E.g. `TLSv1.3`; unknown versions as hex code point.
+    /// IANA registry names (`tls_check_model::registry`), e.g. `TLSv1.3`; unregistered versions as hex code
+    /// point.
     pub fn version_name(&self) -> String {
-        self.version.as_str().map_or_else(|| hex(&self.version.to_array()), |name| name.replace('_', "."))
+        CodePoint::version(u16::from(self.version)).name
     }
 
-    /// IANA name, e.g. `TLS_AES_128_GCM_SHA256`; unknown suites as hex code point.
+    /// E.g. `TLS_AES_128_GCM_SHA256`; unregistered suites as hex code point.
     pub fn cipher_suite_name(&self) -> String {
-        match self.cipher_suite.as_str() {
-            // rustls prefixes TLS 1.3 suites with `TLS13_`; IANA does not.
-            Some(name) => {
-                name.strip_prefix("TLS13_").map_or_else(|| name.to_owned(), |rest| format!("TLS_{rest}"))
-            }
-            None => hex(&self.cipher_suite.to_array()),
-        }
+        CodePoint::cipher_suite(u16::from(self.cipher_suite)).name
     }
 
-    /// E.g. `X25519MLKEM768`, `secp256r1`; unknown groups as hex code point.
+    /// E.g. `X25519MLKEM768`, `secp256r1`, `x25519`; unregistered groups as hex code point.
     pub fn group_name(&self) -> Option<String> {
-        self.group.map(|group| group.as_str().map_or_else(|| hex(&group.to_array()), str::to_owned))
+        self.group.map(|group| CodePoint::group(u16::from(group)).name)
     }
 
     /// Findings about the negotiated parameters: `kx.no_pq` (`WARN`) unless the key exchange group is
@@ -142,20 +137,10 @@ impl Negotiated {
     }
 }
 
-/// ML-KEM based groups: the IETF hybrids and pure ML-KEM.
+/// ML-KEM based groups: the hybrids and pure ML-KEM (see `registry::NamedGroup::is_post_quantum`).
 fn is_post_quantum(group: NamedGroup) -> bool {
-    matches!(
-        group,
-        NamedGroup::X25519MLKEM768
-            | NamedGroup::secp256r1MLKEM768
-            | NamedGroup::MLKEM512
-            | NamedGroup::MLKEM768
-            | NamedGroup::MLKEM1024
-    ) || group == NamedGroup::Unknown(SECP384R1_MLKEM1024)
+    registry::NamedGroup::from_id(u16::from(group)).is_some_and(registry::NamedGroup::is_post_quantum)
 }
-
-/// `SecP384r1MLKEM1024`, not (yet) named by rustls.
-const SECP384R1_MLKEM1024: u16 = 0x11ed;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::from("0x"), |mut out, b| {
@@ -635,7 +620,7 @@ mod tests {
         assert_eq!(
             done.negotiated.findings(),
             [Finding::new(FindingId::KxNoPq, Severity::Warn, "No post-quantum key exchange").with_detail(
-                "Negotiated X25519 over TLSv1.3; enable a hybrid post-quantum group such as X25519MLKEM768"
+                "Negotiated x25519 over TLSv1.3; enable a hybrid post-quantum group such as X25519MLKEM768"
             )]
         );
     }
@@ -672,6 +657,8 @@ mod tests {
             NamedGroup::X25519MLKEM768,
             NamedGroup::secp256r1MLKEM768,
             NamedGroup::Unknown(0x11ed), // SecP384r1MLKEM1024
+            NamedGroup::Unknown(0x11ee), // curveSM2MLKEM768
+            NamedGroup::Unknown(0x11ef), // MLKEM1024X448
             NamedGroup::MLKEM512,
             NamedGroup::MLKEM768,
             NamedGroup::MLKEM1024,
@@ -720,6 +707,26 @@ mod tests {
         assert_eq!(unknown.cipher_suite_name(), "0xabcd");
         assert_eq!(unknown.group_name().as_deref(), Some("0x1234"));
         assert_eq!(unknown.alpn_name().as_deref(), Some("0xff78"));
+    }
+
+    #[test]
+    fn names_come_from_the_iana_registries() {
+        let negotiated = Negotiated {
+            version: ProtocolVersion::SSLv3,
+            // rustls: `TLS13_AES_128_GCM_SHA256`; unnamed by rustls: `TLS_DHE_PSK_WITH_AES_256_GCM_SHA384`.
+            cipher_suite: CipherSuite::Unknown(0x00ab),
+            // rustls: `X25519`.
+            group: Some(NamedGroup::X25519),
+            alpn: None,
+            ocsp_response: None,
+            client_auth: None,
+            handshake_time: Duration::ZERO,
+        };
+        assert_eq!(negotiated.version_name(), "SSLv3");
+        assert_eq!(negotiated.cipher_suite_name(), "TLS_DHE_PSK_WITH_AES_256_GCM_SHA384");
+        assert_eq!(negotiated.group_name().as_deref(), Some("x25519"));
+        let tls13 = Negotiated { cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256, ..negotiated };
+        assert_eq!(tls13.cipher_suite_name(), "TLS_AES_128_GCM_SHA256");
     }
 
     #[tokio::test]

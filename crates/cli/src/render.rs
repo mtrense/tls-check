@@ -414,7 +414,7 @@ mod tests {
             sni: Some("example.com".into()),
             version: CodePoint::new(0x0303, "TLSv1.2"),
             cipher_suite: CodePoint::new(0xc02b, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
-            key_exchange_group: Some(CodePoint::new(0x001d, "X25519")),
+            key_exchange_group: Some(CodePoint::new(0x001d, "x25519")),
             alpn: None,
             ocsp_stapled: true,
             client_auth: None,
@@ -485,7 +485,7 @@ mod tests {
 
     fn no_pq() -> Finding {
         Finding::new(FindingId::KxNoPq, Severity::Warn, "No post-quantum key exchange")
-            .with_detail("Negotiated X25519 with TLSv1.2")
+            .with_detail("Negotiated x25519 with TLSv1.2")
     }
 
     fn full_report() -> Report {
@@ -934,7 +934,7 @@ mod tests {
         let out = render(&full_report(), false);
         assert!(!out.contains('\x1b'), "{out:?}");
         // snapshots ignore trailing newlines
-        assert!(out.ends_with("        Negotiated X25519 with TLSv1.2\n"), "{out:?}");
+        assert!(out.ends_with("        Negotiated x25519 with TLSv1.2\n"), "{out:?}");
     }
 
     #[test]

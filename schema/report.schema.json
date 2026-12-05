@@ -394,7 +394,7 @@
       "type": "object"
     },
     "CodePoint": {
-      "description": "A TLS registry value: IANA code point plus display name (hex code point if unnamed).\n\nDisplays as its name. Placeholder until the M7 registry types exist.",
+      "description": "A TLS registry value: IANA code point plus display name (hex code point if unregistered).\n\nDisplays as its name. Names come from the IANA registries; details such as a cipher suite's algorithms\nare looked up by `id` (`registry::CipherSuite::from_id`).",
       "properties": {
         "id": {
           "format": "uint16",

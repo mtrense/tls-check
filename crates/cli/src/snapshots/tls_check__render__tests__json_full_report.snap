@@ -32,7 +32,7 @@ expression: render_json(&full_report())
         },
         "key_exchange_group": {
           "id": 29,
-          "name": "X25519"
+          "name": "x25519"
         },
         "alpn": null,
         "ocsp_stapled": true,
@@ -171,7 +171,7 @@ expression: render_json(&full_report())
           "id": "kx.no_pq",
           "severity": "warn",
           "title": "No post-quantum key exchange",
-          "detail": "Negotiated X25519 with TLSv1.2"
+          "detail": "Negotiated x25519 with TLSv1.2"
         }
       ]
     }

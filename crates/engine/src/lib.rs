@@ -543,12 +543,9 @@ async fn starttls_dialog<S: AsyncRead + AsyncWrite + Unpin>(
 fn handshake_summary(sni: Option<String>, negotiated: &Negotiated) -> Handshake {
     Handshake {
         sni,
-        version: CodePoint::new(u16::from(negotiated.version), negotiated.version_name()),
-        cipher_suite: CodePoint::new(u16::from(negotiated.cipher_suite), negotiated.cipher_suite_name()),
-        key_exchange_group: negotiated
-            .group
-            .zip(negotiated.group_name())
-            .map(|(group, name)| CodePoint::new(u16::from(group), name)),
+        version: CodePoint::version(u16::from(negotiated.version)),
+        cipher_suite: CodePoint::cipher_suite(u16::from(negotiated.cipher_suite)),
+        key_exchange_group: negotiated.group.map(|group| CodePoint::group(u16::from(group))),
         alpn: negotiated.alpn_name(),
         ocsp_stapled: negotiated.ocsp_response.is_some(),
         client_auth: negotiated.client_auth.as_ref().map(|request| ClientAuthRequest {
@@ -1215,7 +1212,7 @@ mod tests {
         assert_eq!(endpoint(&report).peer, "192.0.2.2:8443".parse::<SocketAddr>().unwrap());
         let handshake = &endpoint(&report).handshake;
         assert_eq!(handshake.version, CodePoint::new(0x0303, "TLSv1.2"));
-        assert_eq!(handshake.key_exchange_group, Some(CodePoint::new(0x001d, "X25519")));
+        assert_eq!(handshake.key_exchange_group, Some(CodePoint::new(0x001d, "x25519")));
         assert!(handshake.ocsp_stapled);
     }
 

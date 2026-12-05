@@ -13,7 +13,7 @@ Handshake 192.0.2.1:443
   SNI          example.com
   Version      TLSv1.2
   Cipher       TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-  Group        X25519
+  Group        x25519
   ALPN         -
   OCSP         stapled
   Client auth  not requested
@@ -34,7 +34,7 @@ Certificate 192.0.2.1:443
 
 Findings 192.0.2.1:443
   WARN  No post-quantum key exchange (kx.no_pq)
-        Negotiated X25519 with TLSv1.2
+        Negotiated x25519 with TLSv1.2
 
 Handshake 192.0.2.2:443
   SNI          example.com
