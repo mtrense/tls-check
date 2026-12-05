@@ -7,6 +7,8 @@
 //! detection per version, see [`enumerate_suites`].
 
 mod client_hello;
+mod groups;
+mod removal;
 mod server_hello;
 mod suites;
 #[cfg(test)]
@@ -14,8 +16,10 @@ mod test_support;
 mod versions;
 
 pub use client_hello::{ClientHello, EncodeError, Extension, KeyShareEntry, MAX_FRAGMENT_LEN};
+pub use groups::{GroupEnumeration, enumerate_groups};
 pub use server_hello::{
-    Alert, HELLO_RETRY_REQUEST_RANDOM, ParseError, RawExtension, ServerHello, ServerResponse,
+    Alert, HELLO_RETRY_REQUEST_RANDOM, ParseError, RawExtension, ServerFlight, ServerHello,
+    ServerKeyExchange, ServerResponse,
 };
 pub use suites::{Preference, SuiteEnumeration, enumerate_suites};
 pub use versions::{

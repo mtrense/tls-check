@@ -111,3 +111,79 @@ pub(crate) fn sent_suites(hello: &[u8]) -> Vec<u16> {
     let len = usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
     hello[at + 2..at + 2 + len].chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
 }
+
+/// A TLS 1.3 `HelloRetryRequest` choosing `suite` and asking for `group`.
+pub(crate) fn hello_retry(suite: u16, group: u16) -> Vec<u8> {
+    tls13_answer(crate::HELLO_RETRY_REQUEST_RANDOM, suite, &group.to_be_bytes())
+}
+
+/// A TLS 1.3 `ServerHello` choosing `suite` with a (dummy) key share of `group`.
+pub(crate) fn tls13_server_hello(suite: u16, group: u16) -> Vec<u8> {
+    tls13_answer([1; 32], suite, &[&group.to_be_bytes()[..], &[0, 2, 9, 9]].concat())
+}
+
+fn tls13_answer(random: [u8; 32], suite: u16, key_share: &[u8]) -> Vec<u8> {
+    let mut body = 0x0303_u16.to_be_bytes().to_vec();
+    body.extend(random);
+    body.push(0); // session_id
+    body.extend(suite.to_be_bytes());
+    body.push(0); // compression
+    body.extend(u16::try_from(10 + key_share.len()).unwrap().to_be_bytes()); // extensions length
+    body.extend([0, 43, 0, 2, 3, 4]); // supported_versions: TLS 1.3
+    body.extend([0, 51]); // key_share
+    body.extend(u16::try_from(key_share.len()).unwrap().to_be_bytes());
+    body.extend(key_share);
+    let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+    record(22, &[&[2][..], &len[1..], &body].concat())
+}
+
+/// A TLS ≤ 1.2 flight: `ServerHello` for `version`/`suite`, `ServerKeyExchange` with `key_exchange` as its
+/// body, `ServerHelloDone`.
+pub(crate) fn key_exchange_flight(version: u16, suite: u16, key_exchange: &[u8]) -> Vec<u8> {
+    let message = |kind: u8, body: &[u8]| {
+        let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+        [&[kind][..], &len[1..], body].concat()
+    };
+    let hello = server_hello(version, suite);
+    [hello, record(22, &[message(12, key_exchange), message(14, &[])].concat())].concat()
+}
+
+/// `ServerKeyExchange` body for ECDHE on `group` (dummy point and signature).
+pub(crate) fn ecdhe_params(group: u16) -> Vec<u8> {
+    [&[3][..], &group.to_be_bytes(), &[1, 4], &[4, 3, 0, 1, 0xaa]].concat()
+}
+
+/// `ServerKeyExchange` body for DHE with a prime of `bits` bits (generator 2, dummy value and signature).
+pub(crate) fn dhe_params(bits: usize) -> Vec<u8> {
+    let prime = vec![0xff; bits / 8];
+    let len = u16::try_from(prime.len()).unwrap().to_be_bytes();
+    [&len[..], &prime, &[0, 1, 2], &[0, 1, 5], &[4, 1, 0, 1, 0xaa]].concat()
+}
+
+/// Data of the extension `kind` of a `ClientHello` record.
+pub(crate) fn sent_extension(hello: &[u8], kind: u16) -> Option<Vec<u8>> {
+    let u16_at = |at: usize| usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
+    let at = 5 + 4 + 2 + 32;
+    let at = at + 1 + usize::from(hello[at]); // session_id
+    let at = at + 2 + u16_at(at); // cipher_suites
+    let at = at + 1 + usize::from(hello[at]); // compression_methods
+    if at >= hello.len() {
+        return None;
+    }
+    let end = at + 2 + u16_at(at);
+    let mut at = at + 2;
+    while at < end {
+        let len = u16_at(at + 2);
+        if u16_at(at) == usize::from(kind) {
+            return Some(hello[at + 4..at + 4 + len].to_vec());
+        }
+        at += 4 + len;
+    }
+    None
+}
+
+/// The `supported_groups` of a `ClientHello` record (empty without the extension).
+pub(crate) fn sent_groups(hello: &[u8]) -> Vec<u16> {
+    sent_extension(hello, 10)
+        .map_or_else(Vec::new, |data| data[2..].chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
+}

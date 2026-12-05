@@ -1,10 +1,13 @@
 //! Parser for the server's first answer to a `ClientHello`: `ServerHello` (RFC 5246 §7.4.1.3, RFC 8446
 //! §4.1.3, `SSLv3` RFC 6101 §5.6.1.3), `HelloRetryRequest` (RFC 8446 §4.1.4) or an alert (RFC 8446 §6).
 //!
-//! The prober never completes a handshake, so only the first handshake message matters; whatever follows
-//! it (`Certificate`, `ServerKeyExchange`, …) is ignored.
+//! The prober never completes a handshake: [`ServerResponse::parse`] reads only the first handshake message
+//! and ignores whatever follows it; [`ServerFlight::parse`] reads on to the TLS ≤ 1.2 `ServerKeyExchange`
+//! for the key exchange group or DH parameters.
 
 use std::fmt;
+
+use tls_check_model::registry::{CipherSuite, KeyExchange};
 
 use crate::client_hello::KeyShareEntry;
 
@@ -75,6 +78,8 @@ pub enum ParseError {
     RecordTooLong(usize),
     /// A field is truncated, too long or inconsistent; names the field.
     Malformed(&'static str),
+    /// The `ServerKeyExchange` parameters are truncated or invalid.
+    MalformedKeyExchange,
 }
 
 impl fmt::Display for ParseError {
@@ -86,6 +91,7 @@ impl fmt::Display for ParseError {
             }
             ParseError::RecordTooLong(len) => write!(f, "TLS record too long: {len} bytes"),
             ParseError::Malformed(field) => write!(f, "malformed ServerHello: {field}"),
+            ParseError::MalformedKeyExchange => f.write_str("malformed ServerKeyExchange"),
         }
     }
 }
@@ -101,49 +107,173 @@ impl ServerResponse {
     ///
     /// When the bytes cannot be the answer to a `ClientHello`, see [`ParseError`].
     pub fn parse(received: &[u8]) -> Result<Option<ServerResponse>, ParseError> {
-        let mut rest = received;
-        let mut record_version = None;
-        let mut handshake = Vec::new();
-        loop {
-            let Some(&content_type) = rest.first() else { return Ok(None) };
-            if content_type != CONTENT_TYPE_HANDSHAKE && content_type != CONTENT_TYPE_ALERT {
-                return Err(ParseError::UnexpectedContentType(content_type));
-            }
-            if !handshake.is_empty() && content_type != CONTENT_TYPE_HANDSHAKE {
-                return Err(ParseError::Malformed("handshake record"));
-            }
-            let Some(header) = rest.get(..5) else { return Ok(None) };
-            let version = u16::from_be_bytes([header[1], header[2]]);
-            let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
-            if len > MAX_RECORD_LEN {
-                return Err(ParseError::RecordTooLong(len));
-            }
-            let Some(fragment) = rest.get(5..5 + len) else { return Ok(None) };
-            rest = &rest[5 + len..];
-            if content_type == CONTENT_TYPE_ALERT {
-                let &[level, description] = fragment else { return Err(ParseError::Malformed("alert")) };
-                return Ok(Some(ServerResponse::Alert(Alert { level, description })));
-            }
-            if fragment.is_empty() {
-                return Err(ParseError::Malformed("handshake record"));
-            }
-            let record_version = *record_version.get_or_insert(version);
-            handshake.extend_from_slice(fragment);
-            if handshake[0] != HANDSHAKE_SERVER_HELLO {
-                return Err(ParseError::UnexpectedMessage(handshake[0]));
-            }
-            if handshake.len() < 4 {
-                continue;
-            }
-            let body_len =
-                usize::from(handshake[1]) << 16 | usize::from(handshake[2]) << 8 | usize::from(handshake[3]);
-            if let Some(body) = handshake.get(4..4 + body_len) {
+        let walked = walk(received, |record_version, _, body| {
+            ServerHello::parse(record_version, body).map(|hello| Some(hello.into_response()))
+        })?;
+        Ok(walked.map(|walked| match walked {
+            Walked::Alert(alert) => ServerResponse::Alert(alert),
+            Walked::Done(response) => response,
+        }))
+    }
+}
+
+/// The server's answer to a `ClientHello` up to its key exchange parameters: for TLS ≤ 1.2 the messages
+/// after the `ServerHello` are read up to the `ServerKeyExchange` (or `ServerHelloDone`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerFlight {
+    pub response: ServerResponse,
+    /// The ECDHE/DHE parameters of the `ServerKeyExchange`; `None` for an alert, a `HelloRetryRequest`,
+    /// TLS 1.3 (encrypted after the `ServerHello`) and key exchanges without (parsed) parameters.
+    pub key_exchange: Option<ServerKeyExchange>,
+}
+
+/// Key exchange parameters of a TLS ≤ 1.2 `ServerKeyExchange` (RFC 8422 §5.4, RFC 5246 §7.4.3); the public
+/// value and signature are not kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerKeyExchange {
+    /// ECDHE on a named curve (`supported_groups` code point).
+    NamedCurve(u16),
+    /// ECDHE on explicit curve parameters: `curve_type` 1 (`explicit_prime`) or 2 (`explicit_char2`).
+    ExplicitCurve(u8),
+    /// DHE: prime `p` and generator `g`, big-endian as sent.
+    FiniteField { prime: Vec<u8>, generator: Vec<u8> },
+}
+
+const HANDSHAKE_SERVER_KEY_EXCHANGE: u8 = 12;
+const HANDSHAKE_SERVER_HELLO_DONE: u8 = 14;
+const CURVE_TYPE_NAMED: u8 = 3;
+
+impl ServerFlight {
+    /// Parses the server's answer from the start of `received` like [`ServerResponse::parse`], but reads
+    /// on to the `ServerKeyExchange` after a TLS ≤ 1.2 `ServerHello`.
+    ///
+    /// # Errors
+    ///
+    /// See [`ParseError`]; also when the `ServerKeyExchange` is malformed.
+    pub fn parse(received: &[u8]) -> Result<Option<ServerFlight>, ParseError> {
+        let mut first: Option<ServerHello> = None;
+        let walked = walk(received, |record_version, kind, body| {
+            let Some(hello) = first.take() else {
                 let hello = ServerHello::parse(record_version, body)?;
-                return Ok(Some(if hello.is_hello_retry_request() {
-                    ServerResponse::HelloRetryRequest(hello)
-                } else {
-                    ServerResponse::ServerHello(hello)
-                }));
+                if hello.is_hello_retry_request() || hello.selected_version() > TLS12 {
+                    return Ok(Some(ServerFlight { response: hello.into_response(), key_exchange: None }));
+                }
+                first = Some(hello);
+                return Ok(None);
+            };
+            let key_exchange = match kind {
+                HANDSHAKE_SERVER_KEY_EXCHANGE => ServerKeyExchange::parse(hello.cipher_suite, body)?,
+                HANDSHAKE_SERVER_HELLO_DONE => None,
+                _ => {
+                    first = Some(hello);
+                    return Ok(None);
+                }
+            };
+            Ok(Some(ServerFlight { response: ServerResponse::ServerHello(hello), key_exchange }))
+        })?;
+        Ok(walked.map(|walked| match walked {
+            Walked::Alert(alert) => {
+                ServerFlight { response: ServerResponse::Alert(alert), key_exchange: None }
+            }
+            Walked::Done(flight) => flight,
+        }))
+    }
+}
+
+impl ServerKeyExchange {
+    /// `None` when the suite's key exchange is not ECDHE/DHE (or the suite is unknown).
+    fn parse(cipher_suite: u16, body: &[u8]) -> Result<Option<ServerKeyExchange>, ParseError> {
+        let malformed = |_| ParseError::MalformedKeyExchange;
+        let mut reader = Reader(body);
+        match CipherSuite::from_id(cipher_suite).map(|suite| suite.kx) {
+            Some(KeyExchange::Ecdhe) => match reader.u8("curve_type").map_err(malformed)? {
+                CURVE_TYPE_NAMED => {
+                    Ok(Some(ServerKeyExchange::NamedCurve(reader.u16("named_curve").map_err(malformed)?)))
+                }
+                curve_type @ (1 | 2) => Ok(Some(ServerKeyExchange::ExplicitCurve(curve_type))),
+                _ => Err(ParseError::MalformedKeyExchange),
+            },
+            Some(KeyExchange::Dhe) => {
+                let prime = reader.u16_prefixed("dh_p").map_err(malformed)?;
+                let generator = reader.u16_prefixed("dh_g").map_err(malformed)?;
+                if prime.is_empty() || generator.is_empty() {
+                    return Err(ParseError::MalformedKeyExchange);
+                }
+                Ok(Some(ServerKeyExchange::FiniteField {
+                    prime: prime.to_vec(),
+                    generator: generator.to_vec(),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Size of the DH prime in bits (leading zero bits not counted); `None` for ECDHE.
+    pub fn prime_bits(&self) -> Option<u32> {
+        let ServerKeyExchange::FiniteField { prime, .. } = self else { return None };
+        let Some(at) = prime.iter().position(|byte| *byte != 0) else { return Some(0) };
+        let bytes = u32::try_from(prime.len() - at).ok()?;
+        Some(bytes * 8 - prime[at].leading_zeros())
+    }
+}
+
+const TLS12: u16 = 0x0303;
+
+/// How [`walk`] ended.
+enum Walked<T> {
+    /// The first record was an alert.
+    Alert(Alert),
+    /// The visitor was done.
+    Done(T),
+}
+
+/// Reassembles the handshake messages from the records in `received` and hands each complete one to
+/// `visit(version of the first record, message type, body)` until it returns `Some`; the first message must
+/// be a `ServerHello`, an alert is only accepted as the first record. `Ok(None)`: incomplete.
+fn walk<T>(
+    received: &[u8],
+    mut visit: impl FnMut(u16, u8, &[u8]) -> Result<Option<T>, ParseError>,
+) -> Result<Option<Walked<T>>, ParseError> {
+    let mut rest = received;
+    let mut record_version = None;
+    let mut handshake = Vec::new();
+    let mut consumed = 0;
+    loop {
+        let Some(&content_type) = rest.first() else { return Ok(None) };
+        if content_type != CONTENT_TYPE_HANDSHAKE && content_type != CONTENT_TYPE_ALERT {
+            return Err(ParseError::UnexpectedContentType(content_type));
+        }
+        if !handshake.is_empty() && content_type != CONTENT_TYPE_HANDSHAKE {
+            return Err(ParseError::Malformed("handshake record"));
+        }
+        let Some(header) = rest.get(..5) else { return Ok(None) };
+        let version = u16::from_be_bytes([header[1], header[2]]);
+        let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        if len > MAX_RECORD_LEN {
+            return Err(ParseError::RecordTooLong(len));
+        }
+        let Some(fragment) = rest.get(5..5 + len) else { return Ok(None) };
+        rest = &rest[5 + len..];
+        if content_type == CONTENT_TYPE_ALERT {
+            let &[level, description] = fragment else { return Err(ParseError::Malformed("alert")) };
+            return Ok(Some(Walked::Alert(Alert { level, description })));
+        }
+        if fragment.is_empty() {
+            return Err(ParseError::Malformed("handshake record"));
+        }
+        let record_version = *record_version.get_or_insert(version);
+        handshake.extend_from_slice(fragment);
+        if handshake[0] != HANDSHAKE_SERVER_HELLO {
+            return Err(ParseError::UnexpectedMessage(handshake[0]));
+        }
+        while let Some(header) = handshake.get(consumed..consumed + 4) {
+            let kind = header[0];
+            let body_len =
+                usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]);
+            let Some(body) = handshake.get(consumed + 4..consumed + 4 + body_len) else { break };
+            consumed += 4 + body_len;
+            if let Some(done) = visit(record_version, kind, body)? {
+                return Ok(Some(Walked::Done(done)));
             }
         }
     }
@@ -249,6 +379,14 @@ impl ServerHello {
             }
         }
         Ok(())
+    }
+
+    fn into_response(self) -> ServerResponse {
+        if self.is_hello_retry_request() {
+            ServerResponse::HelloRetryRequest(self)
+        } else {
+            ServerResponse::ServerHello(self)
+        }
     }
 
     /// Whether this is a `HelloRetryRequest` (random is [`HELLO_RETRY_REQUEST_RANDOM`]).
@@ -586,6 +724,128 @@ mod tests {
         let hello_message = message(2, &ok);
         let bytes = [record(22, 0x0303, &hello_message[..10]), record(21, 0x0303, &[2, 40])].concat();
         assert_eq!(malformed(&bytes), "handshake record");
+    }
+
+    // ServerHello flight up to the ServerKeyExchange (TLS ≤ 1.2).
+
+    /// `ServerKeyExchange` body with ECDHE `named_curve` `group` and a dummy point and signature.
+    fn ecdhe_params(group: u16) -> Vec<u8> {
+        [&[3][..], &group.to_be_bytes(), &[2, 4, 4], &[4, 3, 0, 1, 0xaa]].concat()
+    }
+
+    /// `ServerKeyExchange` body with DHE `prime`, generator 2, a dummy public value and signature.
+    fn dhe_params(prime: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(prime.len()).unwrap().to_be_bytes();
+        [&len[..], prime, &[0, 1, 2], &[0, 2, 7, 7], &[4, 1, 0, 1, 0xaa]].concat()
+    }
+
+    fn flight(bytes: &[u8]) -> ServerFlight {
+        ServerFlight::parse(bytes).unwrap().expect("complete flight")
+    }
+
+    #[test]
+    fn flight_reads_the_ecdhe_curve_after_the_certificate() {
+        let mut messages = message(2, &hello_body(0x0303, [1; 32], 0xc02f, None));
+        messages.extend(message(11, &[0, 0, 3, 0, 0, 0]));
+        messages.extend(message(12, &ecdhe_params(0x0017)));
+        // split across records at an arbitrary point
+        let bytes = [record(22, 0x0303, &messages[..50]), record(22, 0x0303, &messages[50..])].concat();
+        let parsed = flight(&bytes);
+        assert_eq!(hello(parsed.response).cipher_suite, 0xc02f);
+        assert_eq!(parsed.key_exchange, Some(ServerKeyExchange::NamedCurve(0x0017)));
+        for len in 0..bytes.len() {
+            assert_eq!(ServerFlight::parse(&bytes[..len]), Ok(None), "prefix of {len} bytes");
+        }
+        let done = [bytes.as_slice(), &record(22, 0x0303, &message(14, &[]))].concat();
+        assert_eq!(flight(&done).key_exchange, Some(ServerKeyExchange::NamedCurve(0x0017)));
+    }
+
+    #[test]
+    fn flight_reads_the_dh_prime() {
+        let prime = [[0x7f].as_slice(), &[0xff; 127]].concat();
+        let mut messages = message(2, &hello_body(0x0301, [1; 32], 0x0033, None));
+        messages.extend(message(12, &dhe_params(&prime)));
+        let parsed = flight(&record(22, 0x0301, &messages));
+        let kx = parsed.key_exchange.unwrap();
+        assert_eq!(kx, ServerKeyExchange::FiniteField { prime: prime.clone(), generator: vec![2] });
+        assert_eq!(kx.prime_bits(), Some(1023));
+        assert_eq!(ServerKeyExchange::NamedCurve(0x0017).prime_bits(), None);
+        let padded = ServerKeyExchange::FiniteField {
+            prime: [&[0, 0, 1][..], &[0; 255]].concat(),
+            generator: vec![2],
+        };
+        assert_eq!(padded.prime_bits(), Some(2041), "leading zero bytes do not count");
+    }
+
+    #[test]
+    fn flight_explicit_curve() {
+        let mut messages = message(2, &hello_body(0x0303, [1; 32], 0xc013, None));
+        messages.extend(message(12, &[1, 0, 0]));
+        let parsed = flight(&record(22, 0x0303, &messages));
+        assert_eq!(parsed.key_exchange, Some(ServerKeyExchange::ExplicitCurve(1)));
+    }
+
+    #[test]
+    fn flight_without_key_exchange() {
+        // RSA key transport: Certificate, ServerHelloDone
+        let mut messages = message(2, &hello_body(0x0303, [1; 32], 0x002f, None));
+        messages.extend(message(11, &[0, 0, 0]));
+        messages.extend(message(14, &[]));
+        assert_eq!(flight(&record(22, 0x0303, &messages)).key_exchange, None);
+        // RSA_EXPORT with a temporary RSA key: not parsed
+        let mut messages = message(2, &hello_body(0x0300, [1; 32], 0x0003, None));
+        messages.extend(message(12, &[0, 1, 0xff, 0, 1, 3]));
+        assert_eq!(flight(&record(22, 0x0300, &messages)).key_exchange, None);
+    }
+
+    #[test]
+    fn flight_ends_at_tls13_hello_retry_and_alert() {
+        let block = ext(43, &[3, 4]);
+        let tls13 = record(22, 0x0303, &message(2, &hello_body(0x0303, [1; 32], 0x1301, Some(&block))));
+        let parsed = flight(&tls13);
+        assert_eq!(hello(parsed.response).selected_version(), 0x0304);
+        assert_eq!(parsed.key_exchange, None);
+        let block = [ext(43, &[3, 4]), ext(51, &[0, 0x17])].concat();
+        let retry = record(
+            22,
+            0x0303,
+            &message(2, &hello_body(0x0303, HELLO_RETRY_REQUEST_RANDOM, 0x1301, Some(&block))),
+        );
+        assert!(matches!(flight(&retry).response, ServerResponse::HelloRetryRequest(_)));
+        assert_eq!(
+            flight(&record(21, 0x0303, &[2, 40])).response,
+            ServerResponse::Alert(Alert { level: 2, description: 40 })
+        );
+    }
+
+    #[test]
+    fn flight_errors() {
+        let hello_record = |suite| record(22, 0x0303, &message(2, &hello_body(0x0303, [1; 32], suite, None)));
+        let with = |suite, kx: &[u8]| [hello_record(suite), record(22, 0x0303, &message(12, kx))].concat();
+        let error = |bytes: &[u8]| ServerFlight::parse(bytes).unwrap_err();
+        assert_eq!(error(&with(0xc02f, &[3, 0])), ParseError::MalformedKeyExchange);
+        assert_eq!(error(&with(0xc02f, &[4, 0, 0x17])), ParseError::MalformedKeyExchange);
+        assert_eq!(error(&with(0x0033, &[0, 0])), ParseError::MalformedKeyExchange, "empty prime");
+        assert_eq!(error(&with(0x0033, &[0, 9, 1])), ParseError::MalformedKeyExchange);
+        assert_eq!(error(&with(0x0033, &[0, 1, 0xff])), ParseError::MalformedKeyExchange, "no generator");
+        // an alert after the ServerHello
+        let bytes = [hello_record(0xc02f), record(21, 0x0303, &[2, 80])].concat();
+        assert_eq!(error(&bytes), ParseError::Malformed("handshake record"));
+        assert_eq!(error(b"HTTP/1.1 400"), ParseError::UnexpectedContentType(72));
+        assert_eq!(ParseError::MalformedKeyExchange.to_string(), "malformed ServerKeyExchange");
+    }
+
+    #[test]
+    fn rustls_tls12_flight_names_the_curve() {
+        let mut hello = client_hello(&[0x0303], &[0xc02b, 0xc02f], x25519_share());
+        hello.extensions[1] = Extension::SupportedGroups(vec![0x0018, 0x0017]);
+        let answer = rustls_answer(&hello);
+        let parsed = flight(&answer);
+        assert!([0xc02b, 0xc02f].contains(&self::hello(parsed.response).cipher_suite));
+        let Some(ServerKeyExchange::NamedCurve(group)) = parsed.key_exchange else {
+            panic!("named curve expected, got {:?}", parsed.key_exchange)
+        };
+        assert!([0x0017, 0x0018].contains(&group));
     }
 
     #[test]

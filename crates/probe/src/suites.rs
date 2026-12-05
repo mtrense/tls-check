@@ -7,8 +7,10 @@
 
 use tls_check_model::registry::{CipherSuite, ProtocolVersion};
 
+use crate::removal::{self, Offer};
 use crate::versions::{
-    exchange, judge, legacy_hello, legacy_suites, no_common_suite, tls13_hello, tls13_suites,
+    TLS13_GROUPS, elliptic_curves, exchange, judge, legacy_hello, legacy_suites, no_common_suite,
+    tls13_hello, tls13_suites, x25519_share,
 };
 use crate::{Connect, MAX_SUITES_PER_HELLO, ProbeOptions, VersionSupport};
 
@@ -53,53 +55,32 @@ pub async fn enumerate_suites<C: Connect>(
     // per chunk the suites found, in the order the server chose them
     let mut chunks = Vec::new();
     for chunk in candidates.chunks(MAX_SUITES_PER_HELLO) {
-        let mut remaining = chunk.to_vec();
-        let mut accepted = Vec::new();
-        while !remaining.is_empty() {
-            match probe.offer(&remaining).await {
-                Ok(Some(id)) => {
-                    remaining.retain(|offered| *offered != id);
-                    accepted.push(id);
-                }
-                Ok(None) => break,
-                Err(reason) => {
-                    chunks.push(accepted);
-                    return stopped(chunks.concat(), reason);
-                }
+        match removal::discover(&probe, chunk).await {
+            Ok(accepted) if accepted.is_empty() => {}
+            Ok(accepted) => chunks.push(accepted),
+            Err((accepted, reason)) => {
+                chunks.push(accepted);
+                return stopped(chunks.concat(), reason);
             }
-        }
-        if !accepted.is_empty() {
-            chunks.push(accepted);
         }
     }
     let suites = chunks.concat();
     if suites.len() < 2 {
         return SuiteEnumeration { suites, preference: None, incomplete: None };
     }
-    let reversed: Vec<u16> = suites.iter().rev().copied().collect();
-    let choices = match probe.offer(&suites).await {
-        Ok(first) => probe.offer(&reversed).await.map(|second| (first, second)),
-        Err(reason) => Err(reason),
-    };
-    let (first, second) = match choices {
-        Ok((Some(first), Some(second))) => (first, second),
-        Ok(_) => return stopped(suites, "server rejected the suites it had accepted before".into()),
+    let preference = match removal::preference(&probe, &suites).await {
+        Ok(preference) => preference,
         Err(reason) => return stopped(suites, reason),
     };
-    if first == second {
-        // within a chunk the discovery order is the server's; across chunks it has to be established anew
-        if chunks.len() == 1 {
-            return SuiteEnumeration { suites, preference: Some(Preference::Server), incomplete: None };
-        }
-        return match probe.order(&suites).await {
+    // within a chunk the discovery order is the server's; across chunks it has to be established anew
+    if preference == Preference::Server && chunks.len() > 1 {
+        return match removal::order(&probe, &suites).await {
             Ok(ordered) => {
                 SuiteEnumeration { suites: ordered, preference: Some(Preference::Server), incomplete: None }
             }
             Err(reason) => stopped(suites, reason),
         };
     }
-    let preference =
-        if first == suites[0] && second == reversed[0] { Preference::Client } else { Preference::Mixed };
     SuiteEnumeration { suites, preference: Some(preference), incomplete: None }
 }
 
@@ -113,14 +94,14 @@ struct Probe<'a, C> {
     options: &'a ProbeOptions,
 }
 
-impl<C: Connect> Probe<'_, C> {
-    /// Offers `suites`: `Ok(Some(id))` = accepted `id`, `Ok(None)` = no common suite, `Err` = anything else
-    /// (incl. a suite that was not offered).
+impl<C: Connect> Offer for Probe<'_, C> {
+    const WHAT: &'static str = "suites";
+
     async fn offer(&self, suites: &[u16]) -> Result<Option<u16>, String> {
         let sni = self.options.sni.as_deref();
         let hello = match self.version {
-            ProtocolVersion::Tls13 => tls13_hello(suites, sni),
-            version => legacy_hello(version, suites, sni),
+            ProtocolVersion::Tls13 => tls13_hello(suites, &TLS13_GROUPS, x25519_share(), sni),
+            version => legacy_hello(version, suites, &elliptic_curves(), sni),
         };
         let support = judge(self.version, exchange(self.connector, &hello, self.options.timeout).await?);
         if no_common_suite(&support) {
@@ -140,21 +121,6 @@ impl<C: Connect> Probe<'_, C> {
             VersionSupport::NotSupported(rejection) => Err(rejection.to_string()),
             VersionSupport::Failed(reason) => Err(reason),
         }
-    }
-
-    /// The server's preference order of `suites` (all accepted): offered again and again without the chosen.
-    async fn order(&self, suites: &[u16]) -> Result<Vec<u16>, String> {
-        let mut remaining = suites.to_vec();
-        let mut ordered = Vec::with_capacity(suites.len());
-        while remaining.len() > 1 {
-            let Some(id) = self.offer(&remaining).await? else {
-                return Err("server rejected the suites it had accepted before".into());
-            };
-            remaining.retain(|offered| *offered != id);
-            ordered.push(id);
-        }
-        ordered.extend(remaining);
-        Ok(ordered)
     }
 }
 

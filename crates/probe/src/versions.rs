@@ -179,8 +179,8 @@ pub(crate) fn no_common_suite(support: &VersionSupport) -> bool {
 
 /// What came back for one hello.
 #[derive(Debug)]
-pub(crate) enum Answer {
-    Response(ServerResponse),
+pub(crate) enum Answer<R = ServerResponse> {
+    Response(R),
     Closed,
     Timeout,
     Malformed(ParseError),
@@ -192,6 +192,16 @@ pub(crate) async fn exchange<C: Connect>(
     hello: &ClientHello,
     timeout: Duration,
 ) -> Result<Answer, String> {
+    exchange_with(connector, hello, timeout, ServerResponse::parse).await
+}
+
+/// [`exchange`] reading until `parse` (called with everything received so far) finds the answer complete.
+pub(crate) async fn exchange_with<C: Connect, R>(
+    connector: &C,
+    hello: &ClientHello,
+    timeout: Duration,
+    parse: fn(&[u8]) -> Result<Option<R>, ParseError>,
+) -> Result<Answer<R>, String> {
     let bytes = hello.encode().map_err(|e| e.to_string())?;
     let mut stream = connector.connect().await.map_err(|e| e.to_string())?;
     let talk = async {
@@ -201,7 +211,7 @@ pub(crate) async fn exchange<C: Connect>(
         let mut received = Vec::new();
         let mut buf = [0; 4096];
         loop {
-            match ServerResponse::parse(&received) {
+            match parse(&received) {
                 Ok(Some(response)) => return Answer::Response(response),
                 Ok(None) => {}
                 Err(error) => return Answer::Malformed(error),
@@ -239,11 +249,14 @@ pub(crate) fn judge(version: ProtocolVersion, answer: Answer) -> VersionSupport 
 pub(crate) fn hellos(version: ProtocolVersion, sni: Option<&str>) -> Vec<ClientHello> {
     match version {
         ProtocolVersion::Ssl2 => Vec::new(),
-        ProtocolVersion::Tls13 => vec![tls13_hello(&tls13_suites(), sni)],
-        _ => legacy_suites()
-            .chunks(MAX_SUITES_PER_HELLO)
-            .map(|suites| legacy_hello(version, suites, sni))
-            .collect(),
+        ProtocolVersion::Tls13 => vec![tls13_hello(&tls13_suites(), &TLS13_GROUPS, x25519_share(), sni)],
+        _ => {
+            let curves = elliptic_curves();
+            legacy_suites()
+                .chunks(MAX_SUITES_PER_HELLO)
+                .map(|suites| legacy_hello(version, suites, &curves, sni))
+                .collect()
+        }
     }
 }
 
@@ -263,7 +276,8 @@ const SIGNATURE_SCHEMES: [u16; 15] = [
     0x0601, 0x0201,
 ];
 
-fn elliptic_curves() -> Vec<u16> {
+/// All registered elliptic curves, by code point (incl. the explicit-curve markers `0xff01`/`0xff02`).
+pub(crate) fn elliptic_curves() -> Vec<u16> {
     NamedGroup::all().iter().filter(|g| g.kind == GroupKind::EllipticCurve).map(|g| g.id).collect()
 }
 
@@ -272,16 +286,31 @@ pub(crate) fn tls13_suites() -> Vec<u16> {
     CipherSuite::all().iter().filter(|s| s.is_tls13()).map(|s| s.id).collect()
 }
 
-pub(crate) fn tls13_hello(suites: &[u16], sni: Option<&str>) -> ClientHello {
-    // x25519 first (the key share), then the other common groups incl. post-quantum hybrids and FFDHE;
-    // a server preferring one of those answers with a `HelloRetryRequest`, which also proves TLS 1.3.
-    let groups = vec![0x001d, 0x11ec, 0x0017, 0x0018, 0x0019, 0x001e, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104];
+/// Groups of the version probe's TLS 1.3 hello: x25519 first (the key share), then the other common groups
+/// incl. post-quantum hybrids and FFDHE; a server preferring one of those answers with a
+/// `HelloRetryRequest`, which also proves TLS 1.3.
+pub(crate) const TLS13_GROUPS: [u16; 11] =
+    [0x001d, 0x11ec, 0x0017, 0x0018, 0x0019, 0x001e, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104];
+
+/// The x25519 key share of [`TLS13_GROUPS`].
+pub(crate) fn x25519_share() -> Vec<KeyShareEntry> {
+    vec![KeyShareEntry { group: 0x001d, key_exchange: X25519_KEY.to_vec() }]
+}
+
+/// A TLS 1.3-only hello offering `suites` and `groups` with `key_shares` (may be empty: the server then
+/// answers with a `HelloRetryRequest` naming the group it chose).
+pub(crate) fn tls13_hello(
+    suites: &[u16],
+    groups: &[u16],
+    key_shares: Vec<KeyShareEntry>,
+    sni: Option<&str>,
+) -> ClientHello {
     let mut extensions = server_name(sni);
     extensions.extend([
-        Extension::SupportedGroups(groups),
+        Extension::SupportedGroups(groups.to_vec()),
         Extension::SignatureAlgorithms(SIGNATURE_SCHEMES.to_vec()),
         Extension::SupportedVersions(vec![ProtocolVersion::Tls13.id()]),
-        Extension::KeyShare(vec![KeyShareEntry { group: 0x001d, key_exchange: X25519_KEY.to_vec() }]),
+        Extension::KeyShare(key_shares),
     ]);
     padded(ClientHello {
         record_version: ProtocolVersion::Tls10.id(),
@@ -295,13 +324,20 @@ pub(crate) fn tls13_hello(suites: &[u16], sni: Option<&str>) -> ClientHello {
     })
 }
 
-pub(crate) fn legacy_hello(version: ProtocolVersion, suites: &[u16], sni: Option<&str>) -> ClientHello {
+/// A hello for `version` < TLS 1.3 offering `suites` and the elliptic curves `groups` (`SSLv3`: no
+/// extensions, so no groups either).
+pub(crate) fn legacy_hello(
+    version: ProtocolVersion,
+    suites: &[u16],
+    groups: &[u16],
+    sni: Option<&str>,
+) -> ClientHello {
     let extensions = if version == ProtocolVersion::Ssl3 {
         Vec::new()
     } else {
         let mut extensions = server_name(sni);
         extensions.extend([
-            Extension::SupportedGroups(elliptic_curves()),
+            Extension::SupportedGroups(groups.to_vec()),
             Extension::EcPointFormats(vec![0]),
             Extension::SignatureAlgorithms(SIGNATURE_SCHEMES.to_vec()),
             Extension::RenegotiationInfo(Vec::new()),
@@ -365,10 +401,8 @@ mod tests {
         assert!(hello.cipher_suites.iter().all(|id| CipherSuite::from_id(*id).unwrap().is_tls13()));
         assert!(hello.extensions.contains(&Extension::SupportedVersions(vec![0x0304])));
         assert!(hello.extensions.contains(&Extension::ServerName("example.com".into())));
-        assert!(hello.extensions.contains(&Extension::KeyShare(vec![KeyShareEntry {
-            group: 0x001d,
-            key_exchange: X25519_KEY.to_vec()
-        }])));
+        assert!(hello.extensions.contains(&Extension::KeyShare(x25519_share())));
+        assert!(hello.extensions.contains(&Extension::SupportedGroups(TLS13_GROUPS.to_vec())));
     }
 
     #[test]
@@ -382,6 +416,7 @@ mod tests {
                 assert!(!extension_kinds(hello).contains(&0), "no SNI without a name");
                 assert!(!extension_kinds(hello).contains(&43), "no supported_versions");
                 assert!(hello.extensions.contains(&Extension::RenegotiationInfo(Vec::new())));
+                assert!(hello.extensions.contains(&Extension::SupportedGroups(elliptic_curves())));
             }
             let offered: Vec<u16> = hellos.iter().flat_map(|h| h.cipher_suites.clone()).collect();
             assert_eq!(offered, legacy_suites());
