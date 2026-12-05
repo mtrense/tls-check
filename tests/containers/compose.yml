@@ -1,5 +1,5 @@
 # Real STARTTLS servers for the container tests (`just test-containers`); host ports are bound to
-# 127.0.0.1 only and must match `crates/net/tests/containers.rs`.
+# 127.0.0.1 only and must match `crates/cli/tests/containers.rs`.
 name: tls-check-containers
 
 services:
@@ -60,5 +60,62 @@ services:
       - "127.0.0.1:15433:5432"
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 1s
+      retries: 30
+
+  vsftpd:
+    build: vsftpd
+    ports:
+      - "127.0.0.1:12021:21"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "21"]
+      interval: 1s
+      retries: 30
+
+  vsftpd-without-tls:
+    build: vsftpd
+    command: ["vsftpd", "/etc/vsftpd/vsftpd.conf", "-ossl_enable=NO"]
+    ports:
+      - "127.0.0.1:12022:21"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "21"]
+      interval: 1s
+      retries: 30
+
+  prosody:
+    build: prosody
+    ports:
+      - "127.0.0.1:15222:5222"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "5222"]
+      interval: 1s
+      retries: 30
+
+  prosody-without-tls:
+    build: prosody
+    command: ["prosody", "-F", "--config", "/etc/prosody/without-tls.cfg.lua"]
+    ports:
+      - "127.0.0.1:15223:5222"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "5222"]
+      interval: 1s
+      retries: 30
+
+  openldap:
+    build: openldap
+    ports:
+      - "127.0.0.1:10389:389"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "389"]
+      interval: 1s
+      retries: 30
+
+  openldap-without-tls:
+    build: openldap
+    command: ["slapd", "-d", "none", "-h", "ldap:///", "-f", "/etc/openldap/without-tls.conf"]
+    ports:
+      - "127.0.0.1:10390:389"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "389"]
       interval: 1s
       retries: 30

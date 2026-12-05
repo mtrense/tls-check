@@ -84,4 +84,40 @@ mod containers {
     fn postgres_without_ssl() {
         assert_not_offered("postgres", 15433);
     }
+
+    #[test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    fn vsftpd_ftp() {
+        assert_upgraded("ftp", 12021);
+    }
+
+    #[test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    fn vsftpd_without_tls() {
+        assert_not_offered("ftp", 12022);
+    }
+
+    #[test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    fn prosody_xmpp() {
+        assert_upgraded("xmpp", 15222);
+    }
+
+    #[test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    fn prosody_without_tls() {
+        assert_not_offered("xmpp", 15223);
+    }
+
+    #[test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    fn openldap_ldap() {
+        assert_upgraded("ldap", 10389);
+    }
+
+    #[test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    fn openldap_without_tls() {
+        assert_not_offered("ldap", 10390);
+    }
 }
