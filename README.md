@@ -222,3 +222,6 @@ All tasks run through [`just`](https://github.com/casey/just); CI uses the same 
 | `just test-live` | Run only the tests that need live hosts (ignored by default) |
 | `just coverage` | Coverage via tarpaulin, fails below 90 % |
 | `just check` | Format check, lint, deny, test and coverage — run before pushing |
+| `just dist <target>` | Release archive for one target in `target/dist/` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`); the static Linux binaries are cross-compiled with [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and need `zig` |
+| `just dist-check <target>` | Smoke-test a `dist` archive (static linking, `--version`, a live check of `example.com`; Linux binaries run in a container, needs docker) |
+| `just dist-all` | `dist` and `dist-check` for every target (macOS host) |

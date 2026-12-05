@@ -57,3 +57,64 @@ coverage:
 
 # Everything CI runs, stops at the first failure
 check: fmt-check lint deny test coverage
+
+# Release targets built by `dist`: Linux musl (static, cross-compiled with cargo-zigbuild) and macOS
+dist-targets := "x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin"
+
+# Release build for one target, packaged as target/dist/tls-check-<version>-<target>.tar.gz (binary and README in a directory of the same name) (Linux musl targets need zig and cargo-zigbuild)
+dist target:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{target}}" in
+        *-linux-musl) build=(cargo zigbuild) ;;
+        *-apple-darwin) build=(cargo build) ;;
+        *) echo "unsupported target {{target}}, expected one of: {{dist-targets}}" >&2; exit 1 ;;
+    esac
+    rustup target add "{{target}}"
+    "${build[@]}" --release --locked -p tls-check --target "{{target}}"
+    version=$(cargo pkgid -p tls-check | sed 's/.*@//')
+    name="tls-check-$version-{{target}}"
+    stage="target/dist/$name"
+    rm -rf "$stage"
+    mkdir -p "$stage"
+    cp "target/{{target}}/release/tls-check" README.md "$stage/"
+    tar -czf "target/dist/$name.tar.gz" -C target/dist "$name"
+    rm -rf "$stage"
+    echo "target/dist/$name.tar.gz"
+
+# `dist` and `dist-check` for every release target (needs zig, cargo-zigbuild and docker; macOS host for the macOS targets)
+dist-all:
+    for t in {{dist-targets}}; do just dist $t && just dist-check $t || exit 1; done
+
+# Smoke-test a `dist` archive: static linking (Linux) / system libraries only (macOS), `--version` and a live check of example.com (Linux binaries run in a busybox container, needs docker)
+dist-check target:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version=$(cargo pkgid -p tls-check | sed 's/.*@//')
+    name="tls-check-$version-{{target}}"
+    archive="target/dist/$name.tar.gz"
+    test -f "$archive" || { echo "missing $archive, run: just dist {{target}}" >&2; exit 1; }
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    tar -xzf "$archive" -C "$dir"
+    bin="$dir/$name/tls-check"
+    case "{{target}}" in
+        *-linux-musl)
+            file "$bin" | grep -q 'statically linked' || { file "$bin" >&2; echo "not statically linked" >&2; exit 1; }
+            case "{{target}}" in x86_64-*) platform=linux/amd64 ;; aarch64-*) platform=linux/arm64 ;; esac
+            run() { docker run --rm --platform "$platform" -v "$dir/$name:/b:ro" busybox /b/tls-check "$@"; }
+            ;;
+        *-apple-darwin)
+            if otool -L "$bin" | tail -n +2 | grep -v -E '^\s+/(usr/lib|System/Library)/'; then
+                echo "links libraries outside the system" >&2; exit 1
+            fi
+            run() { "$bin" "$@"; }
+            ;;
+        *) echo "unsupported target {{target}}" >&2; exit 1 ;;
+    esac
+    run --version | grep -qx "tls-check $version" || { echo "--version mismatch" >&2; exit 1; }
+    # exit 0-2 = check performed (worst finding OK/INFO … CRIT), 3/4 = failed
+    status=0; run example.com > "$dir/out" || status=$?
+    if [ "$status" -gt 2 ]; then cat "$dir/out" >&2; echo "live check failed (exit $status)" >&2; exit 1; fi
+    grep -q '^Handshake' "$dir/out" || { cat "$dir/out" >&2; echo "no handshake in output" >&2; exit 1; }
+    echo "ok: $archive"

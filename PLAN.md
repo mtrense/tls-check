@@ -403,11 +403,20 @@ Demo: `tls-check --full example.com` shows a grade with explanation; a legacy fi
 
 ## M9 – Release
 
-- [ ] Static builds: Linux musl x86_64/arm64 (aws-lc-rs cross-compilation verified), macOS arm64/x86_64
-- [ ] GitHub Actions release workflow on tag, checksums attached (consider running `just test-containers` in CI too, docker is available on GitHub-hosted Linux runners); build steps via `just` recipes (e.g. `just build-release`, plus a `just dist <target>` recipe for cross targets)
-- [ ] Binary size and startup check (since the CT task reqwest has rustls + the unused `rustls-platform-verifier`; check its share; since the DANE task hickory's `dnssec-aws-lc-rs`); `--version` with commit hash (release profile already has `lto`, `codegen-units = 1`, `strip`)
+- [x] Static builds: Linux musl x86_64/arm64 (aws-lc-rs cross-compilation verified), macOS arm64/x86_64
+- [ ] GitHub Actions release workflow on tag, checksums attached (consider running `just test-containers` in CI too, docker is available on GitHub-hosted Linux runners); build steps via `just` recipes (e.g. `just build-release`, plus a `just dist <target>` recipe for cross targets) (since the static-builds task: `just dist <target>` and `just dist-check <target>` exist, see the notes; install pinned `zig` (e.g. `mlugg/setup-zig`, 0.17.1 verified) and `cargo-zigbuild` (0.24.1 verified, via `taiki-e/install-action`) on the Linux job; the macOS job (arm64 runner) builds both macOS targets, `dist-check x86_64-apple-darwin` there needs Rosetta; `dist-check` of `aarch64-unknown-linux-musl` on an x86_64 runner needs qemu (`docker/setup-qemu-action`) or an `ubuntu-24.04-arm` runner; checksums are not produced yet — e.g. `shasum -a 256` over `target/dist/*.tar.gz`)
+- [ ] Binary size and startup check (since the CT task reqwest has rustls + the unused `rustls-platform-verifier`; check its share; since the DANE task hickory's `dnssec-aws-lc-rs`); `--version` with commit hash (release profile already has `lto`, `codegen-units = 1`, `strip`) (since the static-builds task: per-target sizes in the M9 notes; `dist-check` greps `--version` for exactly `tls-check <version>` — adjust it with the commit hash)
 - [ ] README review against actual behavior
+- [ ] Add the project's own license texts (`LICENSE-MIT`, `LICENSE-APACHE`, missing from the repository) and put them into the `just dist` archives
 - [ ] Ship third-party license texts with the release artifacts (at least `CDLA-Permissive-2.0` for the Mozilla root list bundled via `webpki-roots`, see `deny.toml`; since the CT task also `webpki-root-certs` via reqwest's `rustls-platform-verifier`, unused — check whether it ends up in the binary at all), e.g. generated with `cargo about`; refresh `webpki-roots` before each release
+
+Notes / deviations:
+
+- Cross toolchain: `cargo-zigbuild` (zig as C compiler/linker for aws-lc-sys and the final link) for both Linux musl targets, from macOS and Linux hosts alike, no docker needed for building; chosen over `cross` (docker images, x86_64-only, emulated on arm64 Macs) and native `musl-tools` runners (one runner per architecture). aws-lc-rs builds and works on both musl targets without extra configuration (verified 2026-12-06: `X25519MLKEM768` negotiated with `example.com` in containers on `linux/amd64` and `linux/arm64`). macOS targets via plain `cargo build --target` (system frameworks only: Security, CoreFoundation, SystemConfiguration, libSystem, libiconv).
+- `just dist <target>` runs `rustup target add`, builds with `--release --locked` and writes `target/dist/tls-check-<version>-<target>.tar.gz` (directory of the same name with `tls-check` and `README.md`); the targets are not in `rust-toolchain.toml`, so the CI check jobs do not download them. `just dist-check <target>` (written first, red without archive) checks static linking (`file`) / system-only dylibs (`otool -L`), `--version` and a live `example.com` check (exit ≤ 2, a `Handshake` section); Linux binaries run in `busybox` (no CA bundle: the system store is empty, the Mozilla roots trust the chain, `cert.system_store_unavailable` `INFO`). `just dist-all` runs both for all four targets (macOS host).
+- Sizes (2026-12-06, stripped, LTO): `aarch64-apple-darwin` 6.3 MB, `x86_64-apple-darwin` 7.5 MB, `aarch64-unknown-linux-musl` 6.3 MB, `x86_64-unknown-linux-musl` 7.8 MB.
+- The repository has no `LICENSE-MIT`/`LICENSE-APACHE` files although `license = "MIT OR Apache-2.0"`; the archives contain only the binary and the README so far (see the license task).
+- Not verified: `dist-check` rejecting a dynamically linked binary (only the positive path was run).
 
 Demo: download a release binary on a clean Linux box and run `tls-check --full example.com`.
 
