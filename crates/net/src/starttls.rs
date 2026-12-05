@@ -13,6 +13,23 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::tcp::format_duration;
 
+mod ftp;
+mod imap;
+mod ldap;
+mod pop3;
+mod postgres;
+mod reply;
+mod smtp;
+mod xmpp;
+
+pub use ftp::ftp;
+pub use imap::imap;
+pub use ldap::ldap;
+pub use pop3::pop3;
+pub use postgres::postgres;
+pub use smtp::smtp;
+pub use xmpp::xmpp;
+
 /// Longest reply unit (line, tag, …) a dialog accepts; protects against servers streaming without delimiter.
 pub const MAX_REPLY: usize = 16 * 1024;
 
@@ -177,6 +194,86 @@ where
         .await
         .map_err(|_| StartTlsError::Timeout(timeout))??;
     conversation.into_stream()
+}
+
+/// Scripted fake servers for the protocol dialog tests.
+#[cfg(test)]
+mod script {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    use super::{StartTlsError, upgrade};
+
+    /// One step of a fake server.
+    #[derive(Debug, Clone, Copy)]
+    pub(super) enum Step {
+        /// The server sends these bytes.
+        Send(&'static [u8]),
+        /// The server waits for this many bytes from the client (compared afterwards, see [`run`]).
+        Expect(&'static [u8]),
+    }
+
+    /// Runs `dialog` through [`upgrade`] against a server playing `steps`; returns the dialog's result and
+    /// whether the client sent exactly the expected bytes (all `Expect` steps concatenated, nothing more).
+    pub(super) async fn run<D>(steps: &[Step], dialog: D) -> (Result<(), StartTlsError>, String, String)
+    where
+        D: AsyncFnOnce(&mut super::Conversation<tokio::io::DuplexStream>) -> Result<(), StartTlsError>,
+    {
+        let (client, mut server) = duplex(64 * 1024);
+        let script = steps.to_vec();
+        let server = tokio::spawn(async move {
+            let mut received = Vec::new();
+            for step in script {
+                match step {
+                    Step::Send(bytes) => {
+                        if server.write_all(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Step::Expect(bytes) => {
+                        let mut buf = vec![0; bytes.len()];
+                        let Ok(n) = read_up_to(&mut server, &mut buf).await else { break };
+                        received.extend_from_slice(&buf[..n]);
+                        if n < bytes.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Whatever else the client sends until it closes.
+            let _ = server.read_to_end(&mut received).await;
+            received
+        });
+        let result = upgrade(client, Duration::from_secs(5), dialog).await.map(drop);
+        let received = server.await.expect("server task");
+        let expected: Vec<u8> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Expect(b) => Some(*b),
+                Step::Send(_) => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        (
+            result,
+            String::from_utf8_lossy(&received).into_owned(),
+            String::from_utf8_lossy(&expected).into_owned(),
+        )
+    }
+
+    /// Reads until `buf` is full or the client closes; returns the number of bytes read.
+    async fn read_up_to(stream: &mut tokio::io::DuplexStream, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match stream.read(&mut buf[filled..]).await? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        Ok(filled)
+    }
 }
 
 #[cfg(test)]
@@ -386,5 +483,43 @@ mod tests {
         assert_eq!(handshaken.negotiated.version, rustls::ProtocolVersion::TLSv1_3);
         let (command, sni) = server_task.await.unwrap().unwrap();
         assert_eq!((command.as_str(), sni.as_deref()), ("STARTTLS\r\n", Some("mail.example")));
+    }
+
+    /// Live: real mail servers, dialog plus TLS handshake.
+    mod live {
+        use tokio::net::TcpStream;
+
+        use super::*;
+
+        async fn upgraded_version(
+            host: &str,
+            port: u16,
+            dialog: impl AsyncFnOnce(&mut Conversation<TcpStream>) -> Result<(), StartTlsError>,
+        ) -> rustls::ProtocolVersion {
+            let stream = TcpStream::connect((host, port)).await.unwrap();
+            let stream = upgrade(stream, TIMEOUT, dialog).await.unwrap();
+            let options = HandshakeOptions {
+                server_name: Host::Name(host.to_owned()),
+                send_sni: true,
+                alpn: Vec::new(),
+                client_identity: None,
+                timeout: TIMEOUT,
+            };
+            handshake(stream, &options).await.unwrap().negotiated.version
+        }
+
+        #[tokio::test]
+        #[ignore = "needs live network"]
+        async fn live_smtp() {
+            let version = upgraded_version("smtp.gmail.com", 587, async |c| smtp(c, "localhost").await).await;
+            assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
+        }
+
+        #[tokio::test]
+        #[ignore = "needs live network"]
+        async fn live_imap() {
+            let version = upgraded_version("outlook.office365.com", 143, async |c| imap(c).await).await;
+            assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
+        }
     }
 }
