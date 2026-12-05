@@ -1,4 +1,5 @@
-//! Dev-only test fixtures: `rcgen` certificate chains and in-process rustls servers on in-memory streams.
+//! Dev-only test fixtures: `rcgen` certificate chains, in-process rustls servers on in-memory streams and raw
+//! TLS servers replaying canned answers ([`raw`]).
 //!
 //! Panics freely: this crate is only used from tests.
 #![allow(clippy::missing_panics_doc, clippy::unwrap_used, clippy::expect_used)]
@@ -8,6 +9,7 @@ pub mod crl;
 pub mod ct;
 mod http;
 pub mod ocsp;
+pub mod raw;
 
 use std::fmt;
 use std::sync::Arc;

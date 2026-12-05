@@ -649,6 +649,23 @@ mod tests {
         assert_eq!(support, VersionSupport::Failed("connection refused".into()));
     }
 
+    #[tokio::test]
+    async fn enumerates_over_tcp() {
+        // TLS 1.2 only: other versions get a protocol_version alert, SSLv3 a closed connection
+        let server = Scripted::responding(|_, hello| match hello[9..11] {
+            [3, 3] if crate::test_support::sent_extension(hello, 43).is_none() => {
+                Reply::Bytes(server_hello(0x0303, sent_suites(hello)[0]))
+            }
+            [3, 0] => Reply::Close,
+            _ => Reply::Bytes(alert(70)),
+        });
+        let port = server.serve_loopback();
+        let connector = move || tokio::net::TcpStream::connect(("127.0.0.1", port));
+        let results = enumerate(&connector, &options()).await;
+        assert_eq!(supported(&results), [ProtocolVersion::Tls12], "{results:?}");
+        assert_eq!(results[0].1, VersionSupport::NotSupported(Rejection::Closed));
+    }
+
     // Live hosts (`just test-live`).
 
     async fn live(host: &'static str, port: u16) -> Vec<(ProtocolVersion, VersionSupport)> {

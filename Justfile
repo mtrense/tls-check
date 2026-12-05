@@ -42,10 +42,10 @@ snapshots:
 test-live:
     cargo test --workspace -- --ignored --skip containers::
 
-# Run the tests against real STARTTLS servers in containers (tests/containers/, needs docker compose)
+# Run the tests against real STARTTLS and legacy TLS servers in containers (tests/containers/, needs docker compose)
 test-containers:
     docker compose -f tests/containers/compose.yml up --detach --build --wait
-    cargo test -p tls-check --test containers -- --ignored; status=$?; \
+    cargo test -p tls-check -p tls-check-probe --test containers -- --ignored; status=$?; \
         docker compose -f tests/containers/compose.yml down; exit $status
 
 # All tests: unit/integration, live-network and container tests, stops at the first failure

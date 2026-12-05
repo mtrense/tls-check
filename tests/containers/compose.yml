@@ -1,5 +1,5 @@
-# Real STARTTLS servers for the container tests (`just test-containers`); host ports are bound to
-# 127.0.0.1 only and must match `crates/cli/tests/containers.rs`.
+# Real STARTTLS and legacy TLS servers for the container tests (`just test-containers`); host ports are bound to
+# 127.0.0.1 only and must match `crates/cli/tests/containers.rs` and `crates/probe/tests/containers.rs`.
 name: tls-check-containers
 
 services:
@@ -117,5 +117,14 @@ services:
       - "127.0.0.1:10390:389"
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "389"]
+      interval: 1s
+      retries: 30
+
+  openssl-legacy:
+    build: openssl-legacy
+    ports:
+      - "127.0.0.1:14433:4433"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "4433"]
       interval: 1s
       retries: 30
