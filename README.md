@@ -77,7 +77,8 @@ The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1
 | `--client-cert <pem>` | Client certificate (chain, leaf first) for mutual TLS, sent only if the server requests one; the output always shows whether the server requested a client certificate and which CAs it accepts |
 | `--client-key <pem>` | Unencrypted private key (PKCS#8, PKCS#1 or SEC1) for `--client-cert` |
 | `--ca-file <pem>` | Validate against these roots only, instead of the system and Mozilla stores |
-| `--timeout <dur>` | Timeout per DNS query, connection attempt and handshake, e.g. `5s`, `500ms` (default `10s`) |
+| `--timeout <dur>` | Timeout per DNS query, connection attempt and handshake, e.g. `5s`, `500ms` (default `10s`); the additional raw handshakes (probes) are bounded per step: connection attempt, STARTTLS dialog and the server's answer to each hello. Waiting for a free connection (`--max-connections`) does not count |
+| `--max-connections <n>` | Connections open to the target at the same time, across all IPs and probes (default `5`) |
 | `--warn-days <n>` | Warn when the certificate expires in fewer than `n` days (overrides the relative default) |
 | `--crit-days <n>` | Critical when the certificate expires in fewer than `n` days (default `3`, or ⅙ of the lifetime for short-lived certificates) |
 | `--no-color` | Disable colored output (also honors `NO_COLOR` and is automatic when not a terminal) |

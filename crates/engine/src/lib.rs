@@ -8,6 +8,7 @@ mod caa;
 mod consistency;
 mod ct;
 mod dane;
+mod limit;
 mod lookups;
 mod revocation;
 mod signature;
@@ -16,6 +17,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -43,7 +45,8 @@ use tokio::net::TcpStream;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// `--timeout`: per DNS query (A and AAAA run concurrently), per connection attempt and for the whole
-    /// handshake.
+    /// handshake; for the raw probe handshakes per step (connection attempt, STARTTLS dialog, answer to each
+    /// hello), so a probe connection takes at most three times this.
     pub timeout: Duration,
     /// `--warn-days` / `--crit-days`.
     pub expiry: ExpiryThresholds,
@@ -59,6 +62,9 @@ pub struct Options {
     pub family: Option<Family>,
     /// `--all-ips`: check every address (concurrently) instead of the first reachable one.
     pub all_ips: bool,
+    /// `--max-connections`: connections open to the target at the same time, across all addresses and
+    /// probes (see [`DEFAULT_MAX_CONNECTIONS`]). Waiting for a free one does not count against `timeout`.
+    pub max_connections: NonZeroUsize,
     /// `--alpn`: ALPN protocols to offer, in preference order (empty: none); `None` for the default by
     /// port, see [`default_alpn`].
     pub alpn: Option<Vec<String>>,
@@ -96,6 +102,9 @@ impl StartTlsMode {
         }
     }
 }
+
+/// Default `--max-connections`: like sslyze's default per server, polite without serializing a scan.
+pub const DEFAULT_MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(5).expect("not zero");
 
 /// Ports treated as HTTPS: the default ALPN offer applies (and, later, the HSTS check).
 pub const HTTPS_PORTS: [u16; 2] = [443, 8443];
@@ -321,6 +330,7 @@ async fn check_endpoints<C: Connector, L: Lookup>(
             net::resolve(&make_lookup()?, host, options.family, options.timeout).await?
         }
     };
+    let connector = &limit::Limited::new(connector, options.max_connections);
     let check = EndpointCheck { connector, target, options, stores, now, client };
 
     let mut report = Report::new(target.clone());
@@ -448,7 +458,9 @@ impl<C: Connector> EndpointCheck<'_, C> {
             timeout: options.timeout,
         };
         let handshaken = net::handshake(stream, &handshake_options).await?;
-        // The connection is not used any further; dropping it closes the socket.
+        // The connection is not used any further: closing it now frees its `--max-connections` permit for the
+        // raw SCT handshake below.
+        drop(handshaken.stream);
         let negotiated = handshaken.negotiated;
         let chain = cert::parse_chain(&handshaken.chain);
         let signature_finding = signature::check(&handshaken.signature, &chain);
@@ -622,6 +634,7 @@ mod tests {
             ip: None,
             family: None,
             all_ips: false,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
             alpn: None,
             client_cert: None,
             starttls: StartTlsMode::Auto,
@@ -1847,6 +1860,35 @@ mod tests {
         assert_eq!(report.addresses, ["192.0.2.9".parse::<IpAddr>().unwrap()]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_bounds_the_raw_sct_handshake_by_the_timeout_per_hello() {
+        let identity = testkit::self_signed(&["192.0.2.9"]);
+        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        // Both raw hellos (TLS 1.3, then TLS 1.2) go to servers that accept the connection but never answer.
+        let (silent13, _s13) = tokio::io::duplex(1 << 16);
+        let (silent12, _s12) = tokio::io::duplex(1 << 16);
+        let connector = FakeConnector::connected(client, "192.0.2.9:443", &[])
+            .then(silent13, "192.0.2.9:443")
+            .then(silent12, "192.0.2.9:443");
+        let started = tokio::time::Instant::now();
+
+        let report = quick_with(
+            no_resolver,
+            &connector,
+            &"192.0.2.9".parse().unwrap(),
+            &options(),
+            &no_stores(),
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(started.elapsed(), 2 * TIMEOUT);
+        let detail = endpoint(&report).ct.extension_detail.as_deref().unwrap();
+        assert!(detail.ends_with("TLS 1.3: no answer (timeout); TLS 1.2: no answer (timeout))"), "{detail}");
+    }
+
     /// Resolver factory for runs that must not resolve anything (not even create a resolver).
     fn no_resolver() -> Result<FakeDns, DnsError> {
         panic!("no resolver must be created")
@@ -2060,6 +2102,31 @@ mod tests {
         assert_eq!(asked, [vec![addresses[1]], vec![addresses[0]]]);
         assert_eq!(status(&report), [("[2001:db8::1]:443".into(), true), ("192.0.2.1:443".into(), true)]);
         assert_eq!(ids(&report), Vec::<&str>::new());
+    }
+
+    #[tokio::test]
+    async fn a_single_connection_at_a_time_suffices() {
+        // The main handshake's connection must be closed before the raw SCT handshake waits for its permit.
+        let identity = || testkit::self_signed(&["example.com"]);
+        let (first, _s1) = testkit::serve(testkit::server_config(identity(), &[&TLS13]));
+        let (second, _s2) = testkit::serve(testkit::server_config(identity(), &[&TLS13]));
+        let connector = PerAddressConnector::new().serving("192.0.2.1", first).serving("192.0.2.2", second);
+        let target: Target = "example.com".parse().unwrap();
+        let options = Options { max_connections: NonZeroUsize::MIN, ..all_ips() };
+
+        let stores = no_stores();
+        let run = quick_with(
+            || Ok(dns(&["192.0.2.1", "192.0.2.2"], &[])),
+            &connector,
+            &target,
+            &options,
+            &stores,
+            now(),
+            None,
+        );
+        let report = tokio::time::timeout(TIMEOUT, run).await.expect("no deadlock").unwrap();
+
+        assert_eq!(status(&report), [("192.0.2.1:443".into(), true), ("192.0.2.2:443".into(), true)]);
     }
 
     #[tokio::test]

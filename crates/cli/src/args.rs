@@ -1,6 +1,7 @@
 //! Command-line interface definition.
 
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -97,6 +98,10 @@ pub struct Args {
     /// Timeout per DNS query, connection attempt and handshake, e.g. 5s, 500ms
     #[arg(long, value_name = "DUR", default_value = "10s", value_parser = parse_duration)]
     pub timeout: Duration,
+
+    /// Connections open to the target at the same time, across all IPs and probes
+    #[arg(long, value_name = "N", default_value_t = tls_check_engine::DEFAULT_MAX_CONNECTIONS)]
+    pub max_connections: NonZeroUsize,
 
     /// Warn when the certificate expires in fewer than N days (overrides the relative default)
     #[arg(long, value_name = "N")]
@@ -239,6 +244,7 @@ mod tests {
         assert_eq!(a.target, "example.com:443".parse().unwrap());
         assert!(!a.full && !a.quick && !a.offline && !a.json && !a.all_ips && !a.no_color);
         assert_eq!(a.timeout, Duration::from_secs(10));
+        assert_eq!(a.max_connections, tls_check_engine::DEFAULT_MAX_CONNECTIONS);
         assert_eq!(a.crit_days, None);
         assert_eq!(a.warn_days, None);
         assert_eq!(a.alpn, None);
@@ -382,6 +388,8 @@ mod tests {
         assert_eq!(kind(&["foo:bar"]), ErrorKind::ValueValidation);
         assert_eq!(kind(&["--timeout", "soon", "x"]), ErrorKind::ValueValidation);
         assert_eq!(kind(&["--timeout", "0s", "x"]), ErrorKind::ValueValidation);
+        assert_eq!(kind(&["--max-connections", "0", "x"]), ErrorKind::ValueValidation);
+        assert_eq!(kind(&["--max-connections", "many", "x"]), ErrorKind::ValueValidation);
         assert_eq!(kind(&["--ip", "not-an-ip", "x"]), ErrorKind::ValueValidation);
         assert_eq!(kind(&["--warn-days", "-1", "x"]), ErrorKind::UnknownArgument);
         assert_eq!(kind(&["--crit-days", "many", "x"]), ErrorKind::ValueValidation);

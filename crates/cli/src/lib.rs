@@ -79,6 +79,7 @@ where
         ip: args.ip,
         family: args.family(),
         all_ips: args.all_ips,
+        max_connections: args.max_connections,
         alpn: args.alpn_protocols(),
         client_cert: args.client_cert_files(),
         starttls: args.starttls_mode(),
@@ -345,6 +346,15 @@ mod tests {
         let (exit, _, err) = check_capture(&["--alpn", "h2,", "example.com"], |_, _| panic!("must not run"));
         assert_eq!(exit, Exit::Usage);
         assert_eq!(err.trim(), "error: --alpn: empty protocol name in the list");
+    }
+
+    #[test]
+    fn passes_max_connections_to_the_check() {
+        let (exit, _, err) = check_capture(&["--max-connections", "2", "example.com"], |_, options| {
+            assert_eq!(options.max_connections.get(), 2);
+            Ok(report_with(&[]))
+        });
+        assert_eq!((exit, err.as_str()), (Exit::Ok, ""));
     }
 
     #[test]
