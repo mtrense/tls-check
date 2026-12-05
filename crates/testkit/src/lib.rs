@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 
 pub use http::{HttpExchange, HttpListener, http_responder, https_responder};
 pub use rustls::version::{TLS12, TLS13};
-pub use rustls::{NamedGroup, ProtocolVersion};
+pub use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 
 /// Buffer size of the in-memory streams; large enough for any handshake flight.
 const BUFFER: usize = 64 * 1024;
@@ -438,6 +438,30 @@ pub fn server_config_with_groups(
         })
         .collect();
     server_with_provider(identity, versions, provider, None)
+}
+
+/// Like [`server_config`], but the server only supports the cipher `suites` (rustls names, e.g.
+/// `TLS13_AES_128_GCM_SHA256`), in that preference order; with `server_order` it chooses by its own order,
+/// otherwise by the client's.
+pub fn server_config_with_suites(
+    identity: Identity,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    suites: &[rustls::CipherSuite],
+    server_order: bool,
+) -> Arc<ServerConfig> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.cipher_suites = suites
+        .iter()
+        .map(|suite| {
+            *aws_lc_rs::ALL_CIPHER_SUITES
+                .iter()
+                .find(|s| s.suite() == *suite)
+                .unwrap_or_else(|| panic!("unsupported suite {suite:?}"))
+        })
+        .collect();
+    let mut config = Arc::unwrap_or_clone(server_with_provider(identity, versions, provider, None));
+    config.ignore_client_order = server_order;
+    Arc::new(config)
 }
 
 fn server_with_provider(

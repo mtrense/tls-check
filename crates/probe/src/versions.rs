@@ -153,16 +153,7 @@ pub async fn probe_version<C: Connect>(
             Err(failure) => return VersionSupport::Failed(failure),
         };
         let support = judge(version, answer);
-        let next_chunk = matches!(
-            &support,
-            VersionSupport::NotSupported(
-                Rejection::Closed
-                    | Rejection::Alert(Alert {
-                        description: ALERT_HANDSHAKE_FAILURE | ALERT_INSUFFICIENT_SECURITY,
-                        ..
-                    })
-            )
-        );
+        let next_chunk = no_common_suite(&support);
         last = support;
         if !next_chunk {
             break;
@@ -171,9 +162,24 @@ pub async fn probe_version<C: Connect>(
     last
 }
 
+/// Whether the server turned the hello down for lack of a common suite (`handshake_failure`,
+/// `insufficient_security` or closing without an answer), not for the version.
+pub(crate) fn no_common_suite(support: &VersionSupport) -> bool {
+    matches!(
+        support,
+        VersionSupport::NotSupported(
+            Rejection::Closed
+                | Rejection::Alert(Alert {
+                    description: ALERT_HANDSHAKE_FAILURE | ALERT_INSUFFICIENT_SECURITY,
+                    ..
+                })
+        )
+    )
+}
+
 /// What came back for one hello.
 #[derive(Debug)]
-enum Answer {
+pub(crate) enum Answer {
     Response(ServerResponse),
     Closed,
     Timeout,
@@ -181,7 +187,7 @@ enum Answer {
 }
 
 /// Connects, sends `hello` and reads until the first complete answer; `Err` = could not connect or encode.
-async fn exchange<C: Connect>(
+pub(crate) async fn exchange<C: Connect>(
     connector: &C,
     hello: &ClientHello,
     timeout: Duration,
@@ -209,7 +215,7 @@ async fn exchange<C: Connect>(
     Ok(tokio::time::timeout(timeout, talk).await.unwrap_or(Answer::Timeout))
 }
 
-fn judge(version: ProtocolVersion, answer: Answer) -> VersionSupport {
+pub(crate) fn judge(version: ProtocolVersion, answer: Answer) -> VersionSupport {
     let hello = match answer {
         Answer::Response(ServerResponse::ServerHello(hello) | ServerResponse::HelloRetryRequest(hello)) => {
             hello
@@ -233,7 +239,7 @@ fn judge(version: ProtocolVersion, answer: Answer) -> VersionSupport {
 pub(crate) fn hellos(version: ProtocolVersion, sni: Option<&str>) -> Vec<ClientHello> {
     match version {
         ProtocolVersion::Ssl2 => Vec::new(),
-        ProtocolVersion::Tls13 => vec![tls13_hello(sni)],
+        ProtocolVersion::Tls13 => vec![tls13_hello(&tls13_suites(), sni)],
         _ => legacy_suites()
             .chunks(MAX_SUITES_PER_HELLO)
             .map(|suites| legacy_hello(version, suites, sni))
@@ -261,8 +267,12 @@ fn elliptic_curves() -> Vec<u16> {
     NamedGroup::all().iter().filter(|g| g.kind == GroupKind::EllipticCurve).map(|g| g.id).collect()
 }
 
-fn tls13_hello(sni: Option<&str>) -> ClientHello {
-    let tls13_suites = CipherSuite::all().iter().filter(|s| s.is_tls13()).map(|s| s.id).collect();
+/// All registered TLS 1.3 suites, by code point.
+pub(crate) fn tls13_suites() -> Vec<u16> {
+    CipherSuite::all().iter().filter(|s| s.is_tls13()).map(|s| s.id).collect()
+}
+
+pub(crate) fn tls13_hello(suites: &[u16], sni: Option<&str>) -> ClientHello {
     // x25519 first (the key share), then the other common groups incl. post-quantum hybrids and FFDHE;
     // a server preferring one of those answers with a `HelloRetryRequest`, which also proves TLS 1.3.
     let groups = vec![0x001d, 0x11ec, 0x0017, 0x0018, 0x0019, 0x001e, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104];
@@ -279,13 +289,13 @@ fn tls13_hello(sni: Option<&str>) -> ClientHello {
         random: CLIENT_RANDOM,
         // middlebox compatibility mode (RFC 8446 §D.4)
         session_id: CLIENT_RANDOM.to_vec(),
-        cipher_suites: tls13_suites,
+        cipher_suites: suites.to_vec(),
         compression_methods: vec![0],
         extensions,
     })
 }
 
-fn legacy_hello(version: ProtocolVersion, suites: &[u16], sni: Option<&str>) -> ClientHello {
+pub(crate) fn legacy_hello(version: ProtocolVersion, suites: &[u16], sni: Option<&str>) -> ClientHello {
     let extensions = if version == ProtocolVersion::Ssl3 {
         Vec::new()
     } else {
@@ -328,11 +338,12 @@ fn padded(mut hello: ClientHello) -> ClientHello {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use tokio::io::DuplexStream;
 
     use super::*;
+    use crate::test_support::{Reply, Scripted, alert, sent_suites, server_hello};
 
     fn options() -> ProbeOptions {
         ProbeOptions { sni: Some("example.com".into()), timeout: Duration::from_secs(5) }
@@ -485,84 +496,6 @@ mod tests {
     }
 
     // Probing against scripted servers.
-
-    #[derive(Debug, Clone)]
-    enum Reply {
-        Bytes(Vec<u8>),
-        Close,
-        Hang,
-    }
-
-    /// Answers connection n with `replies[n]` (the last one repeated) and records the hellos received.
-    #[derive(Clone)]
-    struct Scripted {
-        replies: Vec<Reply>,
-        hellos: Arc<Mutex<Vec<Vec<u8>>>>,
-    }
-
-    impl Scripted {
-        fn new(replies: Vec<Reply>) -> Self {
-            Scripted { replies, hellos: Arc::default() }
-        }
-
-        fn connections(&self) -> usize {
-            self.hellos.lock().unwrap().len()
-        }
-    }
-
-    impl Connect for Scripted {
-        type Stream = DuplexStream;
-
-        fn connect(&self) -> impl Future<Output = io::Result<DuplexStream>> + Send {
-            let (client, mut server) = tokio::io::duplex(1 << 16);
-            let index = self.hellos.lock().unwrap().len();
-            self.hellos.lock().unwrap().push(Vec::new());
-            let reply = self.replies[index.min(self.replies.len() - 1)].clone();
-            let hellos = Arc::clone(&self.hellos);
-            tokio::spawn(async move {
-                let mut header = [0; 5];
-                server.read_exact(&mut header).await.unwrap();
-                let mut body = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
-                server.read_exact(&mut body).await.unwrap();
-                hellos.lock().unwrap()[index] = [&header[..], &body].concat();
-                match reply {
-                    Reply::Bytes(bytes) => {
-                        let _ = server.write_all(&bytes).await;
-                    }
-                    Reply::Close => {}
-                    Reply::Hang => std::future::pending().await,
-                }
-            });
-            std::future::ready(Ok(client))
-        }
-    }
-
-    fn record(content_type: u8, fragment: &[u8]) -> Vec<u8> {
-        let len = u16::try_from(fragment.len()).unwrap().to_be_bytes();
-        [&[content_type, 3, 3][..], &len, fragment].concat()
-    }
-
-    fn server_hello(version: u16, suite: u16) -> Vec<u8> {
-        let mut body = version.to_be_bytes().to_vec();
-        body.extend([1; 32]);
-        body.push(0); // session_id
-        body.extend(suite.to_be_bytes());
-        body.push(0); // compression
-        let len = u32::try_from(body.len()).unwrap().to_be_bytes();
-        record(22, &[&[2][..], &len[1..], &body].concat())
-    }
-
-    fn alert(description: u8) -> Vec<u8> {
-        record(21, &[2, description])
-    }
-
-    fn sent_suites(hello: &[u8]) -> Vec<u16> {
-        // record header 5, handshake header 4, version 2, random 32, session_id (length + bytes)
-        let at = 5 + 4 + 2 + 32;
-        let at = at + 1 + usize::from(hello[at]);
-        let len = usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
-        hello[at + 2..at + 2 + len].chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
-    }
 
     #[tokio::test]
     async fn accepted_version_ends_the_probe() {
