@@ -48,6 +48,9 @@ test-containers:
     cargo test -p tls-check --test containers -- --ignored; status=$?; \
         docker compose -f tests/containers/compose.yml down; exit $status
 
+# All tests: unit/integration, live-network and container tests, stops at the first failure
+test-all: test test-live test-containers
+
 # Coverage via tarpaulin (config in tarpaulin.toml), fails below 90 %
 coverage:
     cargo tarpaulin --workspace --fail-under 90
