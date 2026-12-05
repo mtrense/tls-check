@@ -389,7 +389,7 @@ fn server_name(sni: Option<&str>) -> Vec<Extension> {
 
 /// Adds a `padding` extension when the handshake message would be 256–511 bytes long (hellos without
 /// extensions, i.e. `SSLv3`, are left alone).
-fn padded(mut hello: ClientHello) -> ClientHello {
+pub(crate) fn padded(mut hello: ClientHello) -> ClientHello {
     if hello.extensions.is_empty() {
         return hello;
     }

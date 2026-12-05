@@ -35,6 +35,7 @@ use tls_check_net::{
 };
 pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family, Policy};
 use tls_check_online::{AiaClient, CrlClient, LogList, LogListClient, OcspClient};
+use tls_check_probe::{ExtensionScts, ProbeOptions};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -255,15 +256,15 @@ async fn log_list(options: &Options) -> Result<LogList, ct::NoLogList> {
 }
 
 /// Opens the transport to the target; [`Tcp`] in production, fakes in tests.
-trait Connector {
-    type Stream: AsyncRead + AsyncWrite + Unpin;
+trait Connector: Sync {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send;
 
     fn connect(
         &self,
         addresses: &[IpAddr],
         port: u16,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Connected<Self::Stream>, ConnectError>>;
+    ) -> impl Future<Output = Result<Connected<Self::Stream>, ConnectError>> + Send;
 }
 
 struct Tcp;
@@ -276,7 +277,7 @@ impl Connector for Tcp {
         addresses: &[IpAddr],
         port: u16,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Connected<TcpStream>, ConnectError>> {
+    ) -> impl Future<Output = Result<Connected<TcpStream>, ConnectError>> + Send {
         net::connect(addresses, port, timeout)
     }
 }
@@ -456,30 +457,22 @@ impl<C: Connector> EndpointCheck<'_, C> {
         let strength_findings = cert::check_strength(&chain);
         let mut structure_findings = cert::check_structure(&handshaken.chain);
         let validity_findings = cert::check_chain_validity(&chain, now);
-        let lookups =
-            options.policy.third_party().map_err(|_| "not queried (--offline)".to_owned()).and_then(
-                |third_party| {
-                    let client = || -> Result<_, net::HttpError> {
-                        Ok(lookups::Online {
-                            ocsp: OcspClient::new(third_party, options.timeout)?,
-                            crl: CrlClient::new(third_party, options.timeout)?,
-                            aia: AiaClient::new(third_party, options.timeout)?,
-                        })
-                    };
-                    client().map_err(|e| format!("not queried ({e})"))
-                },
-            );
+        let lookups = online_lookups(options);
         let lookups = lookups.as_ref().map_err(String::as_str);
         let trust = cert::check_trust(&handshaken.chain, &self.stores.stores, now);
-        let (trust, fetched) =
-            aia::complete(&handshaken.chain, trust, &self.stores.stores, lookups, now).await;
+        // rustls does not request SCTs in the TLS extension: a raw handshake does, meanwhile.
+        let (extension_scts, (trust, fetched)) = tokio::join!(
+            self.extension_scts(peer, starttls, &server_name, handshaken.sni.clone()),
+            aia::complete(&handshaken.chain, trust, &self.stores.stores, lookups, now),
+        );
         cert::relax_self_signed(&mut structure_findings, &trust);
         // Revocation responses are verified with the leaf's issuer, which may have been fetched.
         let completed: Vec<_> =
             handshaken.chain.iter().cloned().chain(fetched.iter().map(|f| f.certificate.clone())).collect();
         let (revocation, revocation_findings) =
             revocation::check(&completed, negotiated.ocsp_response.as_deref(), lookups, now).await;
-        let (ct, ct_findings) = ct::collect(&completed, negotiated.ocsp_response.as_deref(), now);
+        let (ct, ct_findings) =
+            ct::collect(&completed, negotiated.ocsp_response.as_deref(), &extension_scts, now);
 
         let mut findings = negotiated.findings();
         findings.extend(signature_finding);
@@ -508,6 +501,49 @@ impl<C: Connector> EndpointCheck<'_, C> {
             findings,
         };
         Ok((Endpoint::Checked(endpoint), connection_findings, Some(handshaken.chain)))
+    }
+}
+
+/// The third-party clients for the chain checks; `Err` says why there are none (offline, client setup).
+fn online_lookups(options: &Options) -> Result<lookups::Online, String> {
+    let third_party = options.policy.third_party().map_err(|_| "not queried (--offline)".to_owned())?;
+    let client = || -> Result<_, net::HttpError> {
+        Ok(lookups::Online {
+            ocsp: OcspClient::new(third_party, options.timeout)?,
+            crl: CrlClient::new(third_party, options.timeout)?,
+            aia: AiaClient::new(third_party, options.timeout)?,
+        })
+    };
+    client().map_err(|e| format!("not queried ({e})"))
+}
+
+impl<C: Connector> EndpointCheck<'_, C> {
+    /// Requests the SCTs of the TLS extension in a separate raw handshake with `peer` (after the same
+    /// STARTTLS dialog), sending `sni` like the real handshake did.
+    async fn extension_scts(
+        &self,
+        peer: SocketAddr,
+        starttls: Option<StartTls>,
+        server_name: &Host,
+        sni: Option<String>,
+    ) -> Result<ExtensionScts, String> {
+        let options = self.options;
+        let connect = || async move {
+            let connected = self
+                .connector
+                .connect(&[peer.ip()], peer.port(), options.timeout)
+                .await
+                .map_err(io::Error::other)?;
+            match starttls {
+                Some(protocol) => net::upgrade(connected.stream, options.timeout, async |c| {
+                    starttls_dialog(c, protocol, &options.ehlo_name, server_name).await
+                })
+                .await
+                .map_err(io::Error::other),
+                None => Ok(connected.stream),
+            }
+        };
+        tls_check_probe::fetch_extension_scts(&connect, &ProbeOptions { sni, timeout: options.timeout }).await
     }
 }
 
@@ -634,15 +670,16 @@ mod tests {
         FakeDns { v4: Ok(vec![addr.parse().unwrap()]), v6: Err(LookupError::NoRecords) }
     }
 
-    /// Hands out one prepared connection result and records what it was asked for.
+    /// Hands out the prepared connection results in order and records what it was asked for first; later
+    /// connections (the raw SCT handshake) fail once the results are used up.
     struct FakeConnector {
-        result: Mutex<Option<Result<Connected<DuplexStream>, ConnectError>>>,
+        results: Mutex<std::collections::VecDeque<ConnectResult>>,
         asked: Mutex<Option<(Vec<IpAddr>, u16, Duration)>>,
     }
 
     impl FakeConnector {
-        fn new(result: Result<Connected<DuplexStream>, ConnectError>) -> Self {
-            FakeConnector { result: Mutex::new(Some(result)), asked: Mutex::new(None) }
+        fn new(result: ConnectResult) -> Self {
+            FakeConnector { results: Mutex::new([result].into()), asked: Mutex::new(None) }
         }
 
         /// Connected to `peer` with `stream`, after failing on `failed`.
@@ -662,6 +699,18 @@ mod tests {
             }))
         }
 
+        /// Then connected to `peer` with `stream`.
+        fn then(self, stream: DuplexStream, peer: &str) -> Self {
+            let connected = Connected {
+                stream,
+                peer: peer.parse().unwrap(),
+                connect_time: Duration::ZERO,
+                failed_attempts: Vec::new(),
+            };
+            self.results.lock().unwrap().push_back(Ok(connected));
+            self
+        }
+
         fn asked(&self) -> (Vec<IpAddr>, u16, Duration) {
             self.asked.lock().unwrap().clone().unwrap()
         }
@@ -677,8 +726,8 @@ mod tests {
             port: u16,
             timeout: Duration,
         ) -> Result<Connected<DuplexStream>, ConnectError> {
-            *self.asked.lock().unwrap() = Some((addresses.to_vec(), port, timeout));
-            self.result.lock().unwrap().take().unwrap()
+            self.asked.lock().unwrap().get_or_insert_with(|| (addresses.to_vec(), port, timeout));
+            self.results.lock().unwrap().pop_front().unwrap_or(Err(ConnectError::NoAddresses))
         }
     }
 
@@ -689,7 +738,8 @@ mod tests {
 
     type ConnectResult = Result<Connected<DuplexStream>, ConnectError>;
 
-    /// Hands out one prepared result per address (`--all-ips` connects to one address at a time).
+    /// Hands out one prepared result per address (`--all-ips` connects to one address at a time); further
+    /// connections fail.
     struct PerAddressConnector {
         results: Mutex<Vec<(IpAddr, ConnectResult)>>,
         asked: Mutex<Vec<Vec<IpAddr>>>,
@@ -735,9 +785,12 @@ mod tests {
             port: u16,
             _timeout: Duration,
         ) -> Result<Connected<DuplexStream>, ConnectError> {
-            self.asked.lock().unwrap().push(addresses.to_vec());
             let mut results = self.results.lock().unwrap();
-            let index = results.iter().position(|(ip, _)| addresses == [*ip]).expect("prepared address");
+            // used up: the raw SCT handshake's connections fail
+            let Some(index) = results.iter().position(|(ip, _)| addresses == [*ip]) else {
+                return Err(ConnectError::NoAddresses);
+            };
+            self.asked.lock().unwrap().push(addresses.to_vec());
             // prepared for port 443; the peer follows the requested port
             results
                 .remove(index)
@@ -779,15 +832,19 @@ mod tests {
     async fn clean_tls13_pq_handshake_has_no_findings() {
         let identity = testkit::with_intermediate(&["example.com"]);
         let stores = trusting(&identity);
-        let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
+        let config = testkit::server_config(identity, &[&TLS13]);
+        let (client, _server) = testkit::serve(std::sync::Arc::clone(&config));
+        // the raw handshake requesting SCTs in the TLS extension
+        let (raw, _raw_server) = testkit::serve(config);
         let dns = dns_v4("192.0.2.1");
-        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]).then(raw, "192.0.2.1:443");
         let target: Target = "example.com".parse().unwrap();
 
         let report =
             quick_with(|| Ok(dns), &connector, &target, &options(), &stores, now(), None).await.unwrap();
 
         assert_eq!(connector.asked(), (vec!["192.0.2.1".parse().unwrap()], 443, TIMEOUT));
+        assert!(connector.results.lock().unwrap().is_empty(), "the raw handshake connected");
         assert_eq!(report.target, target);
         assert_eq!(report.addresses, ["192.0.2.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(endpoint(&report).peer, "192.0.2.1:443".parse().unwrap());
@@ -1398,6 +1455,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tls_extension_of_another_certificate_or_unreachable_is_explained() {
+        let config = |names: &[&str]| testkit::server_config(testkit::self_signed(names), &[&TLS13]);
+        let (client, _server) = testkit::serve(config(&["example.com"]));
+        let (raw, _raw_server) = testkit::serve(config(&["example.com"]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]).then(raw, "192.0.2.1:443");
+        let target: Target = "example.com".parse().unwrap();
+        let report = quick_with(
+            || Ok(dns_v4("192.0.2.1")),
+            &connector,
+            &target,
+            &options(),
+            &no_stores(),
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            endpoint(&report).ct.extension_detail.as_deref(),
+            Some("TLS extension not counted (the separate handshake requesting it got another certificate)")
+        );
+
+        let (client, _server) = testkit::serve(config(&["example.com"]));
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
+        let report = quick_with(
+            || Ok(dns_v4("192.0.2.1")),
+            &connector,
+            &target,
+            &options(),
+            &no_stores(),
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            endpoint(&report).ct.extension_detail.as_deref(),
+            Some(
+                "TLS extension not read (TLS 1.3: connect: no address to connect to; TLS 1.2: connect: no address \
+                 to connect to)"
+            )
+        );
+        assert!(!ids(&report).iter().any(|id| id.starts_with("ct.")), "not a finding");
+    }
+
+    #[tokio::test]
     async fn embedded_and_stapled_scts_are_counted() {
         let at = time::macros::datetime!(2026-06-01 00:00 UTC);
         let pki = testkit::Pki::with_scts(&["example.com"], &[testkit::ct::Sct::new([1; 32], at)]);
@@ -1547,6 +1650,30 @@ mod tests {
             assert_eq!(served.served.sni.as_deref(), Some("example.com"), "{target}");
             assert_eq!(endpoint(&report).handshake.version.name, "TLSv1.3", "{target}");
         }
+    }
+
+    #[tokio::test]
+    async fn raw_sct_handshake_runs_the_starttls_dialog_too() {
+        let config = testkit::server_config(testkit::self_signed(&["example.com"]), &[&TLS13]);
+        let (client, _server) = testkit::serve_after(&SMTP_DIALOG, std::sync::Arc::clone(&config));
+        let (raw, raw_server) = testkit::serve_after(&SMTP_DIALOG, config);
+        let connector = FakeConnector::connected(client, "192.0.2.1:25", &[]).then(raw, "192.0.2.1:25");
+        let target: Target = "example.com:25".parse().unwrap();
+        let report = quick_with(
+            || Ok(dns_v4("192.0.2.1")),
+            &connector,
+            &target,
+            &options(),
+            &no_stores(),
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(endpoint(&report).ct.extension_detail, None);
+        // the server saw the dialog; the raw handshake is never completed
+        let _ = raw_server.await.unwrap();
+        assert!(connector.results.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

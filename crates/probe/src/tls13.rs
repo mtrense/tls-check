@@ -283,6 +283,25 @@ impl Decrypter {
     }
 }
 
+/// The server side of [`parse`] for tests: `handshake` (messages after the `ServerHello`) encrypted into
+/// one record with the server handshake traffic key of `cipher_suite`, the ECDHE `shared` secret and the
+/// `transcript` (`ClientHello` and `ServerHello` messages).
+#[cfg(test)]
+pub(crate) fn seal_server_handshake(
+    cipher_suite: u16,
+    shared: &[u8],
+    transcript: &[u8],
+    handshake: &[u8],
+) -> Vec<u8> {
+    let decrypter = Decrypter::new(cipher_suite, shared, transcript).unwrap();
+    let mut sealed = [handshake, &[CONTENT_TYPE_HANDSHAKE]].concat();
+    let len = u16::try_from(sealed.len() + decrypter.key.algorithm().tag_len()).unwrap().to_be_bytes();
+    let header = [CONTENT_TYPE_APPLICATION_DATA, 3, 3, len[0], len[1]];
+    let nonce = Nonce::assume_unique_for_key(decrypter.iv);
+    decrypter.key.seal_in_place_append_tag(nonce, Aad::from(header), &mut sealed).unwrap();
+    [&header[..], &sealed].concat()
+}
+
 /// HKDF-Extract (RFC 5869).
 fn extract(algorithm: hmac::Algorithm, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
     hmac::sign(&hmac::Key::new(algorithm, salt), ikm).as_ref().to_vec()

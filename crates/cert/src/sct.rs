@@ -79,6 +79,16 @@ pub(crate) fn from_extension_value(value: &[u8]) -> Result<Vec<Sct>, SctError> {
     parse_list(list)
 }
 
+/// The SCTs of a TLS-encoded `SignedCertificateTimestampList` as sent in the `signed_certificate_timestamp`
+/// TLS extension (RFC 6962 §3.3.1).
+///
+/// # Errors
+///
+/// [`SctError`] if the list is malformed or holds an SCT of a version other than 1.
+pub fn tls_extension_scts(list: &[u8]) -> Result<Vec<Sct>, SctError> {
+    parse_list(list)
+}
+
 /// Parses a TLS-encoded `SignedCertificateTimestampList`.
 fn parse_list(data: &[u8]) -> Result<Vec<Sct>, SctError> {
     let mut outer = Tls(data);
@@ -193,6 +203,15 @@ mod tests {
         let sct = Sct { log_id, timestamp: OffsetDateTime::UNIX_EPOCH };
         assert_eq!(sct.log_id_base64(), "1219EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP8=");
         assert_eq!(sct.log_id_base64(), ct::base64(&log_id));
+    }
+
+    #[test]
+    fn tls_extension_lists_are_read_without_the_octet_string() {
+        let scts = [sct(1, datetime!(2026-01-01 00:00 UTC)), sct(2, datetime!(2026-01-02 00:00 UTC))];
+        let parsed = tls_extension_scts(&sct_list(&scts)).unwrap();
+        assert_eq!(parsed.iter().map(|s| s.log_id[0]).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(tls_extension_scts(&ct::extension_value(&sct_list(&scts))), Err(SctError));
+        assert_eq!(tls_extension_scts(&[0, 3, 0, 1]), Err(SctError));
     }
 
     #[test]

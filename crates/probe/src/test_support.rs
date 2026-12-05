@@ -233,3 +233,67 @@ pub(crate) fn sent_compression_methods(hello: &[u8]) -> Vec<u8> {
     let at = at + 2 + usize::from(u16::from_be_bytes([hello[at], hello[at + 1]])); // cipher_suites
     hello[at + 1..at + 1 + usize::from(hello[at])].to_vec()
 }
+
+/// A handshake message: type, 3-byte length, body.
+pub(crate) fn handshake_message(kind: u8, body: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+    [&[kind][..], &len[1..], body].concat()
+}
+
+/// A TLS 1.3 server's answer to the `ClientHello` record `hello`: a `ServerHello` choosing `suite` and
+/// x25519 (fresh server key, the client's x25519 share), then `messages` (type, body) in one record
+/// encrypted with the server handshake traffic key.
+pub(crate) fn tls13_flight(hello: &[u8], suite: u16, messages: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
+    let client_shares = sent_extension(hello, 51).expect("key_share");
+    let u16_at = |at: usize| usize::from(u16::from_be_bytes([client_shares[at], client_shares[at + 1]]));
+    let mut at = 2;
+    let client_key = loop {
+        let len = u16_at(at + 2);
+        if u16_at(at) == 0x001d {
+            break &client_shares[at + 4..at + 4 + len];
+        }
+        at += 4 + len;
+    };
+    let server = PrivateKey::generate(&X25519).unwrap();
+    let public = server.compute_public_key().unwrap();
+    let shared =
+        agreement::agree(&server, UnparsedPublicKey::new(&X25519, client_key), (), |s| Ok(s.to_vec()))
+            .unwrap();
+    let key_share = [&0x001d_u16.to_be_bytes()[..], &[0, 32], public.as_ref()].concat();
+    let server_hello = tls13_answer([1; 32], suite, &key_share);
+    let transcript = [&hello[5..], &server_hello[5..]].concat();
+    let handshake: Vec<u8> =
+        messages.iter().flat_map(|(kind, body)| handshake_message(*kind, body)).collect();
+    [server_hello, crate::tls13::seal_server_handshake(suite, &shared, &transcript, &handshake)].concat()
+}
+
+/// Extensions as `(kind, data)`.
+pub(crate) type Extensions<'a> = &'a [(u16, &'a [u8])];
+
+/// A TLS 1.3 `Certificate` message body (empty request context) with `entries` (DER, extensions).
+pub(crate) fn tls13_certificate(entries: &[(&[u8], Extensions<'_>)]) -> Vec<u8> {
+    let u24 = |len: usize| u32::try_from(len).unwrap().to_be_bytes()[1..].to_vec();
+    let list: Vec<u8> = entries
+        .iter()
+        .flat_map(|(der, extensions)| {
+            let block: Vec<u8> = extensions
+                .iter()
+                .flat_map(|(kind, data)| {
+                    [&kind.to_be_bytes()[..], &u16::try_from(data.len()).unwrap().to_be_bytes(), data]
+                        .concat()
+                })
+                .collect();
+            [u24(der.len()), der.to_vec(), u16::try_from(block.len()).unwrap().to_be_bytes().to_vec(), block]
+                .concat()
+        })
+        .collect();
+    [vec![0], u24(list.len()), list].concat()
+}
+
+/// A TLS ≤ 1.2 `Certificate` message body with `certificates` (DER).
+pub(crate) fn tls12_certificate(certificates: &[&[u8]]) -> Vec<u8> {
+    let u24 = |len: usize| u32::try_from(len).unwrap().to_be_bytes()[1..].to_vec();
+    let list: Vec<u8> = certificates.iter().flat_map(|der| [u24(der.len()), der.to_vec()].concat()).collect();
+    [u24(list.len()), list].concat()
+}

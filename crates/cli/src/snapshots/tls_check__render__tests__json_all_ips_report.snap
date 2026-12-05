@@ -109,7 +109,8 @@ expression: render_json(&all_ips_report())
       "ct": {
         "scts": [],
         "policy_met": null,
-        "detail": null
+        "detail": null,
+        "extension_detail": null
       },
       "dane": null,
       "findings": [
@@ -210,7 +211,8 @@ expression: render_json(&all_ips_report())
       "ct": {
         "scts": [],
         "policy_met": null,
-        "detail": null
+        "detail": null,
+        "extension_detail": null
       },
       "dane": null,
       "findings": [

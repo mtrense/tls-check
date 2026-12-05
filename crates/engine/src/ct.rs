@@ -1,4 +1,5 @@
-//! Certificate Transparency: the SCTs delivered with the leaf (see [`collect`], also offline) and, online,
+//! Certificate Transparency: the SCTs delivered with the leaf (see [`collect`], also offline: embedded, in a
+//! stapled OCSP response, in the TLS extension requested by a separate raw handshake) and, online,
 //! their logs according to the CT log list and Chrome's CT policy (see [`apply_log_list`]).
 
 use std::collections::BTreeSet;
@@ -11,16 +12,20 @@ use tls_check_model::{
     TrustStoreKind,
 };
 use tls_check_online::LogList;
+use tls_check_probe::ExtensionScts;
 
 /// Certificates valid for longer than this need 3 embedded SCTs instead of 2 (Chrome's CT policy).
 const SHORT_LIFETIME: Duration = Duration::days(180);
 
 /// The SCTs embedded in the leaf of `chain`, then those of the `stapled` OCSP response if it is valid (the
-/// leaf's issuer must be among the certificates, as for the revocation check); `ct.malformed` (`WARN`) for
-/// an SCT list that cannot be parsed. The logs are not looked up yet (see [`apply_log_list`]).
+/// leaf's issuer must be among the certificates, as for the revocation check), then those of the TLS
+/// `extension` if its handshake got the same leaf (otherwise, or if it failed, [`Ct::extension_detail`]
+/// says so); `ct.malformed` (`WARN`) for an SCT list that cannot be parsed. The logs are not looked up yet
+/// (see [`apply_log_list`]).
 pub(crate) fn collect(
     chain: &[CertificateDer<'_>],
     stapled: Option<&[u8]>,
+    extension: &Result<ExtensionScts, String>,
     now: OffsetDateTime,
 ) -> (Ct, Vec<Finding>) {
     let mut ct = Ct::default();
@@ -28,8 +33,9 @@ pub(crate) fn collect(
     let Some(leaf) = chain.first() else {
         return (ct, findings);
     };
-    let mut add = |source: SctSource, scts: Result<Vec<cert::Sct>, SctError>| match scts {
-        Ok(scts) => ct.scts.extend(scts.into_iter().map(|sct| Sct {
+    let mut scts = Vec::new();
+    let mut add = |source: SctSource, list: Result<Vec<cert::Sct>, SctError>| match list {
+        Ok(list) => scts.extend(list.into_iter().map(|sct| Sct {
             source,
             log_id: sct.log_id_base64(),
             timestamp: sct.timestamp,
@@ -47,6 +53,21 @@ pub(crate) fn collect(
     {
         add(SctSource::OcspStapled, response.scts);
     }
+    match extension {
+        Ok(extension) if extension.leaf.as_deref() == Some(leaf.as_ref()) => {
+            if let Some(list) = &extension.sct_list {
+                add(SctSource::TlsExtension, cert::tls_extension_scts(list));
+            }
+        }
+        Ok(_) => {
+            ct.extension_detail = Some(
+                "TLS extension not counted (the separate handshake requesting it got another certificate)"
+                    .to_owned(),
+            );
+        }
+        Err(e) => ct.extension_detail = Some(format!("TLS extension not read ({e})")),
+    }
+    ct.scts = scts;
     (ct, findings)
 }
 
@@ -133,9 +154,18 @@ fn judge(endpoint: &mut CheckedEndpoint, list: &LogList) {
     if endpoint.ct.scts.is_empty() {
         endpoint.findings.push(
             Finding::new(FindingId::CtNoScts, Severity::Info, "No SCTs").with_detail(
-                "neither embedded in the certificate nor in a stapled OCSP response (SCTs in the TLS extension \
-                 are not seen); browsers enforcing Certificate Transparency reject publicly trusted certificates \
-                 without SCTs",
+                [
+                    Some(
+                        "neither embedded in the certificate nor delivered in a stapled OCSP response or the TLS \
+                         extension; browsers enforcing Certificate Transparency reject publicly trusted \
+                         certificates without SCTs",
+                    ),
+                    endpoint.ct.extension_detail.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; "),
             ),
         );
         return;
@@ -146,12 +176,14 @@ fn judge(endpoint: &mut CheckedEndpoint, list: &LogList) {
         .and_then(|entry| entry.certificate())
         .map(|leaf| leaf.validity.not_after - leaf.validity.not_before);
     let required = if lifetime.is_some_and(|lifetime| lifetime <= SHORT_LIFETIME) { 2 } else { 3 };
-    let satisfied = |source: SctSource, required: usize| {
-        let of_source: Vec<_> = counting.iter().filter(|(s, _)| *s == source).collect();
-        let operators: BTreeSet<_> = of_source.iter().map(|(_, operator)| operator).collect();
-        of_source.len() >= required && operators.len() >= 2
+    // Embedded SCTs count on their own; those delivered by the server (OCSP staple, TLS extension) together.
+    let satisfied = |embedded: bool, required: usize| {
+        let of_kind: Vec<_> =
+            counting.iter().filter(|(source, _)| (*source == SctSource::Embedded) == embedded).collect();
+        let operators: BTreeSet<_> = of_kind.iter().map(|(_, operator)| operator).collect();
+        of_kind.len() >= required && operators.len() >= 2
     };
-    let met = satisfied(SctSource::Embedded, required) || satisfied(SctSource::OcspStapled, 2);
+    let met = satisfied(true, required) || satisfied(false, 2);
     endpoint.ct.policy_met = Some(met);
     if !met {
         let operators: BTreeSet<_> = counting.iter().map(|(_, operator)| operator.as_str()).collect();
@@ -164,8 +196,9 @@ fn judge(endpoint: &mut CheckedEndpoint, list: &LogList) {
             Finding::new(FindingId::CtPolicyNotMet, Severity::Warn, "SCTs do not satisfy the CT policy")
                 .with_detail(format!(
                     "{} of {} SCTs are from logs that count, from {} operator(s){operators}; Chrome requires {required} \
-                     embedded SCTs for this certificate's lifetime, or 2 in a stapled OCSP response, from at least \
-                     2 operators; browsers enforcing Certificate Transparency reject the certificate",
+                     embedded SCTs for this certificate's lifetime, or 2 delivered in a stapled OCSP response or \
+                     the TLS extension, from at least 2 operators; browsers enforcing Certificate Transparency \
+                     reject the certificate",
                     counting.len(),
                     endpoint.ct.scts.len(),
                     counting.iter().map(|(_, operator)| operator).collect::<BTreeSet<_>>().len(),
@@ -198,6 +231,72 @@ mod tests {
         pki.ocsp(&Response { sct_list: Some(list), ..response })
     }
 
+    fn unread() -> Result<ExtensionScts, String> {
+        Err("timed out".into())
+    }
+
+    /// The raw handshake got `leaf` with the TLS-encoded `list`.
+    #[expect(clippy::unnecessary_wraps, reason = "the form `collect` takes")]
+    fn extension(leaf: &CertificateDer<'_>, list: Option<Vec<u8>>) -> Result<ExtensionScts, String> {
+        Ok(ExtensionScts { version: 0x0304, sct_list: list, leaf: Some(leaf.to_vec()) })
+    }
+
+    #[test]
+    fn tls_extension_scts_are_collected_last_for_the_same_leaf() {
+        let pki = Pki::with_scts(&["example.com"], &[sct(1)]);
+        let chain = [pki.leaf.clone(), pki.intermediate.clone()];
+        let stapled = staple(&pki, testct::sct_list(&[sct(2)]));
+        let from_extension = extension(&pki.leaf, Some(testct::sct_list(&[sct(3), sct(4)])));
+        let (ct, findings) = collect(&chain, Some(&stapled), &from_extension, now());
+        assert_eq!(findings, []);
+        let summary: Vec<_> = ct.scts.iter().map(|s| (s.source, s.log_id.clone())).collect();
+        assert_eq!(
+            summary,
+            [
+                (SctSource::Embedded, base64(&[1; 32])),
+                (SctSource::OcspStapled, base64(&[2; 32])),
+                (SctSource::TlsExtension, base64(&[3; 32])),
+                (SctSource::TlsExtension, base64(&[4; 32])),
+            ]
+        );
+        assert_eq!(ct.extension_detail, None);
+
+        // read, but without the extension
+        let (ct, _) = collect(&chain, None, &extension(&pki.leaf, None), now());
+        assert_eq!((ct.scts.len(), ct.extension_detail), (1, None));
+    }
+
+    #[test]
+    fn tls_extension_of_another_leaf_or_unread_is_explained() {
+        let pki = Pki::new(&["example.com"]);
+        let chain = [pki.leaf.clone(), pki.intermediate.clone()];
+        let other = extension(&pki.intermediate, Some(testct::sct_list(&[sct(3)])));
+        let (ct, findings) = collect(&chain, None, &other, now());
+        assert_eq!((ct.scts.len(), findings.len()), (0, 0));
+        assert_eq!(
+            ct.extension_detail.as_deref(),
+            Some("TLS extension not counted (the separate handshake requesting it got another certificate)")
+        );
+        let anonymous = Ok(ExtensionScts { version: 0x0303, sct_list: None, leaf: None });
+        let (ct, _) = collect(&chain, None, &anonymous, now());
+        assert!(ct.extension_detail.is_some());
+        let (ct, _) = collect(&chain, None, &unread(), now());
+        assert_eq!(ct.extension_detail.as_deref(), Some("TLS extension not read (timed out)"));
+    }
+
+    #[test]
+    fn malformed_tls_extension_is_a_finding() {
+        let pki = Pki::new(&["example.com"]);
+        let chain = [pki.leaf.clone(), pki.intermediate.clone()];
+        let (ct, findings) = collect(&chain, None, &extension(&pki.leaf, Some(vec![0, 9])), now());
+        assert_eq!(ct.scts, []);
+        assert_eq!(ids(&findings), ["ct.malformed"]);
+        assert_eq!(
+            findings[0].detail.as_deref(),
+            Some("malformed SCT list (TLS extension); its SCTs are not counted")
+        );
+    }
+
     fn ids(findings: &[Finding]) -> Vec<&str> {
         findings.iter().map(|f| f.id.as_str()).collect()
     }
@@ -207,7 +306,7 @@ mod tests {
         let pki = Pki::with_scts(&["example.com"], &[sct(1), sct(2)]);
         let chain = [pki.leaf.clone(), pki.intermediate.clone()];
         let stapled = staple(&pki, testct::sct_list(&[sct(3)]));
-        let (ct, findings) = collect(&chain, Some(&stapled), now());
+        let (ct, findings) = collect(&chain, Some(&stapled), &unread(), now());
         assert_eq!(findings, []);
         let summary: Vec<_> = ct.scts.iter().map(|s| (s.source, s.log_id.clone())).collect();
         assert_eq!(
@@ -227,16 +326,17 @@ mod tests {
         let pki = Pki::new(&["example.com"]);
         let stapled = staple(&pki, testct::sct_list(&[sct(3)]));
         // issuer not sent
-        let (ct, _) = collect(std::slice::from_ref(&pki.leaf), Some(&stapled), now());
+        let (ct, _) = collect(std::slice::from_ref(&pki.leaf), Some(&stapled), &unread(), now());
         assert_eq!(ct.scts, []);
         // expired response
         let (ct, _) = collect(
             &[pki.leaf.clone(), pki.intermediate.clone()],
             Some(&stapled),
+            &unread(),
             datetime!(2027-01-01 0:00 UTC),
         );
         assert_eq!(ct.scts, []);
-        let (ct, findings) = collect(&[], Some(&stapled), now());
+        let (ct, findings) = collect(&[], Some(&stapled), &unread(), now());
         assert_eq!((ct.scts.len(), findings.len()), (0, 0));
     }
 
@@ -245,7 +345,7 @@ mod tests {
         let pki = Pki::with_sct_list(&["example.com"], &[0, 9]);
         let chain = [pki.leaf.clone(), pki.intermediate.clone()];
         let stapled = staple(&pki, vec![1]);
-        let (ct, findings) = collect(&chain, Some(&stapled), now());
+        let (ct, findings) = collect(&chain, Some(&stapled), &unread(), now());
         assert_eq!(ct.scts, []);
         assert_eq!(ids(&findings), ["ct.malformed", "ct.malformed"]);
         assert_eq!(findings[0].severity, Severity::Warn);
@@ -323,6 +423,7 @@ mod tests {
 
     const EMBEDDED: SctSource = SctSource::Embedded;
     const STAPLED: SctSource = SctSource::OcspStapled;
+    const EXTENSION: SctSource = SctSource::TlsExtension;
     const T: OffsetDateTime = datetime!(2026-01-01 00:00 UTC);
 
     fn judged(days: i64, public: bool, scts: &[(SctSource, u8, OffsetDateTime)]) -> Report {
@@ -356,8 +457,9 @@ mod tests {
             endpoint.findings[0].detail.as_deref(),
             Some(
                 "2 of 2 SCTs are from logs that count, from 2 operator(s) (Google, Sectigo); Chrome requires 3 \
-                 embedded SCTs for this certificate's lifetime, or 2 in a stapled OCSP response, from at least 2 \
-                 operators; browsers enforcing Certificate Transparency reject the certificate"
+                 embedded SCTs for this certificate's lifetime, or 2 delivered in a stapled OCSP response or the \
+                 TLS extension, from at least 2 operators; browsers enforcing Certificate Transparency reject the \
+                 certificate"
             )
         );
         let report = judged(397, true, &[(EMBEDDED, 1, T), (EMBEDDED, 2, T), (EMBEDDED, 3, T)]);
@@ -399,6 +501,21 @@ mod tests {
             checked(&judged(90, true, &[(EMBEDDED, 1, T), (STAPLED, 3, T)])).ct.policy_met,
             Some(false)
         );
+        // stapled and TLS extension do (both delivered by the server)
+        assert_eq!(
+            checked(&judged(397, true, &[(EXTENSION, 1, T), (EXTENSION, 3, T)])).ct.policy_met,
+            Some(true)
+        );
+        assert_eq!(
+            checked(&judged(397, true, &[(STAPLED, 1, T), (EXTENSION, 3, T)])).ct.policy_met,
+            Some(true)
+        );
+        assert_eq!(
+            checked(&judged(90, true, &[(EXTENSION, 1, T), (EXTENSION, 4, datetime!(2026-02-01 00:00 UTC))]))
+                .ct
+                .policy_met,
+            Some(false)
+        );
     }
 
     #[test]
@@ -434,7 +551,27 @@ mod tests {
         let endpoint = checked(&report);
         assert_eq!(ids(&endpoint.findings), ["ct.no_scts"]);
         assert_eq!(endpoint.findings[0].severity, Severity::Info);
+        assert_eq!(
+            endpoint.findings[0].detail.as_deref(),
+            Some(
+                "neither embedded in the certificate nor delivered in a stapled OCSP response or the TLS \
+                 extension; browsers enforcing Certificate Transparency reject publicly trusted certificates \
+                 without SCTs"
+            )
+        );
         assert_eq!(endpoint.ct.policy_met, None);
+        let mut report = self::report(90, true, &[]);
+        if let Endpoint::Checked(endpoint) = &mut report.endpoints[0] {
+            endpoint.ct.extension_detail = Some("TLS extension not read (timed out)".into());
+        }
+        apply_log_list(&mut report, Ok(&list()));
+        assert!(
+            checked(&report).findings[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .ends_with("without SCTs; TLS extension not read (timed out)")
+        );
         assert_eq!(ids(&checked(&judged(90, false, &[])).findings), Vec::<&str>::new());
     }
 

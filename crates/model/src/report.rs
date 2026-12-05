@@ -376,8 +376,9 @@ impl fmt::Display for RevocationSource {
 /// certificate and (online) the logs they come from, according to the CT log list.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Ct {
-    /// SCTs embedded in the leaf certificate, then those of the stapled OCSP response; SCTs sent in the TLS
-    /// extension are not seen. Signatures are not verified.
+    /// SCTs embedded in the leaf certificate, then those of the stapled OCSP response, then those of the
+    /// `signed_certificate_timestamp` TLS extension (requested by a separate raw handshake, counted only if
+    /// it got the same leaf). Signatures are not verified.
     pub scts: Vec<Sct>,
     /// Whether the SCTs satisfy Chrome's CT policy (see `ct.policy_not_met`); `None` if the log list was not
     /// checked (see `detail`) or the leaf is not trusted by the Mozilla roots.
@@ -385,6 +386,10 @@ pub struct Ct {
     /// Why the SCTs were not checked against the log list (e.g. "log list not checked (--offline)"), or why
     /// some could not be read; `None` otherwise.
     pub detail: Option<String>,
+    /// Why the SCTs of the TLS extension are unknown (e.g. "TLS extension not read (TLS 1.3: …; TLS 1.2: …)"
+    /// when the raw handshake failed, or not counted because it got another leaf); `None` if the extension
+    /// was read, whether or not it held SCTs.
+    pub extension_detail: Option<String>,
 }
 
 /// A signed certificate timestamp: a log's promise to publish the certificate.
@@ -408,6 +413,8 @@ pub enum SctSource {
     Embedded,
     /// In the OCSP response stapled by the server.
     OcspStapled,
+    /// In the `signed_certificate_timestamp` TLS extension (RFC 6962 §3.3.1).
+    TlsExtension,
 }
 
 impl fmt::Display for SctSource {
@@ -415,6 +422,7 @@ impl fmt::Display for SctSource {
         f.pad(match self {
             SctSource::Embedded => "embedded",
             SctSource::OcspStapled => "stapled OCSP response",
+            SctSource::TlsExtension => "TLS extension",
         })
     }
 }
@@ -1083,6 +1091,7 @@ mod tests {
     fn ct_display_and_json() {
         assert_eq!(SctSource::Embedded.to_string(), "embedded");
         assert_eq!(SctSource::OcspStapled.to_string(), "stapled OCSP response");
+        assert_eq!(SctSource::TlsExtension.to_string(), "TLS extension");
         let states = [
             (CtLogState::Pending, "pending"),
             (CtLogState::Qualified, "qualified"),
@@ -1096,6 +1105,7 @@ mod tests {
             assert_eq!(serde_json::to_value(state).unwrap(), name);
         }
         assert_eq!(serde_json::to_value(SctSource::OcspStapled).unwrap(), "ocsp_stapled");
+        assert_eq!(serde_json::to_value(SctSource::TlsExtension).unwrap(), "tls_extension");
     }
 
     #[test]

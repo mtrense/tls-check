@@ -80,6 +80,8 @@ pub enum ParseError {
     Malformed(&'static str),
     /// The `ServerKeyExchange` parameters are truncated or invalid.
     MalformedKeyExchange,
+    /// The `Certificate` message is truncated or inconsistent.
+    MalformedCertificate,
     /// The encrypted TLS 1.3 handshake cannot be read (unusable key share or suite, decryption failed).
     Tls13(&'static str),
 }
@@ -94,6 +96,7 @@ impl fmt::Display for ParseError {
             ParseError::RecordTooLong(len) => write!(f, "TLS record too long: {len} bytes"),
             ParseError::Malformed(field) => write!(f, "malformed ServerHello: {field}"),
             ParseError::MalformedKeyExchange => f.write_str("malformed ServerKeyExchange"),
+            ParseError::MalformedCertificate => f.write_str("malformed Certificate message"),
             ParseError::Tls13(reason) => write!(f, "encrypted TLS 1.3 handshake: {reason}"),
         }
     }
@@ -251,6 +254,71 @@ impl ServerKeyExchange {
 }
 
 const TLS12: u16 = 0x0303;
+const HANDSHAKE_CERTIFICATE: u8 = 11;
+
+/// The server's answer to a TLS ≤ 1.2 `ClientHello` up to its `Certificate` message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CertificateFlight {
+    pub(crate) response: ServerResponse,
+    /// The certificates (DER) of the `Certificate` message, leaf first; empty for an alert, a
+    /// `HelloRetryRequest`, TLS 1.3 and a flight without `Certificate` (anonymous and PSK suites).
+    pub(crate) certificates: Vec<Vec<u8>>,
+}
+
+impl CertificateFlight {
+    /// Parses the server's answer from the start of `received`, reading on after a TLS ≤ 1.2 `ServerHello`
+    /// to the `Certificate` message (or the `ServerKeyExchange`/`ServerHelloDone` without one).
+    pub(crate) fn parse(received: &[u8]) -> Result<Option<CertificateFlight>, ParseError> {
+        let mut first: Option<ServerHello> = None;
+        let walked = walk(received, |record_version, kind, body| {
+            let Some(hello) = first.take() else {
+                let hello = ServerHello::parse(record_version, body)?;
+                if hello.is_hello_retry_request() || hello.selected_version() > TLS12 {
+                    return Ok(Some(CertificateFlight {
+                        response: hello.into_response(),
+                        certificates: Vec::new(),
+                    }));
+                }
+                first = Some(hello);
+                return Ok(None);
+            };
+            let certificates = match kind {
+                HANDSHAKE_CERTIFICATE => tls12_certificates(body)?,
+                HANDSHAKE_SERVER_KEY_EXCHANGE | HANDSHAKE_SERVER_HELLO_DONE => Vec::new(),
+                _ => {
+                    first = Some(hello);
+                    return Ok(None);
+                }
+            };
+            Ok(Some(CertificateFlight { response: ServerResponse::ServerHello(hello), certificates }))
+        })?;
+        Ok(walked.map(|walked| match walked {
+            Walked::Alert(alert) => {
+                CertificateFlight { response: ServerResponse::Alert(alert), certificates: Vec::new() }
+            }
+            Walked::Done(flight) => flight,
+        }))
+    }
+}
+
+/// The certificates of a TLS ≤ 1.2 `Certificate` message body (RFC 5246 §7.4.2).
+fn tls12_certificates(body: &[u8]) -> Result<Vec<Vec<u8>>, ParseError> {
+    let malformed = |_| ParseError::MalformedCertificate;
+    let mut message = Reader(body);
+    let mut list = Reader(message.u24_prefixed("certificate_list").map_err(malformed)?);
+    if !message.is_empty() {
+        return Err(ParseError::MalformedCertificate);
+    }
+    let mut certificates = Vec::new();
+    while !list.is_empty() {
+        let der = list.u24_prefixed("ASN.1Cert").map_err(malformed)?;
+        if der.is_empty() {
+            return Err(ParseError::MalformedCertificate);
+        }
+        certificates.push(der.to_vec());
+    }
+    Ok(certificates)
+}
 
 /// How [`walk`] ended.
 enum Walked<T> {
@@ -313,10 +381,10 @@ fn walk<T>(
 }
 
 /// Reads length-prefixed fields off the front of a byte slice.
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize, field: &'static str) -> Result<&'a [u8], ParseError> {
+    pub(crate) fn take(&mut self, len: usize, field: &'static str) -> Result<&'a [u8], ParseError> {
         if self.0.len() < len {
             return Err(ParseError::Malformed(field));
         }
@@ -325,28 +393,34 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn u8(&mut self, field: &'static str) -> Result<u8, ParseError> {
+    pub(crate) fn u8(&mut self, field: &'static str) -> Result<u8, ParseError> {
         Ok(self.take(1, field)?[0])
     }
 
-    fn u16(&mut self, field: &'static str) -> Result<u16, ParseError> {
+    pub(crate) fn u16(&mut self, field: &'static str) -> Result<u16, ParseError> {
         let bytes = self.take(2, field)?;
         Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
 
     /// Bytes with a one-byte length prefix.
-    fn u8_prefixed(&mut self, field: &'static str) -> Result<&'a [u8], ParseError> {
+    pub(crate) fn u8_prefixed(&mut self, field: &'static str) -> Result<&'a [u8], ParseError> {
         let len = self.u8(field)?;
         self.take(usize::from(len), field)
     }
 
     /// Bytes with a two-byte length prefix.
-    fn u16_prefixed(&mut self, field: &'static str) -> Result<&'a [u8], ParseError> {
+    pub(crate) fn u16_prefixed(&mut self, field: &'static str) -> Result<&'a [u8], ParseError> {
         let len = self.u16(field)?;
         self.take(usize::from(len), field)
     }
 
-    fn is_empty(&self) -> bool {
+    /// Bytes with a three-byte length prefix.
+    pub(crate) fn u24_prefixed(&mut self, field: &'static str) -> Result<&'a [u8], ParseError> {
+        let len = self.take(3, field)?;
+        self.take(usize::from(len[0]) << 16 | usize::from(len[1]) << 8 | usize::from(len[2]), field)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }

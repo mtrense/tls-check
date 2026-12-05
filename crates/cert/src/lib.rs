@@ -31,7 +31,7 @@ pub use ocsp::{
     ocsp_responder,
 };
 pub use parse::{ParseError, ParsedChain, format_name, parse, parse_chain};
-pub use sct::{Sct, SctError, embedded_scts};
+pub use sct::{Sct, SctError, embedded_scts, tls_extension_scts};
 pub use strength::{check_strength, is_weak_key};
 pub use structure::check_structure;
 pub use trust::{

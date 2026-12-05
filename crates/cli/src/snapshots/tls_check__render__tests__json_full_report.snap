@@ -155,7 +155,8 @@ expression: render_json(&full_report())
           }
         ],
         "policy_met": true,
-        "detail": null
+        "detail": null,
+        "extension_detail": null
       },
       "dane": {
         "matched": true,

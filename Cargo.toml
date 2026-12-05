@@ -18,6 +18,7 @@ tls-check-net = { path = "crates/net" }
 tls-check-testkit = { path = "crates/testkit" }
 tls-check-cert = { path = "crates/cert" }
 tls-check-online = { path = "crates/online" }
+tls-check-probe = { path = "crates/probe" }
 
 # third-party
 clap = { version = "4", features = ["derive"] }

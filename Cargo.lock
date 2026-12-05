@@ -1844,6 +1844,7 @@ dependencies = [
  "tls-check-model",
  "tls-check-net",
  "tls-check-online",
+ "tls-check-probe",
  "tls-check-testkit",
  "tokio",
  "tokio-rustls",

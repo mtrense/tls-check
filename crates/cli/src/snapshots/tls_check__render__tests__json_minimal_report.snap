@@ -56,7 +56,8 @@ expression: render_json(&minimal_report())
       "ct": {
         "scts": [],
         "policy_met": null,
-        "detail": null
+        "detail": null,
+        "extension_detail": null
       },
       "dane": null,
       "findings": []

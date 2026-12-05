@@ -232,7 +232,7 @@ fn dane_match(dane: &DaneMatch) -> String {
 
 /// `0`, `3 (2 embedded, 1 stapled OCSP response)`.
 fn sct_count(count: usize, ct: &Ct) -> String {
-    let by_source: Vec<_> = [SctSource::Embedded, SctSource::OcspStapled]
+    let by_source: Vec<_> = [SctSource::Embedded, SctSource::OcspStapled, SctSource::TlsExtension]
         .into_iter()
         .filter_map(|source| {
             let n = ct.scts.iter().filter(|sct| sct.source == source).count();
@@ -243,7 +243,8 @@ fn sct_count(count: usize, ct: &Ct) -> String {
 }
 
 /// One line per SCT (`Google 'Argon2026h2' (usable), embedded 2026-… UTC`, the log id if the log is not
-/// known), then the policy verdict (`policy met`, `policy not met`) or why the logs are unknown.
+/// known), then the policy verdict (`policy met`, `policy not met`) or why the logs are unknown, then why
+/// the TLS extension's SCTs are unknown.
 fn ct_lines(ct: &Ct) -> Vec<String> {
     let mut lines: Vec<_> = ct
         .scts
@@ -263,6 +264,7 @@ fn ct_lines(ct: &Ct) -> Vec<String> {
         (None, Some(detail)) => lines.push(detail.clone()),
         (None, None) => {}
     }
+    lines.extend(ct.extension_detail.clone());
     lines
 }
 
@@ -523,6 +525,7 @@ mod tests {
             ],
             policy_met: Some(true),
             detail: None,
+            extension_detail: None,
         };
         report.findings = vec![Finding::new(
             FindingId::TcpUnreachableAddress,
@@ -727,10 +730,11 @@ mod tests {
                 sct(SctSource::Embedded, "AQ==", None),
                 sct(SctSource::Embedded, "Ag==", None),
                 sct(SctSource::OcspStapled, "Aw==", None),
+                sct(SctSource::TlsExtension, "BA==", None),
             ],
             ..Ct::default()
         };
-        assert_eq!(sct_count(3, &ct), "3 (2 embedded, 1 stapled OCSP response)");
+        assert_eq!(sct_count(4, &ct), "4 (2 embedded, 1 stapled OCSP response, 1 TLS extension)");
         assert_eq!(sct_count(0, &Ct::default()), "0");
     }
 
@@ -743,6 +747,7 @@ mod tests {
             ],
             policy_met: Some(false),
             detail: None,
+            extension_detail: None,
         };
         assert_eq!(
             ct_lines(&checked),
@@ -758,12 +763,16 @@ mod tests {
             scts: vec![sct(SctSource::Embedded, "AQ==", None)],
             policy_met: None,
             detail: Some("log list not checked (--offline)".into()),
+            extension_detail: None,
         };
         assert_eq!(
             ct_lines(&offline),
             ["log AQ==, embedded 2026-01-01 00:00:00 UTC", "log list not checked (--offline)"]
         );
         assert_eq!(ct_lines(&Ct::default()), Vec::<String>::new());
+        let unread =
+            Ct { extension_detail: Some("TLS extension not read (timed out)".into()), ..Ct::default() };
+        assert_eq!(ct_lines(&unread), ["TLS extension not read (timed out)"]);
     }
 
     fn caa_issuer(permitted: Option<bool>, wildcard: bool, domains: &[&str]) -> CaaIssuer {

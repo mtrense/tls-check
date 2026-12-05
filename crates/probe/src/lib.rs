@@ -1,4 +1,4 @@
-//! Raw TLS wire protocol: `ClientHello` builder, `ServerHello`/`HelloRetryRequest`/alert parser and version/cipher/group/sigalg enumeration, renegotiation/compression detection.
+//! Raw TLS wire protocol: `ClientHello` builder, `ServerHello`/`HelloRetryRequest`/alert parser and version/cipher/group/sigalg enumeration, renegotiation/compression detection, TLS-extension SCTs.
 //!
 //! Currently: the [`ClientHello`] builder, which encodes arbitrary (also invalid or legacy) hellos into TLS
 //! records, see [`ClientHello::encode`], and the parser of the server's answer, [`ServerResponse::parse`]
@@ -7,12 +7,14 @@
 //! detection per version, see [`enumerate_suites`], supported groups, see [`enumerate_groups`], and
 //! signature schemes (TLS 1.2 and 1.3; for TLS 1.3 the probe decrypts the server's handshake to read the
 //! `CertificateVerify`), see [`enumerate_signature_schemes`], and secure renegotiation and compression
-//! support, see [`probe_renegotiation_compression`].
+//! support, see [`probe_renegotiation_compression`], and SCTs from the TLS extension, which rustls does not
+//! request, see [`fetch_extension_scts`].
 
 mod client_hello;
 mod groups;
 mod removal;
 mod renegotiation;
+mod sct;
 mod server_hello;
 mod signatures;
 mod suites;
@@ -26,6 +28,7 @@ pub use groups::{GroupEnumeration, enumerate_groups};
 pub use renegotiation::{
     COMPRESSION_DEFLATE, COMPRESSION_NULL, RenegotiationCompression, probe_renegotiation_compression,
 };
+pub use sct::{EXT_SIGNED_CERTIFICATE_TIMESTAMP, ExtensionScts, fetch_extension_scts};
 pub use server_hello::{
     Alert, HELLO_RETRY_REQUEST_RANDOM, ParseError, RawExtension, ServerFlight, ServerHello,
     ServerKeyExchange, ServerResponse,
