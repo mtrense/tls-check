@@ -11,6 +11,7 @@ mod dane;
 mod limit;
 mod lookups;
 mod revocation;
+mod risks;
 mod scan;
 mod signature;
 
@@ -505,6 +506,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
         findings.extend(revocation_findings);
         findings.extend(ct_findings);
         findings.extend(scan_finding.flatten());
+        findings.extend(scan.iter().flat_map(risks::findings));
         let endpoint = CheckedEndpoint {
             peer,
             connect_time,
@@ -554,8 +556,8 @@ impl<C: Connector> EndpointCheck<'_, C> {
     }
 
     /// Full mode, handshake with `peer` failed with `error`: the failed endpoint with the raw prober's scan,
-    /// and the findings `tls.handshake_failed` and, if so, `scan.incomplete` (both report-level, as failed
-    /// endpoints have no findings of their own).
+    /// and the findings `tls.handshake_failed`, if so `scan.incomplete`, and the scan's risks (all
+    /// report-level, as failed endpoints have no findings of their own; the risks' titles name `peer`).
     async fn scan_failed(
         &self,
         peer: SocketAddr,
@@ -569,7 +571,13 @@ impl<C: Connector> EndpointCheck<'_, C> {
             options: ProbeOptions { sni, timeout: self.options.timeout },
         };
         let (scan, scan_finding) = scan::scan(&probes).await;
-        let findings = std::iter::once(handshake_failed_finding(peer, &error)).chain(scan_finding).collect();
+        let risks = risks::findings(&scan)
+            .into_iter()
+            .map(|risk| Finding { title: format!("{peer}: {}", risk.title), ..risk });
+        let findings = std::iter::once(handshake_failed_finding(peer, &error))
+            .chain(scan_finding)
+            .chain(risks)
+            .collect();
         (failed_endpoint(peer, &error, Some(scan)), findings)
     }
 
@@ -2412,6 +2420,59 @@ mod tests {
             Some(Renegotiation { secure: Some(true), compression_method: Some(0), detail: None })
         );
         assert!(!ids(&report).contains(&"scan.incomplete"), "{:?}", findings(&report));
+    }
+
+    /// Needs local port binding (not available in every sandbox).
+    #[tokio::test]
+    async fn full_mode_derives_risk_findings_from_the_scan() {
+        let identity = testkit::self_signed(&["localhost"]);
+        let port = testkit::serve_loopback_many(testkit::server_config(identity, &[&TLS12]));
+        let target: Target = format!("localhost:{port}").parse().unwrap();
+        let options = Options { full: true, ip: Some([127, 0, 0, 1].into()), ..options() };
+
+        let report =
+            quick_with(no_resolver, &Tcp, &target, &options, &no_stores(), now(), None).await.unwrap();
+
+        let finding = endpoint(&report).findings.iter().find(|f| f.id == FindingId::ProtoNoTls13);
+        assert_eq!(
+            finding.map(|f| f.title.as_str()),
+            Some("TLS 1.3 not supported"),
+            "{:?}",
+            findings(&report)
+        );
+        assert!(!report.findings.iter().any(|f| f.id == FindingId::ProtoNoTls13), "{report:?}");
+    }
+
+    /// A raw server speaking only TLS 1.0 with `TLS_RSA_WITH_AES_128_CBC_SHA`: rustls cannot connect, the
+    /// scan's risks are report-level findings naming the address. Needs local port binding.
+    #[tokio::test]
+    async fn full_mode_risks_of_a_failed_endpoint_name_the_address() {
+        let server = testkit::raw::Scripted::responding(|_, hello| {
+            let client_version = u16::from_be_bytes([hello[9], hello[10]]);
+            if client_version == 0x0301 && testkit::raw::sent_suites(hello).contains(&0x002f) {
+                testkit::raw::Reply::Bytes(testkit::raw::server_hello(0x0301, 0x002f))
+            } else {
+                testkit::raw::Reply::Bytes(testkit::raw::alert(70))
+            }
+        });
+        let port = server.serve_loopback();
+        let target: Target = format!("localhost:{port}").parse().unwrap();
+        let options = Options { full: true, ip: Some([127, 0, 0, 1].into()), ..options() };
+
+        let report =
+            quick_with(no_resolver, &Tcp, &target, &options, &no_stores(), now(), None).await.unwrap();
+
+        assert!(matches!(report.endpoints[..], [Endpoint::Failed(_)]), "{:?}", report.endpoints);
+        let titles: Vec<_> = report.findings.iter().map(|f| (f.id.as_str(), f.title.as_str())).collect();
+        let peer = format!("127.0.0.1:{port}");
+        for (id, title) in [
+            ("proto.legacy_tls", "Deprecated TLS versions supported: TLSv1.0"),
+            ("proto.no_tls13", "TLS 1.3 not supported"),
+            ("cipher.beast", "CBC cipher suites with SSLv3/TLS 1.0 (BEAST)"),
+        ] {
+            let expected = format!("{peer}: {title}");
+            assert!(titles.contains(&(id, expected.as_str())), "{expected}: {titles:?}");
+        }
     }
 
     #[tokio::test]

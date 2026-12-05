@@ -146,9 +146,10 @@ Examples of findings:
 | Certificate revoked | `CRIT` |
 | Certificate expires in fewer than 3 days (⅙ of the lifetime if that is less, e.g. for 6-day certificates) | `CRIT` |
 | Less than ⅓ of the certificate's total lifetime remaining | `WARN` |
-| SSLv3 enabled, NULL/EXPORT/anonymous/RC4 cipher suites | `CRIT` |
-| TLS 1.0 / 1.1 enabled, 3DES or other 64-bit block ciphers, cipher suites without forward secrecy | `WARN` |
-| TLS 1.3 not supported | `WARN` |
+| SSLv3 enabled, NULL/EXPORT/anonymous/RC4/DES cipher suites, DH parameters ≤ 1024 bit, TLS compression (CRIME), no secure renegotiation (RFC 5746) (full mode) | `CRIT` |
+| TLS 1.0 / 1.1 enabled, 3DES or other 64-bit block ciphers, cipher suites without forward secrecy, CBC suites with SSLv3/TLS 1.0 (BEAST), DH parameters < 2048 bit (full mode) | `WARN` |
+| TLS 1.3 not supported (full mode) | `WARN` |
+| Handshake signature schemes with MD5/SHA-1/SHA-224 accepted (full mode; `INFO` if the server prefers stronger ones) | `WARN` |
 | No post-quantum hybrid key exchange (`X25519MLKEM768`) | `WARN` |
 | RSA key < 2048 bit, SHA-1 signature on a non-root certificate | `CRIT` |
 | Server on a STARTTLS port does not offer STARTTLS | `CRIT` |

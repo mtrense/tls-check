@@ -121,8 +121,9 @@ mod containers {
         assert_not_offered("ldap", 10390);
     }
 
-    /// Full mode against the legacy OpenSSL server (TLS 1.0–1.3, NULL and anonymous suites, 1024-bit DHE;
-    /// the probe results are pinned in detail in `crates/probe/tests/containers.rs`).
+    /// Full mode against the legacy OpenSSL server (TLS 1.0–1.3, NULL and anonymous suites, 1024-bit DHE,
+    /// SHA-1 signatures; the probe results are pinned in detail in `crates/probe/tests/containers.rs`) and
+    /// the risk findings derived from them.
     #[test]
     #[ignore = "needs the containers, see `just test-containers`"]
     fn openssl_legacy_full_scan() {
@@ -160,5 +161,24 @@ mod containers {
         assert!(suites.contains(&0x0002) && suites.contains(&0x00a6), "NULL and anonymous: {tls12}");
         assert_eq!(tls12["dh_bits"], 1024, "{tls12}");
         assert_eq!(tls12["renegotiation"]["secure"], true, "{tls12}");
+        let findings: Vec<_> = endpoint["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["id"].as_str().unwrap(), f["severity"].as_str().unwrap()))
+            .collect();
+        for expected in [
+            ("proto.legacy_tls", "warn"),
+            ("cipher.insecure", "crit"),
+            ("cipher.no_forward_secrecy", "warn"),
+            ("cipher.beast", "warn"),
+            ("kx.weak_dh", "crit"),
+        ] {
+            assert!(findings.contains(&expected), "{expected:?}: {findings:?}");
+        }
+        assert!(findings.contains(&("sig.weak_scheme", "info")), "{findings:?}");
+        for absent in ["proto.sslv3", "proto.no_tls13", "tls.compression", "tls.insecure_renegotiation"] {
+            assert!(!findings.iter().any(|(id, _)| *id == absent), "{absent}: {findings:?}");
+        }
     }
 }

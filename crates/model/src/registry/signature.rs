@@ -24,6 +24,21 @@ impl SignatureScheme {
     pub fn all() -> &'static [SignatureScheme] {
         SIGNATURE_SCHEMES
     }
+
+    /// The hash if it is too weak for handshake signatures (collisions feasible or near: MD5, SHA-1,
+    /// SHA-224); `None` otherwise. Only the TLS 1.2 hash/signature pairs (`0x01xx`–`0x03xx`) use them.
+    pub fn weak_hash(&self) -> Option<&'static str> {
+        let [hash, signature] = self.id.to_be_bytes();
+        if !(1..=3).contains(&signature) {
+            return None;
+        }
+        match hash {
+            1 => Some("MD5"),
+            2 => Some("SHA-1"),
+            3 => Some("SHA-224"),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for SignatureScheme {
@@ -143,5 +158,25 @@ mod tests {
             let [hash, signature] = s.id.to_be_bytes();
             assert!((1..=6).contains(&hash) && (1..=3).contains(&signature), "{s:?}");
         }
+    }
+
+    #[test]
+    fn weak_hashes_are_md5_sha1_and_sha224() {
+        let weak: Vec<_> =
+            SignatureScheme::all().iter().filter_map(|s| s.weak_hash().map(|h| (s.name, h))).collect();
+        assert_eq!(
+            weak,
+            [
+                ("rsa_pkcs1_md5", "MD5"),
+                ("dsa_md5", "MD5"),
+                ("ecdsa_md5", "MD5"),
+                ("rsa_pkcs1_sha1", "SHA-1"),
+                ("dsa_sha1", "SHA-1"),
+                ("ecdsa_sha1", "SHA-1"),
+                ("rsa_pkcs1_sha224", "SHA-224"),
+                ("dsa_sha224", "SHA-224"),
+                ("ecdsa_sha224", "SHA-224"),
+            ]
+        );
     }
 }

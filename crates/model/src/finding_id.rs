@@ -168,6 +168,33 @@ finding_ids! {
     /// signature schemes, renegotiation) stopped early (connection failure, timeout, unexpected answer), so
     /// the scan results of this endpoint may be incomplete; the absence of a weak setting is not proven.
     ScanIncomplete = "scan.incomplete",
+    /// `CRIT`: full mode: the server accepts `SSLv3` (POODLE).
+    ProtoSslv3 = "proto.sslv3",
+    /// `WARN`: full mode: the server accepts TLS 1.0 or 1.1 (deprecated by RFC 8996).
+    ProtoLegacyTls = "proto.legacy_tls",
+    /// `WARN`: full mode: the server does not accept TLS 1.3.
+    ProtoNoTls13 = "proto.no_tls13",
+    /// `CRIT`: full mode: the server accepts cipher suites without encryption (NULL) or server authentication
+    /// (anonymous), export-grade suites (FREAK, Logjam), RC4 or single DES.
+    CipherInsecure = "cipher.insecure",
+    /// `WARN`: full mode: the server accepts cipher suites with a 64-bit block cipher such as 3DES (SWEET32).
+    CipherBlock64 = "cipher.block64",
+    /// `WARN`: full mode: the server accepts cipher suites with a static key exchange (no forward secrecy).
+    CipherNoForwardSecrecy = "cipher.no_forward_secrecy",
+    /// `WARN`: full mode: the server accepts CBC cipher suites with `SSLv3` or TLS 1.0 (BEAST; mitigated in
+    /// current clients).
+    CipherBeast = "cipher.beast",
+    /// `CRIT` (`WARN` from 1025 to 2047 bit): full mode: the DH parameters of DHE cipher suites are shorter
+    /// than 2048 bit (Logjam).
+    KxWeakDh = "kx.weak_dh",
+    /// `CRIT`: full mode: the server compresses TLS records (CRIME).
+    TlsCompression = "tls.compression",
+    /// `CRIT`: full mode: the server does not support secure renegotiation (RFC 5746); whether it allows
+    /// renegotiation at all is not tested.
+    TlsInsecureRenegotiation = "tls.insecure_renegotiation",
+    /// `WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with
+    /// MD5, SHA-1 or SHA-224 based signature schemes.
+    SigWeakScheme = "sig.weak_scheme",
 }
 
 impl fmt::Display for FindingId {
@@ -254,12 +281,16 @@ mod tests {
             assert!(
                 [
                     "dns", "tcp", "starttls", "ip", "kx", "tls", "cert", "ocsp", "crl", "ct", "caa", "dane",
-                    "scan"
+                    "scan", "proto", "cipher", "sig"
                 ]
                 .contains(&prefix),
                 "{id}"
             );
-            assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{id}");
+            assert!(
+                !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "{id}"
+            );
         }
     }
 

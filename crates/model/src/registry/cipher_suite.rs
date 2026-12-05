@@ -396,7 +396,7 @@ impl Weakness {
         match self {
             Weakness::NullEncryption => "no encryption (NULL)",
             Weakness::Anonymous => "no server authentication (anonymous)",
-            Weakness::Export => "export-grade",
+            Weakness::Export => "export-grade (FREAK, Logjam)",
             Weakness::Rc4 => "RC4",
             Weakness::Des => "single DES",
             Weakness::Block64 => "64-bit block cipher (SWEET32)",
