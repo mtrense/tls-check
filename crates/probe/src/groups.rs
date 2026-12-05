@@ -12,12 +12,11 @@ use tls_check_model::registry::{CipherSuite, GroupKind, KeyExchange, NamedGroup,
 
 use crate::removal::{self, Offer};
 use crate::versions::{
-    Answer, exchange, exchange_with, judge, legacy_hello, legacy_suites, no_common_suite, tls13_hello,
-    tls13_suites,
+    Answer, SIGNATURE_SCHEMES, exchange, exchange_with, legacy_hello, legacy_suites, rejected, response_of,
+    tls13_hello, tls13_suites,
 };
 use crate::{
     Connect, MAX_SUITES_PER_HELLO, Preference, ProbeOptions, ServerFlight, ServerKeyExchange, ServerResponse,
-    VersionSupport,
 };
 
 /// Offered first (so a server choosing by the client's order picks a common one), the other candidates
@@ -116,30 +115,6 @@ fn describe(group: u16) -> String {
         .map_or_else(|| format!("{group:#06x}"), |g| format!("{} ({group:#06x})", g.name))
 }
 
-/// Why a hello failed, from an answer that did not carry the expected choice; `Ok(None)` = no common group
-/// (or suite).
-fn rejected(version: ProtocolVersion, answer: Answer) -> Result<Option<u16>, String> {
-    let support = judge(version, answer);
-    if no_common_suite(&support) {
-        return Ok(None);
-    }
-    match support {
-        VersionSupport::NotSupported(rejection) => Err(rejection.to_string()),
-        VersionSupport::Failed(reason) => Err(reason),
-        VersionSupport::Supported { .. } => Err("server answered without the key exchange".into()),
-    }
-}
-
-/// The `ServerResponse` part of a flight, for [`rejected`].
-fn response_of(answer: Answer<ServerFlight>) -> Answer {
-    match answer {
-        Answer::Response(flight) => Answer::Response(flight.response),
-        Answer::Closed => Answer::Closed,
-        Answer::Timeout => Answer::Timeout,
-        Answer::Malformed(error) => Answer::Malformed(error),
-    }
-}
-
 struct Probe<'a, C> {
     connector: &'a C,
     version: ProtocolVersion,
@@ -171,7 +146,7 @@ impl<C: Connect> Probe<'_, C> {
 
     /// TLS 1.3 without a key share: the group of the `HelloRetryRequest` (or `ServerHello`).
     async fn offer_tls13(&self, groups: &[u16]) -> Result<Option<u16>, String> {
-        let hello = tls13_hello(&tls13_suites(), groups, Vec::new(), self.sni());
+        let hello = tls13_hello(&tls13_suites(), groups, Vec::new(), &SIGNATURE_SCHEMES, self.sni());
         match exchange(self.connector, &hello, self.options.timeout).await? {
             Answer::Response(
                 ServerResponse::ServerHello(hello) | ServerResponse::HelloRetryRequest(hello),
@@ -185,7 +160,13 @@ impl<C: Connect> Probe<'_, C> {
 
     /// TLS ≤ 1.2 with ECDHE suites only: the curve of the `ServerKeyExchange`.
     async fn offer_ecdhe(&self, groups: &[u16]) -> Result<Option<u16>, String> {
-        let hello = legacy_hello(self.version, &suites_with(KeyExchange::Ecdhe), groups, self.sni());
+        let hello = legacy_hello(
+            self.version,
+            &suites_with(KeyExchange::Ecdhe),
+            groups,
+            &SIGNATURE_SCHEMES,
+            self.sni(),
+        );
         let answer = exchange_with(self.connector, &hello, self.options.timeout, ServerFlight::parse).await?;
         let Answer::Response(flight) = &answer else { return rejected(self.version, response_of(answer)) };
         let ServerResponse::ServerHello(hello) = &flight.response else {
@@ -206,11 +187,18 @@ impl<C: Connect> Probe<'_, C> {
     /// TLS ≤ 1.2 with DHE suites only: the size of the server's DH prime, `None` without a common suite.
     async fn dh_bits(&self) -> Result<Option<u32>, String> {
         let curves = candidates(self.version);
-        let hello = legacy_hello(self.version, &suites_with(KeyExchange::Dhe), &curves, self.sni());
+        let hello = legacy_hello(
+            self.version,
+            &suites_with(KeyExchange::Dhe),
+            &curves,
+            &SIGNATURE_SCHEMES,
+            self.sni(),
+        );
         let answer = exchange_with(self.connector, &hello, self.options.timeout, ServerFlight::parse).await?;
         if let Answer::Response(ServerFlight {
             response: ServerResponse::ServerHello(hello),
             key_exchange: Some(kx @ ServerKeyExchange::FiniteField { .. }),
+            ..
         }) = &answer
             && hello.selected_version() == self.version.id()
         {

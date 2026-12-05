@@ -1892,6 +1892,7 @@ dependencies = [
 name = "tls-check-probe"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "rustls",
  "tls-check-model",
  "tls-check-testkit",

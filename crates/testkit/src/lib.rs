@@ -69,6 +69,13 @@ pub fn self_signed(names: &[&str]) -> Identity {
     Identity { chain: vec![cert.der().clone()], key: pkcs8(&key), ocsp: None, root: None }
 }
 
+/// Self-signed leaf for `names` with a 2048-bit RSA key (signed with `sha256WithRSAEncryption`).
+pub fn self_signed_rsa(names: &[&str]) -> Identity {
+    let key = KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+    let cert = leaf_params(names).self_signed(&key).unwrap();
+    Identity { chain: vec![cert.der().clone()], key: pkcs8(&key), ocsp: None, root: None }
+}
+
 /// Leaf for `names` that expired on 2001-01-01, issued by an intermediate; the chain is
 /// `[leaf, intermediate]`.
 pub fn expired(names: &[&str]) -> Identity {

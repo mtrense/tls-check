@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use tls_check_model::registry::{CipherSuite, KeyExchange};
+use tls_check_model::registry::{Authentication, CipherSuite, KeyExchange};
 
 use crate::client_hello::KeyShareEntry;
 
@@ -80,6 +80,8 @@ pub enum ParseError {
     Malformed(&'static str),
     /// The `ServerKeyExchange` parameters are truncated or invalid.
     MalformedKeyExchange,
+    /// The encrypted TLS 1.3 handshake cannot be read (unusable key share or suite, decryption failed).
+    Tls13(&'static str),
 }
 
 impl fmt::Display for ParseError {
@@ -92,6 +94,7 @@ impl fmt::Display for ParseError {
             ParseError::RecordTooLong(len) => write!(f, "TLS record too long: {len} bytes"),
             ParseError::Malformed(field) => write!(f, "malformed ServerHello: {field}"),
             ParseError::MalformedKeyExchange => f.write_str("malformed ServerKeyExchange"),
+            ParseError::Tls13(reason) => write!(f, "encrypted TLS 1.3 handshake: {reason}"),
         }
     }
 }
@@ -125,6 +128,10 @@ pub struct ServerFlight {
     /// The ECDHE/DHE parameters of the `ServerKeyExchange`; `None` for an alert, a `HelloRetryRequest`,
     /// TLS 1.3 (encrypted after the `ServerHello`) and key exchanges without (parsed) parameters.
     pub key_exchange: Option<ServerKeyExchange>,
+    /// TLS 1.2: the signature algorithm the `ServerKeyExchange` is signed with (`signature_algorithms`
+    /// code point); `None` before TLS 1.2 (no algorithm field), for anonymous suites and whenever
+    /// `key_exchange` is not `NamedCurve`/`FiniteField`.
+    pub signature_scheme: Option<u16>,
 }
 
 /// Key exchange parameters of a TLS ≤ 1.2 `ServerKeyExchange` (RFC 8422 §5.4, RFC 5246 §7.4.3); the public
@@ -156,56 +163,82 @@ impl ServerFlight {
             let Some(hello) = first.take() else {
                 let hello = ServerHello::parse(record_version, body)?;
                 if hello.is_hello_retry_request() || hello.selected_version() > TLS12 {
-                    return Ok(Some(ServerFlight { response: hello.into_response(), key_exchange: None }));
+                    return Ok(Some(ServerFlight {
+                        response: hello.into_response(),
+                        key_exchange: None,
+                        signature_scheme: None,
+                    }));
                 }
                 first = Some(hello);
                 return Ok(None);
             };
-            let key_exchange = match kind {
-                HANDSHAKE_SERVER_KEY_EXCHANGE => ServerKeyExchange::parse(hello.cipher_suite, body)?,
-                HANDSHAKE_SERVER_HELLO_DONE => None,
+            let (key_exchange, signature_scheme) = match kind {
+                HANDSHAKE_SERVER_KEY_EXCHANGE => {
+                    ServerKeyExchange::parse(hello.selected_version(), hello.cipher_suite, body)?
+                }
+                HANDSHAKE_SERVER_HELLO_DONE => (None, None),
                 _ => {
                     first = Some(hello);
                     return Ok(None);
                 }
             };
-            Ok(Some(ServerFlight { response: ServerResponse::ServerHello(hello), key_exchange }))
+            Ok(Some(ServerFlight {
+                response: ServerResponse::ServerHello(hello),
+                key_exchange,
+                signature_scheme,
+            }))
         })?;
         Ok(walked.map(|walked| match walked {
-            Walked::Alert(alert) => {
-                ServerFlight { response: ServerResponse::Alert(alert), key_exchange: None }
-            }
+            Walked::Alert(alert) => ServerFlight {
+                response: ServerResponse::Alert(alert),
+                key_exchange: None,
+                signature_scheme: None,
+            },
             Walked::Done(flight) => flight,
         }))
     }
 }
 
 impl ServerKeyExchange {
-    /// `None` when the suite's key exchange is not ECDHE/DHE (or the suite is unknown).
-    fn parse(cipher_suite: u16, body: &[u8]) -> Result<Option<ServerKeyExchange>, ParseError> {
+    /// The parameters and (TLS 1.2) signature algorithm; `None` parameters when the suite's key exchange
+    /// is not ECDHE/DHE (or the suite is unknown).
+    fn parse(
+        version: u16,
+        cipher_suite: u16,
+        body: &[u8],
+    ) -> Result<(Option<ServerKeyExchange>, Option<u16>), ParseError> {
         let malformed = |_| ParseError::MalformedKeyExchange;
         let mut reader = Reader(body);
-        match CipherSuite::from_id(cipher_suite).map(|suite| suite.kx) {
-            Some(KeyExchange::Ecdhe) => match reader.u8("curve_type").map_err(malformed)? {
+        let Some(suite) = CipherSuite::from_id(cipher_suite) else { return Ok((None, None)) };
+        let params = match suite.kx {
+            KeyExchange::Ecdhe => match reader.u8("curve_type").map_err(malformed)? {
                 CURVE_TYPE_NAMED => {
-                    Ok(Some(ServerKeyExchange::NamedCurve(reader.u16("named_curve").map_err(malformed)?)))
+                    let curve = reader.u16("named_curve").map_err(malformed)?;
+                    reader.u8_prefixed("point").map_err(malformed)?;
+                    ServerKeyExchange::NamedCurve(curve)
                 }
-                curve_type @ (1 | 2) => Ok(Some(ServerKeyExchange::ExplicitCurve(curve_type))),
-                _ => Err(ParseError::MalformedKeyExchange),
+                curve_type @ (1 | 2) => {
+                    return Ok((Some(ServerKeyExchange::ExplicitCurve(curve_type)), None));
+                }
+                _ => return Err(ParseError::MalformedKeyExchange),
             },
-            Some(KeyExchange::Dhe) => {
+            KeyExchange::Dhe => {
                 let prime = reader.u16_prefixed("dh_p").map_err(malformed)?;
                 let generator = reader.u16_prefixed("dh_g").map_err(malformed)?;
                 if prime.is_empty() || generator.is_empty() {
                     return Err(ParseError::MalformedKeyExchange);
                 }
-                Ok(Some(ServerKeyExchange::FiniteField {
-                    prime: prime.to_vec(),
-                    generator: generator.to_vec(),
-                }))
+                reader.u16_prefixed("dh_Ys").map_err(malformed)?;
+                ServerKeyExchange::FiniteField { prime: prime.to_vec(), generator: generator.to_vec() }
             }
-            _ => Ok(None),
+            _ => return Ok((None, None)),
+        };
+        if version < TLS12 || suite.auth == Authentication::Anonymous {
+            return Ok((Some(params), None));
         }
+        let scheme = reader.u16("signature algorithm").map_err(malformed)?;
+        reader.u16_prefixed("signature").map_err(malformed)?;
+        Ok((Some(params), Some(scheme)))
     }
 
     /// Size of the DH prime in bits (leading zero bits not counted); `None` for ECDHE.
@@ -319,7 +352,7 @@ impl<'a> Reader<'a> {
 }
 
 impl ServerHello {
-    fn parse(record_version: u16, body: &[u8]) -> Result<ServerHello, ParseError> {
+    pub(crate) fn parse(record_version: u16, body: &[u8]) -> Result<ServerHello, ParseError> {
         let mut reader = Reader(body);
         let version = reader.u16("version")?;
         let random: [u8; 32] =
@@ -381,7 +414,7 @@ impl ServerHello {
         Ok(())
     }
 
-    fn into_response(self) -> ServerResponse {
+    pub(crate) fn into_response(self) -> ServerResponse {
         if self.is_hello_retry_request() {
             ServerResponse::HelloRetryRequest(self)
         } else {
@@ -753,6 +786,7 @@ mod tests {
         let parsed = flight(&bytes);
         assert_eq!(hello(parsed.response).cipher_suite, 0xc02f);
         assert_eq!(parsed.key_exchange, Some(ServerKeyExchange::NamedCurve(0x0017)));
+        assert_eq!(parsed.signature_scheme, Some(0x0403));
         for len in 0..bytes.len() {
             assert_eq!(ServerFlight::parse(&bytes[..len]), Ok(None), "prefix of {len} bytes");
         }
@@ -769,6 +803,7 @@ mod tests {
         let kx = parsed.key_exchange.unwrap();
         assert_eq!(kx, ServerKeyExchange::FiniteField { prime: prime.clone(), generator: vec![2] });
         assert_eq!(kx.prime_bits(), Some(1023));
+        assert_eq!(parsed.signature_scheme, None, "no signature algorithm before TLS 1.2");
         assert_eq!(ServerKeyExchange::NamedCurve(0x0017).prime_bits(), None);
         let padded = ServerKeyExchange::FiniteField {
             prime: [&[0, 0, 1][..], &[0; 255]].concat(),
@@ -778,11 +813,27 @@ mod tests {
     }
 
     #[test]
+    fn flight_reads_the_tls12_signature_algorithm() {
+        let prime = [0xff; 64];
+        let mut messages = message(2, &hello_body(0x0303, [1; 32], 0x009e, None));
+        messages.extend(message(12, &dhe_params(&prime)));
+        let parsed = flight(&record(22, 0x0303, &messages));
+        assert_eq!(parsed.signature_scheme, Some(0x0401));
+        // ECDH_anon: no signature at all
+        let mut messages = message(2, &hello_body(0x0303, [1; 32], 0xc018, None));
+        messages.extend(message(12, &[3, 0, 0x17, 1, 4]));
+        let parsed = flight(&record(22, 0x0303, &messages));
+        assert_eq!(parsed.key_exchange, Some(ServerKeyExchange::NamedCurve(0x0017)));
+        assert_eq!(parsed.signature_scheme, None);
+    }
+
+    #[test]
     fn flight_explicit_curve() {
         let mut messages = message(2, &hello_body(0x0303, [1; 32], 0xc013, None));
         messages.extend(message(12, &[1, 0, 0]));
         let parsed = flight(&record(22, 0x0303, &messages));
         assert_eq!(parsed.key_exchange, Some(ServerKeyExchange::ExplicitCurve(1)));
+        assert_eq!(parsed.signature_scheme, None, "explicit curve parameters are not parsed");
     }
 
     #[test]
@@ -828,6 +879,15 @@ mod tests {
         assert_eq!(error(&with(0x0033, &[0, 0])), ParseError::MalformedKeyExchange, "empty prime");
         assert_eq!(error(&with(0x0033, &[0, 9, 1])), ParseError::MalformedKeyExchange);
         assert_eq!(error(&with(0x0033, &[0, 1, 0xff])), ParseError::MalformedKeyExchange, "no generator");
+        let no_signature = [3, 0, 0x17, 1, 4];
+        assert_eq!(error(&with(0xc02f, &no_signature)), ParseError::MalformedKeyExchange);
+        let short_signature = [&no_signature[..], &[4, 1, 0, 2, 0xaa]].concat();
+        assert_eq!(error(&with(0xc02f, &short_signature)), ParseError::MalformedKeyExchange);
+        assert_eq!(
+            error(&with(0xc02f, &[3, 0, 0x17, 2, 4])),
+            ParseError::MalformedKeyExchange,
+            "short point"
+        );
         // an alert after the ServerHello
         let bytes = [hello_record(0xc02f), record(21, 0x0303, &[2, 80])].concat();
         assert_eq!(error(&bytes), ParseError::Malformed("handshake record"));
@@ -846,6 +906,8 @@ mod tests {
             panic!("named curve expected, got {:?}", parsed.key_exchange)
         };
         assert!([0x0017, 0x0018].contains(&group));
+        // the self-signed test certificate has an ECDSA P-256 key
+        assert_eq!(parsed.signature_scheme, Some(0x0403));
     }
 
     #[test]
@@ -857,6 +919,10 @@ mod tests {
         );
         assert_eq!(ParseError::RecordTooLong(20_000).to_string(), "TLS record too long: 20000 bytes");
         assert_eq!(ParseError::Malformed("key_share").to_string(), "malformed ServerHello: key_share");
+        assert_eq!(
+            ParseError::Tls13("record decryption failed").to_string(),
+            "encrypted TLS 1.3 handshake: record decryption failed"
+        );
     }
 
     // Cross-checks against rustls' server side, answering ClientHellos built by `ClientHello`.

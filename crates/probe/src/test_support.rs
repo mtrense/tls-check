@@ -187,3 +187,14 @@ pub(crate) fn sent_groups(hello: &[u8]) -> Vec<u16> {
     sent_extension(hello, 10)
         .map_or_else(Vec::new, |data| data[2..].chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
 }
+
+/// `ServerKeyExchange` body for ECDHE on `group`, signed (dummy signature) with `scheme` (TLS 1.2).
+pub(crate) fn signed_ecdhe_params(group: u16, scheme: u16) -> Vec<u8> {
+    [&[3][..], &group.to_be_bytes(), &[1, 4], &scheme.to_be_bytes(), &[0, 1, 0xaa]].concat()
+}
+
+/// The `signature_algorithms` of a `ClientHello` record (empty without the extension).
+pub(crate) fn sent_signature_schemes(hello: &[u8]) -> Vec<u16> {
+    sent_extension(hello, 13)
+        .map_or_else(Vec::new, |data| data[2..].chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
+}

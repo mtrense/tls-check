@@ -4,15 +4,19 @@
 //! records, see [`ClientHello::encode`], and the parser of the server's answer, [`ServerResponse::parse`]
 //! (`ServerHello`, `HelloRetryRequest` or alert), and protocol version enumeration over connections opened
 //! by a [`Connect`] implementation, see [`enumerate`], and cipher suite enumeration with server preference
-//! detection per version, see [`enumerate_suites`].
+//! detection per version, see [`enumerate_suites`], supported groups, see [`enumerate_groups`], and
+//! signature schemes (TLS 1.2 and 1.3; for TLS 1.3 the probe decrypts the server's handshake to read the
+//! `CertificateVerify`), see [`enumerate_signature_schemes`].
 
 mod client_hello;
 mod groups;
 mod removal;
 mod server_hello;
+mod signatures;
 mod suites;
 #[cfg(test)]
 mod test_support;
+mod tls13;
 mod versions;
 
 pub use client_hello::{ClientHello, EncodeError, Extension, KeyShareEntry, MAX_FRAGMENT_LEN};
@@ -21,6 +25,7 @@ pub use server_hello::{
     Alert, HELLO_RETRY_REQUEST_RANDOM, ParseError, RawExtension, ServerFlight, ServerHello,
     ServerKeyExchange, ServerResponse,
 };
+pub use signatures::{SignatureEnumeration, enumerate_signature_schemes};
 pub use suites::{Preference, SuiteEnumeration, enumerate_suites};
 pub use versions::{
     Connect, MAX_SUITES_PER_HELLO, PROBED_VERSIONS, ProbeOptions, Rejection, VersionSupport, enumerate,

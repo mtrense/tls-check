@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::finding_id::FindingId;
-use crate::registry::{CipherSuite, NamedGroup, ProtocolVersion};
+use crate::registry::{CipherSuite, NamedGroup, ProtocolVersion, SignatureScheme};
 use crate::target::Target;
 
 /// Version of the JSON format, the `schema_version` field of [`Report`] and [`ErrorReport`].
@@ -117,6 +117,11 @@ impl CodePoint {
     /// A key exchange group, named by [`NamedGroup`](crate::registry::NamedGroup).
     pub fn group(id: u16) -> Self {
         Self::named(id, NamedGroup::from_id(id).map(|g| g.name))
+    }
+
+    /// A signature scheme, named by [`SignatureScheme`](crate::registry::SignatureScheme).
+    pub fn signature_scheme(id: u16) -> Self {
+        Self::named(id, SignatureScheme::from_id(id).map(|s| s.name))
     }
 
     fn named(id: u16, name: Option<&str>) -> Self {
@@ -939,6 +944,8 @@ mod tests {
         );
         assert_eq!(CodePoint::group(0x11ec), CodePoint::new(0x11ec, "X25519MLKEM768"));
         assert_eq!(CodePoint::group(0x001d), CodePoint::new(0x001d, "x25519"));
+        assert_eq!(CodePoint::signature_scheme(0x0804), CodePoint::new(0x0804, "rsa_pss_rsae_sha256"));
+        assert_eq!(CodePoint::signature_scheme(0x0202), CodePoint::new(0x0202, "dsa_sha1"));
     }
 
     #[test]
@@ -950,6 +957,7 @@ mod tests {
         );
         assert_eq!(CodePoint::cipher_suite(0xabcd), CodePoint::new(0xabcd, "0xabcd"));
         assert_eq!(CodePoint::group(0x0001 - 1), CodePoint::new(0, "0x0000"));
+        assert_eq!(CodePoint::signature_scheme(0x0840), CodePoint::new(0x0840, "0x0840"));
     }
 
     fn certificate() -> Certificate {

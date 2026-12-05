@@ -9,8 +9,8 @@ use tls_check_model::registry::{CipherSuite, ProtocolVersion};
 
 use crate::removal::{self, Offer};
 use crate::versions::{
-    TLS13_GROUPS, elliptic_curves, exchange, judge, legacy_hello, legacy_suites, no_common_suite,
-    tls13_hello, tls13_suites, x25519_share,
+    SIGNATURE_SCHEMES, TLS13_GROUPS, elliptic_curves, exchange, judge, legacy_hello, legacy_suites,
+    no_common_suite, tls13_hello, tls13_suites, x25519_share,
 };
 use crate::{Connect, MAX_SUITES_PER_HELLO, ProbeOptions, VersionSupport};
 
@@ -100,8 +100,10 @@ impl<C: Connect> Offer for Probe<'_, C> {
     async fn offer(&self, suites: &[u16]) -> Result<Option<u16>, String> {
         let sni = self.options.sni.as_deref();
         let hello = match self.version {
-            ProtocolVersion::Tls13 => tls13_hello(suites, &TLS13_GROUPS, x25519_share(), sni),
-            version => legacy_hello(version, suites, &elliptic_curves(), sni),
+            ProtocolVersion::Tls13 => {
+                tls13_hello(suites, &TLS13_GROUPS, x25519_share(), &SIGNATURE_SCHEMES, sni)
+            }
+            version => legacy_hello(version, suites, &elliptic_curves(), &SIGNATURE_SCHEMES, sni),
         };
         let support = judge(self.version, exchange(self.connector, &hello, self.options.timeout).await?);
         if no_common_suite(&support) {

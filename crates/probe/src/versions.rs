@@ -13,7 +13,7 @@ use std::time::Duration;
 use tls_check_model::registry::{CipherSuite, GroupKind, NamedGroup, ProtocolVersion};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{Alert, ClientHello, Extension, KeyShareEntry, ParseError, ServerResponse};
+use crate::{Alert, ClientHello, Extension, KeyShareEntry, ParseError, ServerFlight, ServerResponse};
 
 /// Versions [`enumerate`] probes, oldest first (`SSLv2` needs a different hello format and is not probed).
 pub const PROBED_VERSIONS: [ProtocolVersion; 5] = [
@@ -200,7 +200,7 @@ pub(crate) async fn exchange_with<C: Connect, R>(
     connector: &C,
     hello: &ClientHello,
     timeout: Duration,
-    parse: fn(&[u8]) -> Result<Option<R>, ParseError>,
+    parse: impl Fn(&[u8]) -> Result<Option<R>, ParseError>,
 ) -> Result<Answer<R>, String> {
     let bytes = hello.encode().map_err(|e| e.to_string())?;
     let mut stream = connector.connect().await.map_err(|e| e.to_string())?;
@@ -245,16 +245,42 @@ pub(crate) fn judge(version: ProtocolVersion, answer: Answer) -> VersionSupport 
     }
 }
 
+/// Why a hello failed, from an answer that did not carry the expected choice; `Ok(None)` = no common group
+/// (or suite).
+pub(crate) fn rejected(version: ProtocolVersion, answer: Answer) -> Result<Option<u16>, String> {
+    let support = judge(version, answer);
+    if no_common_suite(&support) {
+        return Ok(None);
+    }
+    match support {
+        VersionSupport::NotSupported(rejection) => Err(rejection.to_string()),
+        VersionSupport::Failed(reason) => Err(reason),
+        VersionSupport::Supported { .. } => Err("server answered without the key exchange".into()),
+    }
+}
+
+/// The `ServerResponse` part of a [`ServerFlight`] answer, for [`rejected`].
+pub(crate) fn response_of(answer: Answer<ServerFlight>) -> Answer {
+    match answer {
+        Answer::Response(flight) => Answer::Response(flight.response),
+        Answer::Closed => Answer::Closed,
+        Answer::Timeout => Answer::Timeout,
+        Answer::Malformed(error) => Answer::Malformed(error),
+    }
+}
+
 /// The hellos probing `version`, in the order they are tried.
 pub(crate) fn hellos(version: ProtocolVersion, sni: Option<&str>) -> Vec<ClientHello> {
     match version {
         ProtocolVersion::Ssl2 => Vec::new(),
-        ProtocolVersion::Tls13 => vec![tls13_hello(&tls13_suites(), &TLS13_GROUPS, x25519_share(), sni)],
+        ProtocolVersion::Tls13 => {
+            vec![tls13_hello(&tls13_suites(), &TLS13_GROUPS, x25519_share(), &SIGNATURE_SCHEMES, sni)]
+        }
         _ => {
             let curves = elliptic_curves();
             legacy_suites()
                 .chunks(MAX_SUITES_PER_HELLO)
-                .map(|suites| legacy_hello(version, suites, &curves, sni))
+                .map(|suites| legacy_hello(version, suites, &curves, &SIGNATURE_SCHEMES, sni))
                 .collect()
         }
     }
@@ -271,7 +297,7 @@ pub(crate) fn legacy_suites() -> Vec<u16> {
 }
 
 /// Signature schemes offered with TLS 1.2 and 1.3: ECDSA, RSA-PSS, Ed25519/Ed448, RSA `PKCS#1`, legacy SHA-1.
-const SIGNATURE_SCHEMES: [u16; 15] = [
+pub(crate) const SIGNATURE_SCHEMES: [u16; 15] = [
     0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0807, 0x0808, 0x0809, 0x080a, 0x080b, 0x0401, 0x0501,
     0x0601, 0x0201,
 ];
@@ -297,18 +323,19 @@ pub(crate) fn x25519_share() -> Vec<KeyShareEntry> {
     vec![KeyShareEntry { group: 0x001d, key_exchange: X25519_KEY.to_vec() }]
 }
 
-/// A TLS 1.3-only hello offering `suites` and `groups` with `key_shares` (may be empty: the server then
-/// answers with a `HelloRetryRequest` naming the group it chose).
+/// A TLS 1.3-only hello offering `suites`, `groups` with `key_shares` (may be empty: the server then
+/// answers with a `HelloRetryRequest` naming the group it chose) and `signature_schemes`.
 pub(crate) fn tls13_hello(
     suites: &[u16],
     groups: &[u16],
     key_shares: Vec<KeyShareEntry>,
+    signature_schemes: &[u16],
     sni: Option<&str>,
 ) -> ClientHello {
     let mut extensions = server_name(sni);
     extensions.extend([
         Extension::SupportedGroups(groups.to_vec()),
-        Extension::SignatureAlgorithms(SIGNATURE_SCHEMES.to_vec()),
+        Extension::SignatureAlgorithms(signature_schemes.to_vec()),
         Extension::SupportedVersions(vec![ProtocolVersion::Tls13.id()]),
         Extension::KeyShare(key_shares),
     ]);
@@ -324,12 +351,13 @@ pub(crate) fn tls13_hello(
     })
 }
 
-/// A hello for `version` < TLS 1.3 offering `suites` and the elliptic curves `groups` (`SSLv3`: no
-/// extensions, so no groups either).
+/// A hello for `version` < TLS 1.3 offering `suites`, the elliptic curves `groups` and
+/// `signature_schemes` (`SSLv3`: no extensions, so neither groups nor signature schemes).
 pub(crate) fn legacy_hello(
     version: ProtocolVersion,
     suites: &[u16],
     groups: &[u16],
+    signature_schemes: &[u16],
     sni: Option<&str>,
 ) -> ClientHello {
     let extensions = if version == ProtocolVersion::Ssl3 {
@@ -339,7 +367,7 @@ pub(crate) fn legacy_hello(
         extensions.extend([
             Extension::SupportedGroups(groups.to_vec()),
             Extension::EcPointFormats(vec![0]),
-            Extension::SignatureAlgorithms(SIGNATURE_SCHEMES.to_vec()),
+            Extension::SignatureAlgorithms(signature_schemes.to_vec()),
             Extension::RenegotiationInfo(Vec::new()),
         ]);
         extensions
