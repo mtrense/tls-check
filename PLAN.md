@@ -423,7 +423,18 @@ Notes / deviations:
 
 Demo: download a release binary on a clean Linux box and run `tls-check --full example.com`.
 
-## M10 – Later: active vulnerability probes
+## M10 – CLI usability: progress and check listing
+
+- [ ] `engine`: progress events: an optional progress sink in `engine::Options` (e.g. `Arc<dyn Fn(Progress) + Send + Sync>` or a channel) receiving phase changes per endpoint (DNS, connect, handshake, online lookups: OCSP/CRL/AIA/CT/CAA/DANE, full-scan enumerations: versions/suites/groups/signature schemes/renegotiation, HSTS) and connection counts (opened/finished through `limit::Limited`, so `--max-connections` waits show up); no output in `engine`, tests with a collecting sink
+- [ ] `cli`: `--progress` / `--no-progress` (conflicting): live progress on stderr (spinner/bar with the current phase and completed probe connections, per endpoint with `--all-ips`), cleared before the report is written; default on when stderr is a terminal, off when it is not (pipe/redirect) — also with `--json`, since the report goes to stdout; `--progress` forces it even without a terminal (plain line updates then, no cursor control); honors `--no-color`/`NO_COLOR` for its own styling; choose a crate (e.g. `indicatif`, check `cargo deny`/size) or a small hand-written renderer; tests via injected terminal detection like `run_with`'s `terminal_color`
+- [ ] `model`: check catalog: one static entry per finding id (`id`, title, possible severities, short description, modes in which it can trigger: `quick`/`full`, `online` required or not, and conditions such as HTTP target, STARTTLS, `--all-ips`/multiple IPs, `--client-cert`); ids are string literals spread over `cert` and `engine` today — add a test that every id emitted anywhere is in the catalog (e.g. grep-based test over the sources, or constants the emitters must use) and that the catalog has no unused ids; grade caps (`engine::grade`) could be attached per entry
+- [ ] `cli`: `--list-checks` (no target required, exits 0): prints the catalog grouped by area (`cert`, `proto`, `cipher`, `kx`, `ocsp`, …) with id, severities, title and modes (e.g. columns `quick full online` with marks, conditions as a note), `--json` gives the catalog as JSON (schema via `just schema`); combinable with `--full`/`--offline` to filter to the checks that run in that mode; README: document the flag and keep its findings table consistent with the catalog (test or generated)
+
+Notes / deviations:
+
+Demo: `tls-check --full example.com` on a terminal shows a live progress line that disappears before the report, `tls-check --full example.com | cat` shows none; `tls-check --list-checks --offline` lists only the checks that run without third-party lookups, with their modes.
+
+## M11 – Later: active vulnerability probes
 
 - [ ] `probe`: SSLv2 detection (SSLv2-format ClientHello) → DROWN risk (`probe::PROBED_VERSIONS` excludes `SSLv2`, `probe_version(Ssl2)` returns `Failed`; add it there once the SSLv2 hello exists) (no container for it yet: Alpine's OpenSSL lacks SSLv2/SSLv3, see Open/later)
 - [ ] `probe`: TLS_FALLBACK_SCSV support (needs the supported versions from `probe::enumerate`: offer a lower one with `0x5600` and expect `inappropriate_fallback` (86))
@@ -495,7 +506,7 @@ Demo: findings against known-vulnerable containerized servers.
 - [ ] `cli`: no live test shows TLS-extension SCTs end to end (no public host sending them was found, see the M7 notes); add one if such a host turns up
 - [ ] tooling: `just coverage` fails with tarpaulin's `missing section: CoverageFunctions` (seen 2026-12-05 after the TLS-extension SCT task, tests themselves pass) — probably tarpaulin vs. the current toolchain's LLVM coverage format; update tarpaulin or pin the toolchain, then re-check the 90 % threshold
 - [ ] `tests/containers`: a legacy server with SSLv3, TLS compression (CRIME), 3DES/RC4 (and possibly SSLv2) for the container tests — Alpine's OpenSSL 3.5 is built without them (`openssl list -disabled`: `SSL3`, `COMP`); options: OpenSSL built from source with `enable-ssl3 enable-ssl3-method enable-weak-ssl-ciphers zlib` (and `enable-ssl2` only up to 1.0.2), or an old distro image (e.g. a 1.0.2-based one)
-- [ ] `engine`/`cli`: a full scan opens tens to hundreds of connections (`tls-v1-2.badssl.com:1012`: 9 s with 5 at a time) and prints nothing meanwhile; consider a progress indication on stderr (TTY only, not with `--json`)
+- [x] `engine`/`cli`: a full scan opens tens to hundreds of connections (`tls-v1-2.badssl.com:1012`: 9 s with 5 at a time) and prints nothing meanwhile; consider a progress indication on stderr (TTY only, not with `--json`) (moved to M10)
 - [ ] `engine`/`cert`: in full mode an endpoint whose rustls handshake fails (legacy-only server) has no certificate checks; the chain could come from the raw prober (TLS ≤ 1.2 `Certificate` message in plaintext, see `probe::sct`'s leaf; TLS 1.3 via `probe::tls13`) and run through the same `cert` checks (user decision: deferred)
 - [ ] `probe`/`engine`: servers that ignore `signature_algorithms` (badssl's TLS 1.2 hosts sign with `rsa_pkcs1_sha1` whatever is offered) end the signature scheme enumeration `incomplete` and raise `scan.incomplete`; that behavior is itself a fact worth reporting (the server signs with SHA-1 even if the client forbids it) — consider recording the scheme and finishing the enumeration instead of stopping (since the risk-findings task: `sig.weak_scheme` would then report it; currently such a server yields only `scan.incomplete`)
 - [ ] `engine`: full mode enumerates groups and renegotiation only for the highest supported of TLS 1.0–1.2 (a server whose TLS 1.0 curves differ from TLS 1.2 would not show); revisit if seen in the wild
