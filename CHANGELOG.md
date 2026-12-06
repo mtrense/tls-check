@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-06
+
+### Added
+- Initial release of `tls-check`, a TLS configuration checker CLI with sectioned, colored human output and `--json` output (versioned format with generated JSON Schemas)
+- Quick-run checks: DNS resolution (A/AAAA), TCP connect, TLS handshake capture, and a `kx.no_pq` warning when no post-quantum group is negotiated
+- Certificate checks: chain parsing (unparseable certificates kept as placeholders instead of failing the check), hostname match, expiry (`--warn-days`/`--crit-days`), key and signature strength, chain structure rules, and trust validation against the system store, Mozilla roots or `--ca-file`
+- `tls.bad_signature` critical finding when the handshake signature fails
+- Full mode (`--full`) with raw TLS probing per endpoint:
+  - Protocol version enumeration (SSLv3 to TLS 1.3)
+  - Cipher suites with server preference detection
+  - Supported groups with DH prime size
+  - Signature schemes
+  - Secure renegotiation and TLS compression detection
+  - SCTs from the TLS extension
+  - Config-derived risk findings
+  - HSTS check for HTTP targets
+  - Comparison of scans across all addresses
+- Overall grade for full-mode reports, with the capping findings listed in the human output
+- Online checks: OCSP revocation (stapled or responder query) with CRL fallback, missing intermediates completed via AIA, SCT count checked against the CT log list, CAA records checked against the issuer via CCADB, and DANE/TLSA records matched against the chain with DNSSEC validation
+- STARTTLS support for SMTP, IMAP, POP3, FTP, XMPP, LDAP and PostgreSQL, auto-selected by well-known port (`--starttls`/`--no-starttls`), with a `starttls.not_offered` critical finding
+- Connection options: `--sni`/`--no-sni`, `--ip`, `-4`/`-6`, `--all-ips`, `--alpn` (default `h2,http/1.1` on HTTPS ports), `--client-cert`/`--client-key` for mTLS, `--timeout` per DNS query, and `--max-connections`
+- `--offline` mode that blocks third-party network access
+- Happy Eyeballs (RFC 8305) connection racing
+- Internationalized hostnames converted to punycode
+- Static release archives for Linux musl (x86_64, arm64) and macOS (arm64, x86_64), plus a GitHub release workflow that publishes a draft release with SHA256SUMS on a version tag
