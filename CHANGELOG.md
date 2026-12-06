@@ -2,12 +2,21 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- License texts (`LICENSE-MIT`, `LICENSE-APACHE`, dual `MIT OR Apache-2.0`) in the repository and in every release archive
+- Third-party license notices (`THIRD-PARTY-LICENSES.txt`, generated with `cargo-about`: every crate in the release binary, incl. the Mozilla root list's CDLA-Permissive-2.0) in the repository and in every release archive
+
+### Changed
+- `--version` shows the commit hash: `tls-check <version> (<12-hex commit>)`
+- Release binaries built with `opt-level = "s"`: about 30 % smaller (4.4–5.1 MB)
+- README reviewed against the actual behavior (options, STARTTLS ports, findings, JSON error kinds, development recipes)
+
 ## [0.1.0] - 2026-12-06
 
 ### Added
 - Initial release of `tls-check`, a TLS configuration checker CLI with sectioned, colored human output and `--json` output (versioned format with generated JSON Schemas)
-- License texts (`LICENSE-MIT`, `LICENSE-APACHE`, dual `MIT OR Apache-2.0`) in the repository and in every release archive
-- Third-party license notices (`THIRD-PARTY-LICENSES.txt`, generated with `cargo-about`: every crate in the release binary, incl. the Mozilla root list's CDLA-Permissive-2.0) in the repository and in every release archive
 - Quick-run checks: DNS resolution (A/AAAA), TCP connect, TLS handshake capture, and a `kx.no_pq` warning when no post-quantum group is negotiated
 - Certificate checks: chain parsing (unparseable certificates kept as placeholders instead of failing the check), hostname match, expiry (`--warn-days`/`--crit-days`), key and signature strength, chain structure rules, and trust validation against the system store, Mozilla roots or `--ca-file`
 - `tls.bad_signature` critical finding when the handshake signature fails
