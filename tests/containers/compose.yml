@@ -74,7 +74,7 @@ services:
 
   vsftpd-without-tls:
     build: vsftpd
-    command: ["vsftpd", "/etc/vsftpd/vsftpd.conf", "-ossl_enable=NO"]
+    command: ["tcpsvd", "-E", "0.0.0.0", "21", "vsftpd", "/etc/vsftpd/vsftpd.conf", "-ossl_enable=NO"]
     ports:
       - "127.0.0.1:12022:21"
     healthcheck:
