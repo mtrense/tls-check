@@ -86,7 +86,7 @@ dist target:
 dist-all:
     for t in {{dist-targets}}; do just dist $t && just dist-check $t || exit 1; done
 
-# Smoke-test a `dist` archive: static linking (Linux) / system libraries only (macOS), `--version` and a live check of example.com (Linux binaries run in a busybox container, needs docker)
+# Smoke-test a `dist` archive: static linking (Linux) / system libraries only (macOS), `--version` (with the commit hash) and a live check of example.com (Linux binaries run in a busybox container, needs docker)
 dist-check target:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -112,7 +112,11 @@ dist-check target:
             ;;
         *) echo "unsupported target {{target}}" >&2; exit 1 ;;
     esac
-    run --version | grep -qx "tls-check $version" || { echo "--version mismatch" >&2; exit 1; }
+    # the commit hash is expected whenever the build could see it (TLS_CHECK_COMMIT or a git checkout)
+    commit=${TLS_CHECK_COMMIT:-$(git rev-parse HEAD 2>/dev/null || true)}
+    expected="tls-check $version${commit:+ (${commit:0:12})}"
+    actual=$(run --version)
+    [ "$actual" = "$expected" ] || { echo "--version mismatch: got '$actual', expected '$expected'" >&2; exit 1; }
     # exit 0-2 = check performed (worst finding OK/INFO … CRIT), 3/4 = failed
     status=0; run example.com > "$dir/out" || status=$?
     if [ "$status" -gt 2 ]; then cat "$dir/out" >&2; echo "live check failed (exit $status)" >&2; exit 1; fi

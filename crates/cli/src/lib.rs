@@ -11,6 +11,8 @@ use tls_check_engine::{CheckError, ExpiryThresholds, Options, Sni};
 use tls_check_model::{Report, Target};
 
 pub mod args;
+#[cfg(test)] // the code runs in build.rs; included here for its tests
+mod build_info;
 mod duration;
 pub mod exit;
 mod render;
@@ -133,7 +135,22 @@ mod tests {
     fn version_goes_to_stdout_with_exit_0() {
         let (exit, out, _) = run_capture(&["--version"]);
         assert_eq!(exit, Exit::Ok);
-        assert_eq!(out.trim(), format!("tls-check {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(out.trim(), format!("tls-check {}", env!("TLS_CHECK_VERSION")));
+        assert!(out.starts_with(&format!("tls-check {}", env!("CARGO_PKG_VERSION"))), "{out}");
+    }
+
+    #[test]
+    fn version_contains_the_commit_when_built_from_git() {
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", &format!("--short={}", build_info::COMMIT_LEN), "HEAD"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output();
+        let Some(head) = head.ok().filter(|o| o.status.success()) else {
+            return; // no git checkout (e.g. source tarball): plain version, covered above
+        };
+        let head = String::from_utf8(head.stdout).unwrap();
+        let (_, out, _) = run_capture(&["--version"]);
+        assert_eq!(out.trim(), format!("tls-check {} ({})", env!("CARGO_PKG_VERSION"), head.trim()));
     }
 
     #[test]

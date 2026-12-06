@@ -207,6 +207,8 @@ Pre-built static binaries for macOS (arm64, x86_64) and Linux (x86_64, arm64, mu
 cargo install --path crates/cli
 ```
 
+`tls-check --version` shows the package version and the commit it was built from (`tls-check 0.1.0 (c2d92130190b)`); builds outside a git checkout (e.g. from a source tarball) show the package version only, unless the commit is passed in via the `TLS_CHECK_COMMIT` environment variable at build time.
+
 ## Development
 
 All tasks run through [`just`](https://github.com/casey/just); CI uses the same recipes. Requires `cargo-deny` and `cargo-tarpaulin`.
@@ -223,7 +225,7 @@ All tasks run through [`just`](https://github.com/casey/just); CI uses the same 
 | `just coverage` | Coverage via tarpaulin, fails below 90 % |
 | `just check` | Format check, lint, deny, test and coverage — run before pushing |
 | `just dist <target>` | Release archive for one target in `target/dist/` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`); the static Linux binaries are cross-compiled with [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and need `zig` |
-| `just dist-check <target>` | Smoke-test a `dist` archive (static linking, `--version`, a live check of `example.com`; Linux binaries run in a container, needs docker) |
+| `just dist-check <target>` | Smoke-test a `dist` archive (static linking, `--version` incl. the commit hash, a live check of `example.com`; Linux binaries run in a container, needs docker) |
 | `just dist-all` | `dist` and `dist-check` for every target (macOS host) |
 | `just checksums` | Write and verify `target/dist/SHA256SUMS` over the archives there |
 | `just release-check-tag <tag>` | Fail unless the tag (e.g. `v0.1.0`) matches the package version |

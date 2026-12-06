@@ -17,7 +17,7 @@ use crate::duration::parse_duration;
 #[allow(clippy::struct_excessive_bools, reason = "independent CLI flags")]
 #[allow(clippy::doc_markdown, reason = "doc comments are rendered as plain --help text")]
 #[derive(Debug, Parser)]
-#[command(name = "tls-check", version, about, max_term_width = 100)]
+#[command(name = "tls-check", version = env!("TLS_CHECK_VERSION"), about, max_term_width = 100)]
 pub struct Args {
     /// Target to check: <hostname>[:<port>], <ip>[:<port>] or [<ipv6>]:<port> (port defaults to 443)
     #[arg(value_name = "TARGET", value_parser = parse_target)]
