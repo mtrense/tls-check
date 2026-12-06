@@ -215,7 +215,7 @@ cargo install --path crates/cli
 
 ## Development
 
-All tasks run through [`just`](https://github.com/casey/just); CI uses the same recipes. Requires `cargo-deny` and `cargo-tarpaulin`.
+All tasks run through [`just`](https://github.com/casey/just); CI uses the same recipes. Requires `cargo-deny`, `cargo-about` and `cargo-tarpaulin`.
 
 | Command | Description |
 |---|---|
@@ -232,9 +232,11 @@ All tasks run through [`just`](https://github.com/casey/just); CI uses the same 
 | `just schema` | Regenerate the JSON Schemas in `schema/` from the model |
 | `just snapshots` | Rewrite the `insta` snapshots from the current output (review with `git diff`) |
 | `just coverage` | Coverage via tarpaulin, fails below 90 % |
-| `just check` | Format check, lint, deny, test and coverage — run before pushing |
+| `just third-party-licenses` | Regenerate `THIRD-PARTY-LICENSES.txt` from `Cargo.lock` with [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) — after every dependency change |
+| `just third-party-licenses-check` | Fail if `THIRD-PARTY-LICENSES.txt` is out of date (needs `cargo-about`) |
+| `just check` | Format check, lint, deny, third-party license check, test and coverage — run before pushing |
 | `just dist <target>` | Release archive for one target in `target/dist/` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`); the static Linux binaries are cross-compiled with [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and need `zig` |
-| `just dist-check <target>` | Smoke-test a `dist` archive (README and license files, static linking, `--version` incl. the commit hash, a live check of `example.com`; Linux binaries run in a container, needs docker) |
+| `just dist-check <target>` | Smoke-test a `dist` archive (README, license files and third-party notices, static linking, `--version` incl. the commit hash, a live check of `example.com`; Linux binaries run in a container, needs docker) |
 | `just dist-all` | `dist` and `dist-check` for every target (macOS host) |
 | `just checksums` | Write and verify `target/dist/SHA256SUMS` over the archives there |
 | `just release-check-tag <tag>` | Fail unless the tag (e.g. `v0.1.0`) matches the package version |
@@ -246,5 +248,7 @@ Releases: bump the version in `Cargo.toml`, add its section to `CHANGELOG.md`, c
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option. Both texts are included in the release archives.
+
+The release binary statically links third-party crates and bundles the Mozilla root certificate list (via `webpki-roots`, under CDLA-Permissive-2.0); their licenses are listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), which is included in the release archives too.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

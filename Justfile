@@ -55,8 +55,24 @@ test-all: test test-live test-containers
 coverage:
     cargo tarpaulin --workspace --fail-under 90
 
+# Regenerate THIRD-PARTY-LICENSES.txt (licenses of every crate in the release binary, packed by `dist`) with cargo-about (about.toml, about.hbs) from the crates in Cargo.lock
+third-party-licenses:
+    cargo fetch --locked
+    cargo about generate --offline --locked --fail -m crates/cli/Cargo.toml about.hbs -o THIRD-PARTY-LICENSES.txt
+
+# Fail if THIRD-PARTY-LICENSES.txt is out of date with Cargo.lock (needs cargo-about)
+third-party-licenses-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo fetch --locked
+    mkdir -p target
+    out=target/THIRD-PARTY-LICENSES.txt.new
+    trap 'rm -f "$out"' EXIT
+    cargo about generate --offline --locked --fail -m crates/cli/Cargo.toml about.hbs -o "$out"
+    diff -u THIRD-PARTY-LICENSES.txt "$out" || { echo "THIRD-PARTY-LICENSES.txt is out of date, run: just third-party-licenses" >&2; exit 1; }
+
 # Everything CI runs, stops at the first failure
-check: fmt-check lint deny test coverage
+check: fmt-check lint deny third-party-licenses-check test coverage
 
 # Release targets built by `dist`: Linux musl (static, cross-compiled with cargo-zigbuild) and macOS
 dist-targets := "x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin"
@@ -64,7 +80,7 @@ dist-targets := "x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-ap
 # Upper bound for a stripped release binary in `dist-check` (bytes)
 dist-max-bytes := "6000000"
 
-# Release build for one target, packaged as target/dist/tls-check-<version>-<target>.tar.gz (binary, README and license files in a directory of the same name) (Linux musl targets need zig and cargo-zigbuild)
+# Release build for one target, packaged as target/dist/tls-check-<version>-<target>.tar.gz (binary, README, license files and third-party notices in a directory of the same name) (Linux musl targets need zig and cargo-zigbuild)
 dist target:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -80,7 +96,7 @@ dist target:
     stage="target/dist/$name"
     rm -rf "$stage"
     mkdir -p "$stage"
-    cp "target/{{target}}/release/tls-check" README.md LICENSE-MIT LICENSE-APACHE "$stage/"
+    cp "target/{{target}}/release/tls-check" README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt "$stage/"
     tar -czf "target/dist/$name.tar.gz" -C target/dist "$name"
     rm -rf "$stage"
     echo "target/dist/$name.tar.gz"
@@ -89,7 +105,7 @@ dist target:
 dist-all:
     for t in {{dist-targets}}; do just dist $t && just dist-check $t || exit 1; done
 
-# Smoke-test a `dist` archive: README and license files, static linking (Linux) / system libraries only (macOS), `--version` (with the commit hash) and a live check of example.com (Linux binaries run in a busybox container, needs docker)
+# Smoke-test a `dist` archive: README, license files and third-party notices, static linking (Linux) / system libraries only (macOS), `--version` (with the commit hash) and a live check of example.com (Linux binaries run in a busybox container, needs docker)
 dist-check target:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -101,7 +117,7 @@ dist-check target:
     trap 'rm -rf "$dir"' EXIT
     tar -xzf "$archive" -C "$dir"
     bin="$dir/$name/tls-check"
-    for f in README.md LICENSE-MIT LICENSE-APACHE; do
+    for f in README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt; do
         cmp -s "$dir/$name/$f" "$f" || { echo "archive lacks $f or it differs from the repository's" >&2; exit 1; }
     done
     case "{{target}}" in

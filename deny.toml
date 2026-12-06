@@ -24,7 +24,8 @@ confidence-threshold = 0.9
 # Keep the allow-list stable as dependencies come and go.
 unused-allowed-license = "allow"
 # The Mozilla root list bundled by webpki-roots is data under CDLA-Permissive-2.0 (sharing requires making
-# the license text available, see PLAN.md M9); allowed for that crate only.
+# the license text available: THIRD-PARTY-LICENSES.txt, packed by `just dist`); allowed for that crate only.
+# Keep about.toml's `accepted` list in sync with `allow`.
 exceptions = [
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
     # Same data, pulled in by rustls-platform-verifier (reqwest's rustls feature; unused, net configures rustls itself).

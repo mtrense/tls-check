@@ -36,6 +36,6 @@ jobs:
 
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: just@1.59.0,cargo-deny@0.22.3,cargo-tarpaulin@0.37.6
+          tool: just@1.59.0,cargo-deny@0.22.3,cargo-about@0.9.3,cargo-tarpaulin@0.37.6
 
       - run: just check
