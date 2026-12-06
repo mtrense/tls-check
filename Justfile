@@ -61,6 +61,9 @@ check: fmt-check lint deny test coverage
 # Release targets built by `dist`: Linux musl (static, cross-compiled with cargo-zigbuild) and macOS
 dist-targets := "x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin"
 
+# Upper bound for a stripped release binary in `dist-check` (bytes)
+dist-max-bytes := "6000000"
+
 # Release build for one target, packaged as target/dist/tls-check-<version>-<target>.tar.gz (binary and README in a directory of the same name) (Linux musl targets need zig and cargo-zigbuild)
 dist target:
     #!/usr/bin/env bash
@@ -112,6 +115,9 @@ dist-check target:
             ;;
         *) echo "unsupported target {{target}}" >&2; exit 1 ;;
     esac
+    # size budget: release profile uses opt-level = "s" (4.4–5.x MB); the default opt-level 3 gives 6.3–7.8 MB
+    size=$(wc -c < "$bin" | tr -d ' ')
+    [ "$size" -le "{{dist-max-bytes}}" ] || { echo "binary too large: $size bytes > {{dist-max-bytes}}" >&2; exit 1; }
     # the commit hash is expected whenever the build could see it (TLS_CHECK_COMMIT or a git checkout)
     commit=${TLS_CHECK_COMMIT:-$(git rev-parse HEAD 2>/dev/null || true)}
     expected="tls-check $version${commit:+ (${commit:0:12})}"

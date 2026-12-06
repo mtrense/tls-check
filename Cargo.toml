@@ -68,6 +68,8 @@ print_stdout = "warn"
 print_stderr = "warn"
 
 [profile.release]
+# size over speed: 4.4 MB instead of 6.3 MB (aarch64-apple-darwin) for ~+10 % CPU on a network-bound run (PLAN.md, M9)
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
