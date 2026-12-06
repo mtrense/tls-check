@@ -66,8 +66,8 @@ The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1
 | `--offline` | Only contact the target host |
 | `--json` | Machine-readable JSON output instead of human-readable text |
 | `--all-ips` | Check all resolved IPs concurrently and report each one plus differences between them (implied by `--full`, unless `--ip` pins one address; `-4`/`-6` still filter); an address that fails is a `WARN`, the check fails only if every address fails. Differences are compared by the negotiated version, cipher suite and leaf certificate; in full mode by the protocol versions and cipher suites the scans found each address to support (unknown results are no difference) |
-| `-4` / `-6` | Only use IPv4 / IPv6 addresses |
-| `--ip <addr>` | Connect to this IP instead of resolving the hostname (hostname is still used for SNI and validation) |
+| `-4`, `--ipv4` / `-6`, `--ipv6` | Only use IPv4 / IPv6 addresses (not combinable with each other or with `--ip`) |
+| `--ip <addr>` | Connect to this IP instead of resolving the hostname (hostname is still used for SNI and validation); not combinable with `--all-ips` |
 | `--sni <name>` | Send this server name instead of the hostname; the certificate is then verified against it |
 | `--no-sni` | Do not send SNI (useful to see the default certificate); the certificate is still verified against the hostname |
 | `--starttls <proto>` | Upgrade via STARTTLS: `smtp`, `imap`, `pop3`, `ftp`, `xmpp`, `ldap`, `postgres` |
@@ -123,7 +123,7 @@ tls-check --no-sni example.com
 tls-check --offline --ca-file ca.pem --client-cert me.pem --client-key me.key api.internal:8443
 
 # Monitoring / CI
-tls-check --json example.com | jq '.findings[], .endpoints[].findings[]? | select(.severity != "ok")'
+tls-check --json example.com | jq '.findings[]?, .endpoints[]?.findings[]? | select(.severity != "ok")'
 ```
 
 ## Findings and severities
@@ -151,18 +151,22 @@ Examples of findings:
 | TLS 1.3 not supported (full mode) | `WARN` |
 | Handshake signature schemes with MD5/SHA-1/SHA-224 accepted (full mode; `INFO` if the server prefers stronger ones) | `WARN` |
 | No post-quantum hybrid key exchange (`X25519MLKEM768`) | `WARN` |
-| RSA key < 2048 bit, SHA-1 signature on a non-root certificate | `CRIT` |
+| RSA/DSA key < 2048 bit, EC key < 256 bit, SHA-1/MD5/MD2 signature on a non-root certificate, self-signed leaf certificate (`INFO` if it is installed as a trust anchor), certificate that cannot be parsed | `CRIT` |
 | Server on a STARTTLS port does not offer STARTTLS | `CRIT` |
+| TLS handshake with a current TLS library fails (full mode; outside full mode the check fails with exit code `3`) | `CRIT` |
+| With `--all-ips`: an address cannot be checked while others can, addresses negotiate different protocol versions | `WARN` |
 | Handshake signature does not verify against the leaf certificate's key (server uses a key that does not belong to its certificate) | `CRIT` |
-| Missing intermediate certificate that could be fetched via AIA (online mode), wrong chain order | `WARN` |
+| Missing intermediate certificate that could be fetched via AIA (online mode), wrong chain order, certificate sent that does not belong to the chain | `WARN` |
+| EC key on a curve other than P-256, P-384 or P-521 | `WARN` |
 | SCTs do not satisfy Chrome's CT policy (publicly trusted certificates, online mode), SCT list cannot be parsed | `WARN` |
 | Trusted by the system store but not by Mozilla (or vice versa) | `WARN` |
 | CAA record does not permit the actual issuer | `WARN` |
 | DANE/TLSA records do not match the chain (DNSSEC-secure records; `WARN` otherwise), DNSSEC validation of the TLSA records fails (bogus) | `CRIT` |
 | TLSA records not DNSSEC-secure (unsigned zone, or the status cannot be determined because the resolver does not pass DNSSEC records) | `WARN` |
-| No HSTS header or `max-age` below 6 months (full mode, HTTP only) | `WARN` |
+| No or invalid HSTS header, or `max-age` below 6 months (full mode, HTTP only) | `WARN` |
 | OCSP response invalid (stapled or from the responder), responder does not know the certificate, downloaded CRL invalid | `WARN` |
 | No stapled OCSP response (certificate names a responder), OCSP responder unreachable, CRL download failed, no SCTs (publicly trusted certificates, online mode), SCT from a log not in the CT log list, CT log list download failed, CAA lookup or CCADB download failed, issuer not in CCADB's CAA identifiers, TLSA lookup failed, only unusable TLSA records | `INFO` |
+| Root certificate or a duplicate certificate sent, system trust store unavailable, one address family's DNS query failed, some addresses unreachable before one connected, addresses with different cipher suites or leaf certificates (`--all-ips`), incomplete scan (full mode), HSTS request failed (full mode) | `INFO` |
 
 Each finding carries a stable machine-readable ID (e.g. `cert.expired`, `kx.no_pq`) shown in the human output and in the `id` field of the JSON output; the complete list with descriptions is `FindingId` in `crates/model/src/finding_id.rs`.
 
@@ -187,7 +191,7 @@ The grade starts at `A` and is capped by the worst finding of any checked addres
 | `C` | TLS 1.0 or 1.1 enabled |
 | `F` | Any `CRIT` finding |
 
-`INFO` findings do not cap the grade, except that a failed HSTS request rules out `A+`; neither do TLSA records whose DNSSEC status could not be determined (`dane.insecure` when the resolver does not pass DNSSEC records). The human output ends with a `Grade` section: the grade, the capping findings (worst first) and whether it rests on an incomplete scan. The JSON report lists the capping findings in `grade_caps` (`[{"id", "grade"}]`, worst first).
+`INFO` findings do not cap the grade, except that a failed HSTS request rules out `A+`; neither do TLSA records whose DNSSEC status could not be determined (`dane.insecure` when the resolver does not pass DNSSEC records). The human output ends with a `Grade` section: the grade, the capping findings (worst first) and whether it rests on an incomplete scan. The JSON report has the grade in `grade` (`null` outside full mode) and the capping findings in `grade_caps` (`[{"id", "grade"}]`, worst first).
 
 ## Exit codes
 
@@ -218,10 +222,15 @@ All tasks run through [`just`](https://github.com/casey/just); CI uses the same 
 | `just build` | Debug build |
 | `just build-release` | Release build |
 | `just fmt` | Format code |
+| `just fmt-check` | Verify formatting without changing files |
 | `just lint` | Clippy, warnings as errors |
 | `just deny` | License, advisory, ban and source checks |
 | `just test` | Run tests |
 | `just test-live` | Run only the tests that need live hosts (ignored by default) |
+| `just test-containers` | Run the tests against real STARTTLS and legacy TLS servers in containers (`tests/containers/`, needs docker compose) |
+| `just test-all` | `test`, `test-live` and `test-containers` |
+| `just schema` | Regenerate the JSON Schemas in `schema/` from the model |
+| `just snapshots` | Rewrite the `insta` snapshots from the current output (review with `git diff`) |
 | `just coverage` | Coverage via tarpaulin, fails below 90 % |
 | `just check` | Format check, lint, deny, test and coverage — run before pushing |
 | `just dist <target>` | Release archive for one target in `target/dist/` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`); the static Linux binaries are cross-compiled with [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and need `zig` |
@@ -229,6 +238,7 @@ All tasks run through [`just`](https://github.com/casey/just); CI uses the same 
 | `just dist-all` | `dist` and `dist-check` for every target (macOS host) |
 | `just checksums` | Write and verify `target/dist/SHA256SUMS` over the archives there |
 | `just release-check-tag <tag>` | Fail unless the tag (e.g. `v0.1.0`) matches the package version |
+| `just release-notes <tag>` | Print the `CHANGELOG.md` section of a tag (used as release notes) |
 | `just lint-workflows` | `actionlint` and `zizmor` over the GitHub Actions workflows |
 
-Releases: bump the version in `Cargo.toml`, commit, then push a tag `v<version>`; the `Release` workflow builds and checks all four archives and creates a draft GitHub release with them and `SHA256SUMS`, to be published by hand.
+Releases: bump the version in `Cargo.toml`, add its section to `CHANGELOG.md`, commit, then push a tag `v<version>`; the `Release` workflow checks that the tag matches the version and has a `CHANGELOG.md` section, builds and checks all four archives and creates a draft GitHub release with them, `SHA256SUMS` and that section as notes, to be published by hand.
