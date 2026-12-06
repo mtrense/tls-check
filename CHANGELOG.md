@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
 ### Added
 - License texts (`LICENSE-MIT`, `LICENSE-APACHE`, dual `MIT OR Apache-2.0`) in the repository and in every release archive
 - Third-party license notices (`THIRD-PARTY-LICENSES.txt`, generated with `cargo-about`: every crate in the release binary, incl. the Mozilla root list's CDLA-Permissive-2.0) in the repository and in every release archive
@@ -12,6 +14,7 @@ All notable changes to this project are documented in this file. The format is b
 - `--version` shows the commit hash: `tls-check <version> (<12-hex commit>)`
 - Release binaries built with `opt-level = "s"`: about 30 % smaller (4.4–5.1 MB)
 - README reviewed against the actual behavior (options, STARTTLS ports, findings, JSON error kinds, development recipes)
+- Release notes of the draft GitHub release come from the tag's `CHANGELOG.md` section; a tag without a section fails before the builds start
 
 ## [0.1.0] - 2026-12-06
 
