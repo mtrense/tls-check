@@ -409,7 +409,7 @@ Demo: `tls-check --full example.com` shows a grade with explanation; a legacy fi
 - [ ] README review against actual behavior
 - [ ] Add the project's own license texts (`LICENSE-MIT`, `LICENSE-APACHE`, missing from the repository) and put them into the `just dist` archives (the release workflow just uploads whatever `just dist` packs, no change needed there)
 - [ ] Ship third-party license texts with the release artifacts (at least `CDLA-Permissive-2.0` for the Mozilla root list bundled via `webpki-roots`, see `deny.toml`; since the CT task also `webpki-root-certs` via reqwest's `rustls-platform-verifier`, unused — check whether it ends up in the binary at all), e.g. generated with `cargo about`; refresh `webpki-roots` before each release
-- [ ] Verify the release workflow on GitHub: a manual `workflow_dispatch` run of `Release` (builds and `dist-check`s all four targets), then the first tag push (draft release with four archives and `SHA256SUMS`); fix runner/tool issues found there (see the release-workflow note)
+- [ ] Verify the release workflow on GitHub: a manual `workflow_dispatch` run of `Release` (builds and `dist-check`s all four targets), then the first tag push (draft release with four archives and `SHA256SUMS`); fix runner/tool issues found there (see the release-workflow note) (2026-12-06: `workflow_dispatch` run `47588239820` green, all four `dist` jobs incl. `dist-check`, 1.5–4.7 min; tag push still open)
 - [ ] CI: run `just test-containers` on `ubuntu-latest` (docker compose available) as a separate job in `ci.yml` — not done in the release-workflow task, unverified whether the container images build/pass on GitHub runners
 
 Notes / deviations:
