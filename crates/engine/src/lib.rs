@@ -12,6 +12,7 @@ mod grade;
 mod hsts;
 mod limit;
 mod lookups;
+pub mod progress;
 mod revocation;
 mod risks;
 mod scan;
@@ -42,6 +43,9 @@ use tls_check_net::{
 pub use tls_check_net::{ClientCertFiles, ClientIdentityError, Family, Policy};
 use tls_check_online::{AiaClient, CrlClient, LogList, LogListClient, OcspClient};
 use tls_check_probe::ProbeOptions;
+
+pub use crate::progress::ProgressSink;
+use crate::progress::{Phase, Reporter};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -86,6 +90,9 @@ pub struct Options {
     /// `--online` / `--offline`: third-party lookups (OCSP, CRL, AIA, CT, CAA, DANE) obtain their
     /// [`net::ThirdParty`] token only from [`Policy::third_party`] on this field, so none happens offline.
     pub policy: Policy,
+    /// Receives the run's [`progress`] events (phases per endpoint, connections); `None` for none. The engine
+    /// itself never prints.
+    pub progress: Option<ProgressSink>,
 }
 
 impl Options {
@@ -249,7 +256,10 @@ pub fn quick_blocking(target: &Target, options: &Options) -> Result<Report, Chec
 /// the STARTTLS dialog or the handshake fails. A server not offering STARTTLS is no error but a failed
 /// endpoint with a `starttls.not_offered` finding.
 pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckError> {
-    let stores = TrustStores::load(options.ca_file.as_deref())?;
+    let stores = {
+        let _phase = Reporter::new(options.progress.as_ref(), None).phase(Phase::TrustStore);
+        TrustStores::load(options.ca_file.as_deref())?
+    };
     let client = options.client_cert.as_ref().map(ClientIdentity::from_pem_files).transpose()?;
     // The log list and CAA are needed once per run, whatever the number of endpoints; they download meanwhile.
     let (checked, log_list, caa, tlsa) = tokio::join!(
@@ -279,6 +289,7 @@ pub async fn quick(target: &Target, options: &Options) -> Result<Report, CheckEr
 /// The CT log list (online only).
 async fn log_list(options: &Options) -> Result<LogList, ct::NoLogList> {
     let third_party = options.policy.third_party().map_err(|_| ct::NoLogList::Offline)?;
+    let _phase = Reporter::new(options.progress.as_ref(), None).phase(Phase::CtLogList);
     let client =
         LogListClient::new(third_party, options.timeout).map_err(|e| ct::NoLogList::Failed(e.to_string()))?;
     client.fetch().await.map_err(|e| ct::NoLogList::Failed(e.to_string()))
@@ -347,10 +358,11 @@ async fn check_endpoints<C: Connector, L: Lookup>(
     let resolution = match (options.ip, &target.host) {
         (Some(ip), _) | (None, &Host::Ip(ip)) => Resolution { addresses: vec![ip], partial_failure: None },
         (None, host @ Host::Name(_)) => {
+            let _phase = Reporter::new(options.progress.as_ref(), None).phase(Phase::Dns);
             net::resolve(&make_lookup()?, host, options.family, options.timeout).await?
         }
     };
-    let connector = &limit::Limited::new(connector, options.max_connections);
+    let connector = &limit::Limited::new(connector, options.max_connections, options.progress.as_ref());
     let check = EndpointCheck { connector, target, options, stores, now, client };
 
     let mut report = Report::new(target.clone());
@@ -435,9 +447,10 @@ impl<C: Connector> EndpointCheck<'_, C> {
         addresses: &[IpAddr],
     ) -> Result<(Endpoint, Vec<Finding>, Option<Vec<CertificateDer<'static>>>), CheckError> {
         let (target, options, now) = (self.target, self.options, self.now);
-        let connected = self.connector.connect(addresses, target.port, options.timeout).await?;
+        let connected = self.connect(addresses).await?;
         let mut connection_findings = connected.findings();
         let (peer, connect_time) = (connected.peer, connected.connect_time);
+        let reporter = self.reporter(peer);
         let server_name = match &options.sni {
             Sni::Name(name) => Host::Name(name.clone()),
             Sni::Target | Sni::None => target.host.clone(),
@@ -451,7 +464,8 @@ impl<C: Connector> EndpointCheck<'_, C> {
             }
         };
         let handshake_options = self.handshake_options(&server_name, starttls);
-        let handshaken = match net::handshake(stream, &handshake_options).await {
+        let handshaking = net::handshake(stream, &handshake_options);
+        let handshaken = match reporter.during(Phase::Handshake, handshaking).await {
             Ok(handshaken) => handshaken,
             // Full mode: legacy-only servers are what the raw prober is for.
             Err(error) if options.full => {
@@ -474,8 +488,10 @@ impl<C: Connector> EndpointCheck<'_, C> {
         let strength_findings = cert::check_strength(&chain);
         let mut structure_findings = cert::check_structure(&handshaken.chain);
         let validity_findings = cert::check_chain_validity(&chain, now);
-        let lookups = online_lookups(options);
-        let lookups = lookups.as_ref().map_err(String::as_str);
+        let online = online_lookups(options);
+        let with_progress =
+            online.as_ref().map(|inner| lookups::Reported { inner, reporter }).map_err(String::as_str);
+        let lookups = with_progress.as_ref().map_err(|reason| *reason);
         let trust = cert::check_trust(&handshaken.chain, &self.stores.stores, now);
         let probes = scan::Probes {
             connector: self.probe_connector(peer, starttls, &server_name),
@@ -484,9 +500,13 @@ impl<C: Connector> EndpointCheck<'_, C> {
         // rustls does not request SCTs in the TLS extension: a raw handshake does, meanwhile; so do the full
         // scan's raw probes.
         let (extension_scts, (trust, fetched), scanned, (hsts, hsts_finding)) = tokio::join!(
-            tls_check_probe::fetch_extension_scts(&probes.connector, &probes.options),
+            // Boxed: wrapped in its phase, the raw handshake would push every caller over clippy's future size limit.
+            reporter.during(
+                Phase::Scts,
+                Box::pin(tls_check_probe::fetch_extension_scts(&probes.connector, &probes.options))
+            ),
             aia::complete(&handshaken.chain, trust, &self.stores.stores, lookups, now),
-            OptionFuture::from(options.full.then(|| scan::scan(&probes))),
+            OptionFuture::from(options.full.then(|| scan::scan(&probes, reporter))),
             self.hsts(peer, starttls, &negotiated, &server_name, &handshake_options),
         );
         let (scan, scan_finding) = scanned.unzip();
@@ -548,6 +568,22 @@ fn online_lookups(options: &Options) -> Result<lookups::Online, String> {
 }
 
 impl<C: Connector> EndpointCheck<'_, C> {
+    /// Reports progress events of `peer`.
+    fn reporter(&self, peer: SocketAddr) -> Reporter<'_> {
+        Reporter::new(self.options.progress.as_ref(), Some(peer.ip()))
+    }
+
+    /// The main connection, to the first reachable of `addresses`.
+    async fn connect(&self, addresses: &[IpAddr]) -> Result<Connected<C::Stream>, CheckError> {
+        let single = match addresses {
+            [single] => Some(*single),
+            _ => None,
+        };
+        let options = self.options;
+        let connecting = self.connector.connect(addresses, self.target.port, options.timeout);
+        Ok(Reporter::new(options.progress.as_ref(), single).during(Phase::Connect, connecting).await?)
+    }
+
     /// The settings of the real handshake with `server_name`.
     fn handshake_options(&self, server_name: &Host, starttls: Option<StartTls>) -> net::HandshakeOptions {
         let options = self.options;
@@ -573,6 +609,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
     ) -> Result<Result<C::Stream, (Finding, CheckError)>, CheckError> {
         let Some(protocol) = starttls else { return Ok(Ok(stream)) };
         let options = self.options;
+        let _phase = self.reporter(peer).phase(Phase::StartTls);
         let upgraded = net::upgrade(stream, options.timeout, async |c| {
             starttls_dialog(c, protocol, &options.ehlo_name, server_name).await
         })
@@ -602,7 +639,10 @@ impl<C: Connector> EndpointCheck<'_, C> {
             return (None, None);
         }
         // Boxed: the connection and handshake futures would bloat every endpoint check's future.
-        let result = Box::pin(self.head(peer, server_name, handshake_options)).await;
+        let result = self
+            .reporter(peer)
+            .during(Phase::Hsts, Box::pin(self.head(peer, server_name, handshake_options)))
+            .await;
         let (hsts, finding) = hsts::evaluate(result.as_ref().map_err(Clone::clone));
         (Some(hsts), finding)
     }
@@ -638,7 +678,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
             connector: self.probe_connector(peer, starttls, server_name),
             options: ProbeOptions { sni, timeout: self.options.timeout },
         };
-        let (scan, scan_finding) = scan::scan(&probes).await;
+        let (scan, scan_finding) = scan::scan(&probes, self.reporter(peer)).await;
         let risks = risks::findings(&scan)
             .into_iter()
             .map(|risk| Finding { title: format!("{peer}: {}", risk.title), ..risk });
@@ -766,6 +806,7 @@ mod tests {
     use tokio::io::DuplexStream;
 
     use super::*;
+    use crate::progress::{Connection, Event, Phase, Progress, ProtocolVersion};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -786,6 +827,7 @@ mod tests {
             ehlo_name: "localhost".to_owned(),
             // Unit tests never contact third parties.
             policy: Policy::Offline,
+            progress: None,
         }
     }
 
@@ -1023,6 +1065,103 @@ mod tests {
         assert_eq!(endpoint(&report).chain.len(), 2);
         assert_eq!(cert(&report, 0).subject_alt_names, [AltName::Dns("example.com".into())]);
         assert_eq!(report.grade, None);
+    }
+
+    fn phase_events(events: &[Progress]) -> Vec<Progress> {
+        events.iter().copied().filter(|p| !matches!(p.event, Event::Connection(_))).collect()
+    }
+
+    fn connection_events(events: &[Progress]) -> Vec<Progress> {
+        events.iter().copied().filter(|p| matches!(p.event, Event::Connection(_))).collect()
+    }
+
+    #[tokio::test]
+    async fn quick_mode_reports_its_phases_and_connections() {
+        let identity = testkit::with_intermediate(&["example.com"]);
+        let stores = trusting(&identity);
+        let config = testkit::server_config(identity, &[&TLS13]);
+        let (client, _server) = testkit::serve(std::sync::Arc::clone(&config));
+        let (raw, _raw_server) = testkit::serve(config);
+        let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]).then(raw, "192.0.2.1:443");
+        let (sink, events) = progress::tests::collecting();
+        let options = Options { progress: Some(sink), ..options() };
+
+        quick_with(
+            || Ok(dns_v4("192.0.2.1")),
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options,
+            &stores,
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let events = events.lock().unwrap();
+        let ip = Some("192.0.2.1".parse().unwrap());
+        let at = |endpoint, event| Progress { endpoint, event };
+        assert_eq!(
+            phase_events(&events),
+            [
+                at(None, Event::Started(Phase::Dns)),
+                at(None, Event::Finished(Phase::Dns)),
+                at(ip, Event::Started(Phase::Connect)),
+                at(ip, Event::Finished(Phase::Connect)),
+                at(ip, Event::Started(Phase::Handshake)),
+                at(ip, Event::Finished(Phase::Handshake)),
+                at(ip, Event::Started(Phase::Scts)),
+                at(ip, Event::Finished(Phase::Scts)),
+            ]
+        );
+        let peer = "192.0.2.1:443".parse().unwrap();
+        let connection =
+            [Connection::Waiting, Connection::Connecting, Connection::Opened(peer), Connection::Closed(peer)]
+                .map(|c| at(ip, Event::Connection(c)));
+        assert_eq!(connection_events(&events), [connection, connection].concat());
+    }
+
+    #[tokio::test]
+    async fn all_ips_reports_the_phases_per_endpoint() {
+        let identity = || testkit::self_signed(&["example.com"]);
+        let (first, _s1) = testkit::serve(testkit::server_config(identity(), &[&TLS13]));
+        let connector = PerAddressConnector::new().serving("192.0.2.1", first).unreachable("192.0.2.2");
+        let (sink, events) = progress::tests::collecting();
+        let options = Options { progress: Some(sink), ..all_ips() };
+
+        quick_with(
+            || Ok(dns(&["192.0.2.1", "192.0.2.2"], &[])),
+            &connector,
+            &"example.com".parse().unwrap(),
+            &options,
+            &no_stores(),
+            now(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let events = events.lock().unwrap();
+        progress::tests::assert_balanced(&events);
+        let started = |ip: &str| -> Vec<Phase> {
+            let ip = Some(ip.parse().unwrap());
+            events
+                .iter()
+                .filter_map(|p| match p.event {
+                    Event::Started(phase) if p.endpoint == ip => Some(phase),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(started("192.0.2.1"), [Phase::Connect, Phase::Handshake, Phase::Scts]);
+        assert_eq!(started("192.0.2.2"), [Phase::Connect]);
+        assert!(
+            connection_events(&events).contains(&Progress {
+                endpoint: Some("192.0.2.2".parse().unwrap()),
+                event: Event::Connection(Connection::Failed)
+            }),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]
@@ -1811,6 +1950,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_starttls_dialog_is_a_phase_before_the_handshake() {
+        let (sink, events) = progress::tests::collecting();
+        let options = Options { progress: Some(sink), ..options() };
+
+        let (report, _) = check_starttls("example.com:25", &SMTP_DIALOG, options).await;
+
+        report.unwrap();
+        let ip = Some("192.0.2.1".parse().unwrap());
+        let started: Vec<_> = phase_events(&events.lock().unwrap())
+            .into_iter()
+            .filter(|p| p.endpoint == ip && matches!(p.event, Event::Started(_)))
+            .map(|p| p.event)
+            .collect();
+        assert_eq!(started[..3], [Phase::Connect, Phase::StartTls, Phase::Handshake].map(Event::Started));
+    }
+
+    #[tokio::test]
     async fn raw_sct_handshake_runs_the_starttls_dialog_too() {
         let config = testkit::server_config(testkit::self_signed(&["example.com"]), &[&TLS13]);
         let (client, _server) = testkit::serve_after(&SMTP_DIALOG, std::sync::Arc::clone(&config));
@@ -2487,8 +2643,22 @@ mod tests {
         let target: Target = format!("127.0.0.1:{port}").parse().unwrap();
         let options = Options { ca_file: Some(ca_file), ..options() };
 
+        let (sink, events) = progress::tests::collecting();
+        let options = Options { progress: Some(sink), ..options };
+
         let report = quick_blocking(&target, &options).unwrap();
 
+        let events = events.lock().unwrap();
+        progress::tests::assert_balanced(&events);
+        assert_eq!(
+            events[..2],
+            [Event::Started(Phase::TrustStore), Event::Finished(Phase::TrustStore)]
+                .map(|event| Progress { endpoint: None, event })
+        );
+        assert!(
+            !events.iter().any(|p| p.event == Event::Started(Phase::Dns)),
+            "an IP target is not resolved"
+        );
         assert_eq!(endpoint(&report).peer, SocketAddr::from(([127, 0, 0, 1], port)));
         assert_eq!(endpoint(&report).handshake.version.name, "TLSv1.3");
         assert_eq!(findings(&report), []);
@@ -2605,9 +2775,32 @@ mod tests {
             ..options()
         };
 
+        let (sink, events) = progress::tests::collecting();
+        let options = Options { progress: Some(sink), ..options };
+
         let report =
             quick_with(no_resolver, &Tcp, &target, &options, &no_stores(), now(), None).await.unwrap();
 
+        let events = events.lock().unwrap();
+        progress::tests::assert_balanced(&events);
+        for phase in
+            [Phase::Version(ProtocolVersion::Tls13), Phase::CipherSuites(ProtocolVersion::Tls13), Phase::Hsts]
+        {
+            assert!(
+                events.contains(&Progress {
+                    endpoint: Some([127, 0, 0, 1].into()),
+                    event: Event::Started(phase)
+                }),
+                "{phase:?} missing: {events:?}"
+            );
+        }
+        let count = |f: fn(&Connection) -> bool| {
+            events.iter().filter(|p| matches!(&p.event, Event::Connection(c) if f(c))).count()
+        };
+        assert_eq!(
+            count(|c| matches!(c, Connection::Opened(_))),
+            count(|c| matches!(c, Connection::Closed(_)))
+        );
         let hsts = endpoint(&report).hsts.as_ref().unwrap();
         assert_eq!(hsts.status, Some(200));
         assert_eq!(hsts.max_age, Some(86_400));
@@ -2783,7 +2976,8 @@ mod tests {
         let stores = trusting(&identity);
         let (client, _server) = testkit::serve(testkit::server_config(identity, &[&TLS13]));
         let connector = FakeConnector::connected(client, "192.0.2.1:443", &[]);
-        let options = Options { policy: Policy::Online, ..options() };
+        let (sink, events) = progress::tests::collecting();
+        let options = Options { policy: Policy::Online, progress: Some(sink), ..options() };
 
         let report = quick_with(
             || Ok(dns_v4("192.0.2.1")),
@@ -2797,6 +2991,15 @@ mod tests {
         .await
         .unwrap();
 
+        let events = events.lock().unwrap();
+        progress::tests::assert_balanced(&events);
+        let lookups: Vec<_> = events
+            .iter()
+            .filter(|p| matches!(p.event, Event::Started(Phase::Aia | Phase::Ocsp | Phase::Crl)))
+            .map(|p| (p.endpoint, p.event))
+            .collect();
+        let ip = Some("192.0.2.1".parse().unwrap());
+        assert_eq!(lookups, [(ip, Event::Started(Phase::Aia)), (ip, Event::Started(Phase::Ocsp))]);
         assert_eq!(ids(&report), ["cert.chain_incomplete", "ocsp.not_stapled"]);
         assert_eq!(report.worst_severity(), Some(Severity::Warn));
         let endpoint = endpoint(&report);

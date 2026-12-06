@@ -83,6 +83,7 @@ where
         starttls: args.starttls_mode(),
         ehlo_name: args.starttls_ehlo.clone(),
         policy: args.policy(),
+        progress: None,
     };
     match check(&args.target, &options) {
         Ok(report) => {

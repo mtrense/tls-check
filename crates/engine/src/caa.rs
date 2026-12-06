@@ -10,6 +10,7 @@ use tls_check_model::{
 use tls_check_online::{CaaIdentifiers, CaaIdentifiersClient, RelevantSet};
 
 use crate::Options;
+use crate::progress::{Phase, Reporter};
 
 /// Property tags CAs understand (RFC 8659, RFC 8657, RFC 9495, BIMI); a critical record with any other
 /// tag forbids issuance.
@@ -48,6 +49,7 @@ pub(crate) async fn lookup(target: &Target, options: &Options) -> Lookup {
     let Ok(third_party) = options.policy.third_party() else {
         return Lookup::Offline { name };
     };
+    let _phase = Reporter::new(options.progress.as_ref(), None).phase(Phase::Caa);
     let dns = match third_party.dns(options.timeout) {
         Ok(dns) => dns,
         Err(e) => return Lookup::Failed { name, error: e.to_string() },

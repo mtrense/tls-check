@@ -9,6 +9,7 @@ use tls_check_model::{
 use tls_check_online::{TlsaAnswer, TlsaLookup};
 
 use crate::Options;
+use crate::progress::{Phase, Reporter};
 
 /// The run-level TLSA lookup.
 #[derive(Debug)]
@@ -38,6 +39,7 @@ pub(crate) async fn lookup(target: &Target, options: &Options) -> Lookup {
     let Ok(third_party) = options.policy.third_party() else {
         return Lookup::Offline { name };
     };
+    let _phase = Reporter::new(options.progress.as_ref(), None).phase(Phase::Dane);
     let dns = match third_party.dns(options.timeout) {
         Ok(dns) => dns,
         Err(e) => return Lookup::Failed { name, error: e.to_string() },

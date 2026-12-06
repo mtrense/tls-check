@@ -2,7 +2,7 @@
 //! connection of a run: the main handshakes (one per address with `--all-ips`) and the raw probes.
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,20 +14,29 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::Connector;
+use crate::progress::{Connection, Event, ProgressSink, Reporter};
 
 /// Wraps a [`Connector`]: a connection waits for a permit before connecting and keeps it until its stream is
 /// dropped. The wait does not count against the connect timeout, which starts only once the permit is held.
 ///
 /// Holding a stream while opening another one deadlocks once the limit is reached: close a connection before
 /// starting the next step that connects.
+///
+/// Reports every connection's [`Connection`] events to `progress`: for the single address asked for, or (several
+/// addresses) without one until a connection is open.
 pub(crate) struct Limited<'a, C> {
     inner: &'a C,
     permits: Arc<Semaphore>,
+    progress: Option<&'a ProgressSink>,
 }
 
 impl<'a, C> Limited<'a, C> {
-    pub(crate) fn new(inner: &'a C, max_connections: NonZeroUsize) -> Self {
-        Limited { inner, permits: Arc::new(Semaphore::new(max_connections.get())) }
+    pub(crate) fn new(
+        inner: &'a C,
+        max_connections: NonZeroUsize,
+        progress: Option<&'a ProgressSink>,
+    ) -> Self {
+        Limited { inner, permits: Arc::new(Semaphore::new(max_connections.get())), progress }
     }
 }
 
@@ -40,10 +49,29 @@ impl<C: Connector> Connector for Limited<'_, C> {
         port: u16,
         timeout: Duration,
     ) -> Result<Connected<Self::Stream>, ConnectError> {
+        let asked = match addresses {
+            [single] => Some(*single),
+            _ => None,
+        };
+        let reporter = Reporter::new(self.progress, asked);
+        reporter.emit(Event::Connection(Connection::Waiting));
         let permit = Arc::clone(&self.permits).acquire_owned().await.expect("the semaphore is never closed");
-        let connected = self.inner.connect(addresses, port, timeout).await?;
+        reporter.emit(Event::Connection(Connection::Connecting));
+        let connected = match self.inner.connect(addresses, port, timeout).await {
+            Ok(connected) => connected,
+            Err(error) => {
+                reporter.emit(Event::Connection(Connection::Failed));
+                return Err(error);
+            }
+        };
+        let peer = connected.peer;
+        Reporter::new(self.progress, Some(peer.ip())).emit(Event::Connection(Connection::Opened(peer)));
         Ok(Connected {
-            stream: Permitted { stream: connected.stream, _permit: permit },
+            stream: Permitted {
+                stream: connected.stream,
+                _permit: permit,
+                closed: self.progress.map(|sink| (sink.clone(), peer)),
+            },
             peer: connected.peer,
             connect_time: connected.connect_time,
             failed_attempts: connected.failed_attempts,
@@ -51,10 +79,19 @@ impl<C: Connector> Connector for Limited<'_, C> {
     }
 }
 
-/// A stream holding its [`Limited`] permit.
+/// A stream holding its [`Limited`] permit; reports [`Connection::Closed`] when dropped.
 pub(crate) struct Permitted<S> {
     stream: S,
     _permit: OwnedSemaphorePermit,
+    closed: Option<(ProgressSink, SocketAddr)>,
+}
+
+impl<S> Drop for Permitted<S> {
+    fn drop(&mut self) {
+        if let Some((sink, peer)) = &self.closed {
+            Reporter::new(Some(sink), Some(peer.ip())).emit(Event::Connection(Connection::Closed(*peer)));
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Permitted<S> {
@@ -95,13 +132,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Permitted<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
     use std::sync::Mutex;
 
     use futures_util::FutureExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
     use super::*;
+    use crate::progress::{Connection, Event, Progress};
 
     /// Connects every time, to a duplex stream whose other end it keeps; records the timeouts passed.
     #[derive(Default)]
@@ -158,7 +195,7 @@ mod tests {
     #[tokio::test]
     async fn waits_while_the_limit_is_reached_until_a_stream_is_dropped() {
         let inner = Always::default();
-        let limited = Limited::new(&inner, two());
+        let limited = Limited::new(&inner, two(), None);
 
         let first = limited.connect(&ADDRESS, 443, TIMEOUT).await.unwrap();
         let _second = limited.connect(&ADDRESS, 443, TIMEOUT).await.unwrap();
@@ -177,7 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_connection_returns_its_permit() {
-        let limited = Limited::new(&Failing, NonZeroUsize::MIN);
+        let limited = Limited::new(&Failing, NonZeroUsize::MIN, None);
 
         assert!(limited.connect(&ADDRESS, 443, TIMEOUT).await.is_err());
         let next = limited.connect(&ADDRESS, 443, TIMEOUT).now_or_never();
@@ -185,9 +222,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reports_every_connection() {
+        let (sink, events) = crate::progress::tests::collecting();
+        let inner = Always::default();
+        let limited = Limited::new(&inner, NonZeroUsize::MIN, Some(&sink));
+        let two_addresses = [ADDRESS[0], IpAddr::from([192, 0, 2, 2])];
+
+        let first = limited.connect(&ADDRESS, 443, TIMEOUT).await.unwrap();
+        let mut second = Box::pin(limited.connect(&two_addresses, 443, TIMEOUT));
+        assert!((&mut second).now_or_never().is_none(), "waits");
+        drop(first);
+        drop(second.await.unwrap());
+        let failing = Limited::new(&Failing, NonZeroUsize::MIN, Some(&sink));
+        assert!(failing.connect(&ADDRESS, 443, TIMEOUT).await.is_err());
+
+        let peer = SocketAddr::from(([192, 0, 2, 1], 443));
+        let at = |endpoint, connection| Progress { endpoint, event: Event::Connection(connection) };
+        let ip = Some(ADDRESS[0]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                at(ip, Connection::Waiting),
+                at(ip, Connection::Connecting),
+                at(ip, Connection::Opened(peer)),
+                // several addresses: which one is not known before connecting
+                at(None, Connection::Waiting),
+                at(ip, Connection::Closed(peer)),
+                at(None, Connection::Connecting),
+                at(ip, Connection::Opened(peer)),
+                at(ip, Connection::Closed(peer)),
+                at(ip, Connection::Waiting),
+                at(ip, Connection::Connecting),
+                at(ip, Connection::Failed),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn the_stream_passes_data_through() {
         let inner = Always::default();
-        let limited = Limited::new(&inner, NonZeroUsize::MIN);
+        let limited = Limited::new(&inner, NonZeroUsize::MIN, None);
         let mut stream = limited.connect(&ADDRESS, 443, TIMEOUT).await.unwrap().stream;
         let mut server = inner.servers.lock().unwrap().pop().unwrap();
 

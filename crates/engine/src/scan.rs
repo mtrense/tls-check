@@ -3,6 +3,7 @@
 
 use std::future::Future;
 
+use crate::progress::{Phase, Reporter};
 use futures_util::future::{OptionFuture, join_all};
 use tls_check_model::registry::ProtocolVersion;
 use tls_check_model::{
@@ -81,9 +82,12 @@ impl Plan {
 
 /// Probes every version of [`PROBED_VERSIONS`] concurrently, then runs the enumerations of all supported
 /// versions concurrently (the connector's limit bounds the connections); returns the scan and a
-/// `scan.incomplete` finding if any probe failed or stopped early.
-pub(crate) async fn scan(prober: &impl Prober) -> (Scan, Option<Finding>) {
-    let supports = join_all(PROBED_VERSIONS.map(|version| prober.version(version))).await;
+/// `scan.incomplete` finding if any probe failed or stopped early. Every probe is a phase of `reporter`.
+pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan, Option<Finding>) {
+    let supports = join_all(
+        PROBED_VERSIONS.map(|version| reporter.during(Phase::Version(version), prober.version(version))),
+    )
+    .await;
     let supported = |version: &ProtocolVersion| {
         PROBED_VERSIONS
             .iter()
@@ -99,10 +103,17 @@ pub(crate) async fn scan(prober: &impl Prober) -> (Scan, Option<Finding>) {
         };
         let plan = Plan::for_version(version, highest_legacy);
         let (suites, groups, schemes, renegotiation) = tokio::join!(
-            prober.suites(version),
-            OptionFuture::from(plan.groups.then(|| prober.groups(version))),
-            OptionFuture::from(plan.signature_schemes.then(|| prober.signature_schemes(version))),
-            OptionFuture::from(plan.renegotiation.then(|| prober.renegotiation(version))),
+            reporter.during(Phase::CipherSuites(version), prober.suites(version)),
+            OptionFuture::from(
+                plan.groups.then(|| reporter.during(Phase::Groups(version), prober.groups(version)))
+            ),
+            OptionFuture::from(plan.signature_schemes.then(|| {
+                reporter.during(Phase::SignatureSchemes(version), prober.signature_schemes(version))
+            })),
+            OptionFuture::from(
+                plan.renegotiation
+                    .then(|| reporter.during(Phase::Renegotiation(version), prober.renegotiation(version)))
+            ),
         );
         VersionScan {
             version: CodePoint::version(version.id()),
@@ -206,6 +217,7 @@ mod tests {
     use tls_check_probe::{Alert, Rejection};
 
     use super::*;
+    use crate::progress::{Event, Phase, Reporter};
     use ProtocolVersion::{Ssl3, Tls10, Tls11, Tls12, Tls13};
 
     /// Canned answers per version; records every probe as `"<probe> <version>"`. Every probe takes one
@@ -309,7 +321,7 @@ mod tests {
         let fake = Fake::supporting(&[Ssl3, Tls10, Tls11, Tls12, Tls13]);
         let start = tokio::time::Instant::now();
 
-        let (scan, finding) = scan(&fake).await;
+        let (scan, finding) = scan(&fake, Reporter::new(None, None)).await;
 
         // one round of version probes, then one round of enumerations
         assert_eq!(start.elapsed(), Duration::from_secs(2));
@@ -350,10 +362,49 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn every_probe_is_a_phase_of_the_endpoint() {
+        let fake = Fake::supporting(&[Tls12, Tls13]);
+        let (sink, events) = crate::progress::tests::collecting();
+        let ip = [192, 0, 2, 1].into();
+
+        scan(&fake, Reporter::new(Some(&sink), Some(ip))).await;
+
+        let events = events.lock().unwrap();
+        crate::progress::tests::assert_balanced(&events);
+        assert!(events.iter().all(|p| p.endpoint == Some(ip)), "{events:?}");
+        let mut started: Vec<_> = events
+            .iter()
+            .filter_map(|p| match p.event {
+                Event::Started(phase) => Some(format!("{phase:?}")),
+                _ => None,
+            })
+            .collect();
+        started.sort();
+        let mut expected: Vec<_> = PROBED_VERSIONS
+            .map(|v| format!("{:?}", Phase::Version(v)))
+            .into_iter()
+            .chain(
+                [
+                    Phase::CipherSuites(Tls12),
+                    Phase::CipherSuites(Tls13),
+                    Phase::Groups(Tls12),
+                    Phase::Groups(Tls13),
+                    Phase::SignatureSchemes(Tls12),
+                    Phase::SignatureSchemes(Tls13),
+                    Phase::Renegotiation(Tls12),
+                ]
+                .map(|phase| format!("{phase:?}")),
+            )
+            .collect();
+        expected.sort();
+        assert_eq!(started, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn groups_and_renegotiation_of_the_highest_version_before_tls13() {
         let fake = Fake::supporting(&[Tls10, Tls11]);
 
-        let (scan, _) = scan(&fake).await;
+        let (scan, _) = scan(&fake, Reporter::new(None, None)).await;
 
         let calls = fake.calls();
         let probed: Vec<_> =
@@ -379,7 +430,7 @@ mod tests {
         );
         fake.versions.insert(Tls11, VersionSupport::Failed("connect: refused".into()));
 
-        let (scan, finding) = scan(&fake).await;
+        let (scan, finding) = scan(&fake, Reporter::new(None, None)).await;
 
         let ssl3 = version_scan(&scan, Ssl3);
         assert_eq!(ssl3.support, Support::NotSupported);
@@ -435,7 +486,7 @@ mod tests {
             Ok(RenegotiationCompression { secure_renegotiation: false, compression_method: 1 }),
         );
 
-        let (scan, finding) = scan(&fake).await;
+        let (scan, finding) = scan(&fake, Reporter::new(None, None)).await;
 
         assert_eq!(finding, None);
         let tls12 = version_scan(&scan, Tls12);
@@ -478,7 +529,7 @@ mod tests {
         );
         fake.renegotiation.insert(Tls12, Err("reset".into()));
 
-        let (scan, finding) = scan(&fake).await;
+        let (scan, finding) = scan(&fake, Reporter::new(None, None)).await;
 
         assert_eq!(
             finding.unwrap().detail.as_deref(),
