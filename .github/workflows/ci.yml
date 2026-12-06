@@ -39,3 +39,23 @@ jobs:
           tool: just@1.59.0,cargo-deny@0.22.3,cargo-about@0.9.3,cargo-tarpaulin@0.37.6
 
       - run: just check
+
+  containers:
+    name: just test-containers
+    # docker compose is preinstalled on the GitHub-hosted Linux runners only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: just@1.59.0
+
+      - run: just test-containers
