@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 - Initial release of `tls-check`, a TLS configuration checker CLI with sectioned, colored human output and `--json` output (versioned format with generated JSON Schemas)
+- License texts (`LICENSE-MIT`, `LICENSE-APACHE`, dual `MIT OR Apache-2.0`) in the repository and in every release archive
 - Quick-run checks: DNS resolution (A/AAAA), TCP connect, TLS handshake capture, and a `kx.no_pq` warning when no post-quantum group is negotiated
 - Certificate checks: chain parsing (unparseable certificates kept as placeholders instead of failing the check), hostname match, expiry (`--warn-days`/`--crit-days`), key and signature strength, chain structure rules, and trust validation against the system store, Mozilla roots or `--ca-file`
 - `tls.bad_signature` critical finding when the handshake signature fails

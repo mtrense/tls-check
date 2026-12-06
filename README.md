@@ -234,7 +234,7 @@ All tasks run through [`just`](https://github.com/casey/just); CI uses the same 
 | `just coverage` | Coverage via tarpaulin, fails below 90 % |
 | `just check` | Format check, lint, deny, test and coverage — run before pushing |
 | `just dist <target>` | Release archive for one target in `target/dist/` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`); the static Linux binaries are cross-compiled with [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and need `zig` |
-| `just dist-check <target>` | Smoke-test a `dist` archive (static linking, `--version` incl. the commit hash, a live check of `example.com`; Linux binaries run in a container, needs docker) |
+| `just dist-check <target>` | Smoke-test a `dist` archive (README and license files, static linking, `--version` incl. the commit hash, a live check of `example.com`; Linux binaries run in a container, needs docker) |
 | `just dist-all` | `dist` and `dist-check` for every target (macOS host) |
 | `just checksums` | Write and verify `target/dist/SHA256SUMS` over the archives there |
 | `just release-check-tag <tag>` | Fail unless the tag (e.g. `v0.1.0`) matches the package version |
@@ -242,3 +242,9 @@ All tasks run through [`just`](https://github.com/casey/just); CI uses the same 
 | `just lint-workflows` | `actionlint` and `zizmor` over the GitHub Actions workflows |
 
 Releases: bump the version in `Cargo.toml`, add its section to `CHANGELOG.md`, commit, then push a tag `v<version>`; the `Release` workflow checks that the tag matches the version and has a `CHANGELOG.md` section, builds and checks all four archives and creates a draft GitHub release with them, `SHA256SUMS` and that section as notes, to be published by hand.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option. Both texts are included in the release archives.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
