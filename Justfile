@@ -138,6 +138,15 @@ release-check-tag tag:
     [ "{{tag}}" = "v$version" ] || { echo "tag {{tag}} does not match package version $version (expected v$version)" >&2; exit 1; }
     echo "ok: {{tag}}"
 
+# Print the CHANGELOG.md section body for a tag (e.g. v0.1.0), without its heading; fail if missing or empty
+release-notes tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="{{tag}}"
+    notes=$(awk -v h="## [${tag#v}]" 'index($0, "## [") == 1 { f = index($0, h) == 1; next } f' CHANGELOG.md | sed '/./,$!d')
+    [ -n "$notes" ] || { echo "no CHANGELOG.md section for ${tag#v}" >&2; exit 1; }
+    printf '%s\n' "$notes"
+
 # Lint the GitHub Actions workflows (needs actionlint and zizmor, not run by `check`/CI)
 lint-workflows:
     actionlint .github/workflows/*.yml

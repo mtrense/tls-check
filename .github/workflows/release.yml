@@ -1,8 +1,8 @@
 name: Release
 
 # A pushed tag v<version> builds the four release archives, smoke-tests each one (`just dist-check`) and
-# creates a draft GitHub release with the archives and SHA256SUMS. A manual run builds and checks the
-# archives only (uploaded as workflow artifacts), without a release.
+# creates a draft GitHub release with the archives and SHA256SUMS, its notes taken from the tag's CHANGELOG.md
+# section. A manual run builds and checks the archives only (uploaded as workflow artifacts), without a release.
 on:
   push:
     tags: ["v*"]
@@ -37,6 +37,11 @@ jobs:
           tool: just@1.59.0
 
       - run: just release-check-tag "$TAG"
+        env:
+          TAG: ${{ github.ref_name }}
+
+      - name: CHANGELOG.md has a section for the tag
+        run: just release-notes "$TAG"
         env:
           TAG: ${{ github.ref_name }}
 
@@ -123,8 +128,12 @@ jobs:
 
       - run: just checksums
 
+      - run: just release-notes "$TAG" > "$RUNNER_TEMP/notes.md"
+        env:
+          TAG: ${{ github.ref_name }}
+
       - name: Create draft release
-        run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes target/dist/*.tar.gz target/dist/SHA256SUMS
+        run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" target/dist/*.tar.gz target/dist/SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
