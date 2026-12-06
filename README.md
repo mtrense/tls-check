@@ -243,7 +243,7 @@ All tasks run through [`just`](https://github.com/casey/just); CI uses the same 
 | `just release-notes <tag>` | Print the `CHANGELOG.md` section of a tag (used as release notes) |
 | `just lint-workflows` | `actionlint` and `zizmor` over the GitHub Actions workflows |
 
-Releases: bump the version in `Cargo.toml`, turn `## [Unreleased]` in `CHANGELOG.md` into `## [<version>] - <date>` (`just check` fails until it is), refresh the Mozilla roots and notices (`cargo update -p webpki-roots && just third-party-licenses`), commit, then push a tag `v<version>`; the `Release` workflow checks that the tag matches the version and has a `CHANGELOG.md` section, builds and checks all four archives and creates a draft GitHub release with them, `SHA256SUMS` and that section as notes, to be published by hand.
+Releases: bump the version in `Cargo.toml`, turn `## [Unreleased]` in `CHANGELOG.md` into `## [<version>] - <date>` (`just check` fails until it is), refresh the Mozilla roots and notices (`cargo update -p webpki-roots && just third-party-licenses`), commit, then push a tag `v<version>`; the `Release` workflow checks that the tag matches the version and has a `CHANGELOG.md` section, builds and checks all four archives and publishes a GitHub release with them, `SHA256SUMS` and that section as notes.
 
 ## License
 

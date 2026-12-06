@@ -77,3 +77,18 @@ fn test_containers_covers_every_container_test_file() {
     found.sort();
     assert_eq!(found, ["cli", "probe"], "container test files changed: update this test and the recipe");
 }
+
+/// Tag pushes publish the release directly (no draft to publish by hand); `gh release create`
+/// uploads the assets to a hidden draft itself and publishes it once all are attached.
+#[test]
+fn release_workflow_publishes_directly() {
+    let release = workspace_file(".github/workflows/release.yml");
+    let create: Vec<&str> = release.lines().filter(|l| l.contains("gh release create")).collect();
+    assert_eq!(create.len(), 1, "release.yml must create the release exactly once: {create:?}");
+    assert!(!create[0].contains("--draft"), "release.yml creates a draft: {}", create[0]);
+    assert!(create[0].contains("--verify-tag"), "release.yml must only release pushed tags: {}", create[0]);
+    let readme = workspace_file("README.md");
+    let releases =
+        readme.lines().find(|l| l.starts_with("Releases:")).expect("README has no `Releases:` paragraph");
+    assert!(!releases.contains("draft"), "README still describes a draft release: {releases}");
+}

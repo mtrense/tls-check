@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+- The release workflow publishes the GitHub release directly on a version tag instead of creating a draft
+
 ## [0.1.1] - 2026-12-06
 
 ### Added
