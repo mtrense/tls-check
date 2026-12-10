@@ -4,7 +4,7 @@
 //! worst cap. The same risk found on several addresses caps once. `A+` needs no cap at all and every checked
 //! endpoint serving HSTS with a `max-age` of at least [`hsts::MIN_MAX_AGE`] (so only HTTP targets get it).
 
-use tls_check_model::{DnssecStatus, Endpoint, Finding, FindingId, Grade, GradeCap, Report, Severity};
+use tls_check_model::{Check, DnssecStatus, Endpoint, Finding, FindingId, Grade, GradeCap, Report};
 
 use crate::hsts;
 
@@ -38,24 +38,14 @@ pub(crate) fn apply(report: &mut Report) {
 
 /// The best grade the report can get with `finding`; `None` if it does not cap (`OK`, most `INFO`).
 ///
-/// `CRIT` caps at `F`; `WARN` at `C` for TLS 1.0/1.1, at `A-` for the "modern best practice" warnings (no TLS
-/// 1.3, no post-quantum key exchange, missing, invalid or short HSTS) and at `B` otherwise; a failed HSTS request
-/// at `A` (no `A+` without a policy). `dane.insecure` does not cap when the DNSSEC status is indeterminate
-/// (`dnssec` of the report's DANE lookup): the local resolver may merely strip the DNSSEC records.
+/// The rule is the catalog's ([`Check::grade_cap`]), except that `dane.insecure` does not cap when the DNSSEC
+/// status is indeterminate (`dnssec` of the report's DANE lookup): the local resolver may merely strip the
+/// DNSSEC records.
 fn cap(finding: &Finding, dnssec: Option<DnssecStatus>) -> Option<Grade> {
-    use FindingId as Id;
-    match (finding.severity, finding.id) {
-        (Severity::Crit, _) => Some(Grade::F),
-        (Severity::Info, Id::HstsRequestFailed) => Some(Grade::A),
-        (Severity::Ok | Severity::Info, _) => None,
-        (Severity::Warn, Id::ProtoLegacyTls) => Some(Grade::C),
-        (
-            Severity::Warn,
-            Id::ProtoNoTls13 | Id::KxNoPq | Id::HstsShortMaxAge | Id::HstsMissing | Id::HstsInvalid,
-        ) => Some(Grade::AMinus),
-        (Severity::Warn, Id::DaneInsecure) if dnssec.is_none_or(|d| d == DnssecStatus::Indeterminate) => None,
-        (Severity::Warn, _) => Some(Grade::B),
+    if finding.id == FindingId::DaneInsecure && dnssec.is_none_or(|d| d == DnssecStatus::Indeterminate) {
+        return None;
     }
+    Check::of(finding.id).grade_cap(finding.severity)
 }
 
 #[cfg(test)]
@@ -63,7 +53,8 @@ mod tests {
     use std::time::Duration;
 
     use tls_check_model::{
-        CheckedEndpoint, CodePoint, Dane, ErrorInfo, ErrorKind, FailedEndpoint, Handshake, Hsts, Target,
+        CheckedEndpoint, CodePoint, Dane, ErrorInfo, ErrorKind, FailedEndpoint, Handshake, Hsts, Severity,
+        Target,
     };
 
     use super::*;

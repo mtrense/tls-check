@@ -926,15 +926,15 @@
         },
         {
           "const": "ocsp.query_failed",
-          "description": "`INFO`: the OCSP responder could not be queried (unreachable, HTTP error, timeout)."
+          "description": "`INFO`: the OCSP responder could not be queried (unreachable, HTTP error, timeout) (online only)."
         },
         {
           "const": "crl.invalid",
-          "description": "`WARN`: a downloaded CRL is unusable: malformed, issued by another CA, wrongly signed, outside its\n validity period, not covering the leaf or of an unsupported kind (e.g. delta CRL)."
+          "description": "`WARN`: a downloaded CRL is unusable: malformed, issued by another CA, wrongly signed, outside its\n validity period, not covering the leaf or of an unsupported kind (e.g. delta CRL) (online only)."
         },
         {
           "const": "crl.fetch_failed",
-          "description": "`INFO`: a CRL could not be downloaded (unreachable, HTTP error, timeout, too large, not `http://`)."
+          "description": "`INFO`: a CRL could not be downloaded (unreachable, HTTP error, timeout, too large, not `http://`) (online only)."
         },
         {
           "const": "ct.no_scts",

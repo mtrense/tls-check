@@ -116,12 +116,12 @@ finding_ids! {
     OcspInvalid = "ocsp.invalid",
     /// `WARN`: the OCSP responder states that it does not know the leaf certificate.
     OcspUnknown = "ocsp.unknown",
-    /// `INFO`: the OCSP responder could not be queried (unreachable, HTTP error, timeout).
+    /// `INFO`: the OCSP responder could not be queried (unreachable, HTTP error, timeout) (online only).
     OcspQueryFailed = "ocsp.query_failed",
     /// `WARN`: a downloaded CRL is unusable: malformed, issued by another CA, wrongly signed, outside its
-    /// validity period, not covering the leaf or of an unsupported kind (e.g. delta CRL).
+    /// validity period, not covering the leaf or of an unsupported kind (e.g. delta CRL) (online only).
     CrlInvalid = "crl.invalid",
-    /// `INFO`: a CRL could not be downloaded (unreachable, HTTP error, timeout, too large, not `http://`).
+    /// `INFO`: a CRL could not be downloaded (unreachable, HTTP error, timeout, too large, not `http://`) (online only).
     CrlFetchFailed = "crl.fetch_failed",
     /// `INFO`: the leaf certificate is trusted by the Mozilla roots but no SCT was found (embedded or in the
     /// stapled OCSP response; SCTs sent in the TLS extension are not seen); browsers require SCTs for publicly

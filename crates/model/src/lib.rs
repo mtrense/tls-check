@@ -1,5 +1,6 @@
 //! Shared data types for tls-check. No I/O.
 
+pub mod catalog;
 pub mod finding_id;
 pub mod registry;
 pub mod report;
@@ -7,6 +8,7 @@ pub mod schema;
 pub mod starttls;
 pub mod target;
 
+pub use catalog::{Check, Condition, Mode};
 pub use finding_id::{FindingId, UnknownFindingId};
 pub use report::{
     AltName, Caa, CaaIssuer, CaaRecord, Certificate, ChainEntry, CheckedEndpoint, ClientAuthRequest,
