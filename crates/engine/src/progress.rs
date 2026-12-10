@@ -97,6 +97,11 @@ impl ProgressSink {
     pub fn new(sink: impl Fn(Progress) + Send + Sync + 'static) -> Self {
         ProgressSink(Arc::new(sink))
     }
+
+    /// Delivers `progress` to the sink (the engine does this; useful to test a sink).
+    pub fn call(&self, progress: Progress) {
+        (self.0)(progress);
+    }
 }
 
 impl fmt::Debug for ProgressSink {
@@ -128,7 +133,7 @@ impl<'a> Reporter<'a> {
 
     pub(crate) fn emit(&self, event: Event) {
         if let Some(sink) = self.sink {
-            (sink.0)(Progress { endpoint: self.endpoint, event });
+            sink.call(Progress { endpoint: self.endpoint, event });
         }
     }
 

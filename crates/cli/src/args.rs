@@ -114,6 +114,14 @@ pub struct Args {
     /// Disable colored output (also honors NO_COLOR and is automatic when not a terminal)
     #[arg(long, action = ArgAction::SetTrue)]
     pub no_color: bool,
+
+    /// Show live progress on stderr, also when stderr is not a terminal (default: only on a terminal)
+    #[arg(long, conflicts_with = "no_progress")]
+    pub progress: bool,
+
+    /// Never show live progress
+    #[arg(long)]
+    pub no_progress: bool,
 }
 
 /// Default `--crit-days`; the engine shortens it for short-lived certificates.
@@ -237,6 +245,7 @@ mod tests {
         let a = parse(&["example.com"]).unwrap();
         assert_eq!(a.target, "example.com:443".parse().unwrap());
         assert!(!a.full && !a.quick && !a.offline && !a.json && !a.all_ips && !a.no_color);
+        assert!(!a.progress && !a.no_progress);
         assert_eq!(a.timeout, Duration::from_secs(10));
         assert_eq!(a.max_connections, tls_check_engine::DEFAULT_MAX_CONNECTIONS);
         assert_eq!(a.crit_days, None);
@@ -328,6 +337,8 @@ mod tests {
     fn remaining_flags() {
         let a = parse(&["--quick", "--online", "--all-ips", "-4", "--no-sni", "--no-starttls", "x"]).unwrap();
         assert!(a.quick && a.online && a.all_ips && a.ipv4 && a.no_sni && a.no_starttls);
+        assert!(parse(&["--progress", "x"]).unwrap().progress);
+        assert!(parse(&["--no-progress", "x"]).unwrap().no_progress);
         assert_eq!(a.starttls_mode(), StartTlsMode::Off);
         let a = parse(&["--ip", "192.0.2.10", "example.com"]).unwrap();
         assert_eq!(a.ip, Some("192.0.2.10".parse().unwrap()));
@@ -366,6 +377,7 @@ mod tests {
             &["--starttls", "smtp", "--no-starttls", "x"],
             &["--ip", "192.0.2.1", "--all-ips", "x"],
             &["--ip", "192.0.2.1", "-4", "x"],
+            &["--progress", "--no-progress", "x"],
         ] {
             assert_eq!(kind(args), ErrorKind::ArgumentConflict, "{args:?}");
         }

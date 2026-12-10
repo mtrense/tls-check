@@ -82,6 +82,8 @@ The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1
 | `--warn-days <n>` | Warn when the certificate expires in fewer than `n` days (overrides the relative default) |
 | `--crit-days <n>` | Critical when the certificate expires in fewer than `n` days (default `3`, or ⅙ of the lifetime for short-lived certificates) |
 | `--no-color` | Disable colored output (also honors `NO_COLOR` and is automatic when not a terminal) |
+| `--progress` | Show live progress (running phases and connections per address) on stderr even when stderr is not a terminal; it is then printed as plain lines, one per change, at most once a second (default: shown only when stderr is a terminal, also with `--json`, and cleared before the report is written) |
+| `--no-progress` | Never show live progress |
 
 ### STARTTLS
 

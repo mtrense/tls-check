@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+- Live progress on stderr (running phases and connections per address), shown when stderr is a terminal and cleared before the report; `--progress` forces it as plain lines, `--no-progress` turns it off
+
 ## [0.2.0] - 2026-12-06
 
 ### Changed

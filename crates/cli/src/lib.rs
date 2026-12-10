@@ -3,7 +3,8 @@
 //! Contains no TLS logic; everything is delegated to `tls-check-engine`.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
+use std::time::Duration;
 
 use clap::Parser;
 use clap::error::ErrorKind;
@@ -15,6 +16,7 @@ pub mod args;
 mod build_info;
 mod duration;
 pub mod exit;
+mod progress;
 mod render;
 
 pub use args::Args;
@@ -25,21 +27,59 @@ pub use exit::Exit;
 ///
 /// Human output is colored when the process's stdout supports it (a terminal, `NO_COLOR` unset or
 /// `0`, `TERM` not `dumb`; `FORCE_COLOR`/`CLICOLOR_FORCE` force it) and `--no-color` is not given.
-pub fn run<I, T>(command_line: I, out: &mut impl Write, err: &mut impl Write) -> Exit
+/// Live progress goes to `err` when stderr is a terminal (`TERM` not `dumb`) or `--progress` is given,
+/// unless `--no-progress` is.
+pub fn run<I, T>(command_line: I, out: &mut impl Write, err: &mut (impl Write + Send)) -> Exit
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let terminal_color = supports_color::on(supports_color::Stream::Stdout).is_some();
-    run_with(command_line, out, err, terminal_color, tls_check_engine::quick_blocking)
+    let console = Console {
+        stdout_color: supports_color::on(supports_color::Stream::Stdout).is_some(),
+        stderr_terminal: std::io::stderr().is_terminal()
+            && std::env::var_os("TERM").is_none_or(|t| t != "dumb"),
+        stderr_color: supports_color::on(supports_color::Stream::Stderr).is_some(),
+        progress_interval: None,
+    };
+    run_with(command_line, out, err, console, tls_check_engine::quick_blocking)
 }
 
-/// [`run`] with color support and the check itself injected, so tests need no terminal or network.
+/// What the process's output streams support; injected so tests need no terminal.
+#[derive(Debug, Clone, Copy, Default)]
+struct Console {
+    stdout_color: bool,
+    /// Stderr is a terminal that understands cursor control.
+    stderr_terminal: bool,
+    stderr_color: bool,
+    /// Progress redraw interval; `None` for the defaults ([`PROGRESS_INTERVAL`], [`PLAIN_PROGRESS_INTERVAL`]).
+    progress_interval: Option<Duration>,
+}
+
+/// Progress redraw interval on a terminal.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// Progress update interval without a terminal (`--progress`): each change is a new line.
+const PLAIN_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// `--progress` / `--no-progress`: how to show progress, if at all.
+fn progress_style(args: &Args, console: Console) -> Option<progress::Style> {
+    if args.no_progress || !(args.progress || console.stderr_terminal) {
+        return None;
+    }
+    let interactive = console.stderr_terminal;
+    let default = if interactive { PROGRESS_INTERVAL } else { PLAIN_PROGRESS_INTERVAL };
+    Some(progress::Style {
+        interactive,
+        color: interactive && console.stderr_color && !args.no_color,
+        interval: console.progress_interval.unwrap_or(default),
+    })
+}
+
+/// [`run`] with the console and the check itself injected, so tests need no terminal or network.
 fn run_with<I, T>(
     command_line: I,
     out: &mut impl Write,
-    err: &mut impl Write,
-    terminal_color: bool,
+    err: &mut (impl Write + Send),
+    console: Console,
     check: impl FnOnce(&Target, &Options) -> Result<Report, CheckError>,
 ) -> Exit
 where
@@ -64,7 +104,7 @@ where
         return Exit::Usage;
     }
 
-    let options = Options {
+    let mut options = Options {
         timeout: args.timeout,
         expiry: ExpiryThresholds { warn_days: args.warn_days, crit_days: args.crit_days },
         ca_file: args.ca_file.clone(),
@@ -85,12 +125,17 @@ where
         policy: args.policy(),
         progress: None,
     };
-    match check(&args.target, &options) {
+    let style = progress_style(&args, console);
+    let result = progress::with_progress(style, &args.target.to_string(), err, |sink| {
+        options.progress = sink;
+        check(&args.target, &options)
+    });
+    match result {
         Ok(report) => {
             let _ = if args.json {
                 render::json(&report, out)
             } else {
-                render::human(&report, terminal_color && !args.no_color, out)
+                render::human(&report, console.stdout_color && !args.no_color, out)
             };
             Exit::from_worst_severity(report.worst_severity())
         }
@@ -191,7 +236,8 @@ mod tests {
     ) -> (Exit, String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let command_line = std::iter::once("tls-check").chain(args.iter().copied());
-        let exit = run_with(command_line, &mut out, &mut err, terminal_color, check);
+        let console = Console { stdout_color: terminal_color, ..Console::default() };
+        let exit = run_with(command_line, &mut out, &mut err, console, check);
         (exit, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
@@ -207,6 +253,93 @@ mod tests {
                 check_capture_with_terminal(args, terminal_color, |_, _| Ok(report_with(&[Severity::Warn])));
             assert_eq!(out.contains('\x1b'), colored, "{args:?} terminal_color={terminal_color}: {out:?}");
         }
+    }
+
+    fn console_capture(
+        args: &[&str],
+        console: Console,
+        check: impl FnOnce(&Target, &Options) -> Result<Report, CheckError>,
+    ) -> (Exit, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let command_line = std::iter::once("tls-check").chain(args.iter().copied());
+        let exit = run_with(command_line, &mut out, &mut err, console, check);
+        (exit, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn parse(args: &[&str]) -> Args {
+        Args::try_parse_from(std::iter::once("tls-check").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn progress_follows_the_stderr_terminal_and_the_flags() {
+        let terminal = Console { stderr_terminal: true, stderr_color: true, ..Console::default() };
+        let pipe = Console::default();
+        let style = |interactive, color, ms| {
+            Some(progress::Style { interactive, color, interval: Duration::from_millis(ms) })
+        };
+        for (args, console, expected) in [
+            (&["x"][..], terminal, style(true, true, 100)),
+            (&["--json", "x"], terminal, style(true, true, 100)),
+            (&["--no-color", "x"], terminal, style(true, false, 100)),
+            (&["x"], Console { stderr_color: false, ..terminal }, style(true, false, 100)),
+            (&["--no-progress", "x"], terminal, None),
+            (&["x"], pipe, None),
+            (&["--json", "x"], pipe, None),
+            (&["--progress", "x"], pipe, style(false, false, 1000)),
+            (&["--progress", "x"], Console { stderr_color: true, ..pipe }, style(false, false, 1000)),
+            (&["--progress", "x"], terminal, style(true, true, 100)),
+        ] {
+            assert_eq!(progress_style(&parse(args), console), expected, "{args:?} {console:?}");
+        }
+        let fast = Console { progress_interval: Some(Duration::from_millis(5)), ..terminal };
+        assert_eq!(progress_style(&parse(&["x"]), fast).unwrap().interval, Duration::from_millis(5));
+    }
+
+    #[test]
+    fn progress_sink_is_passed_to_the_check_only_when_progress_is_shown() {
+        for (args, console, expected) in [
+            (&["x"][..], Console { stderr_terminal: true, ..Console::default() }, true),
+            (&["x"], Console::default(), false),
+            (&["--progress", "x"], Console::default(), true),
+        ] {
+            let (exit, _, _) = console_capture(args, console, |_, options| {
+                assert_eq!(options.progress.is_some(), expected, "{args:?}");
+                Ok(report_with(&[]))
+            });
+            assert_eq!(exit, Exit::Ok);
+        }
+    }
+
+    #[test]
+    fn progress_is_cleared_before_the_report_and_the_error() {
+        use tls_check_engine::progress::{Event, Phase, Progress};
+        let console = Console {
+            stderr_terminal: true,
+            progress_interval: Some(Duration::from_millis(1)),
+            ..Console::default()
+        };
+        let busy = |options: &Options| {
+            options
+                .progress
+                .as_ref()
+                .unwrap()
+                .call(Progress { endpoint: None, event: Event::Started(Phase::Dns) });
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let (exit, out, err) = console_capture(&["example.com"], console, |_, options| {
+            busy(options);
+            Ok(report_with(&[]))
+        });
+        assert_eq!(exit, Exit::Ok);
+        assert!(out.starts_with("Connection\n"), "{out:?}");
+        assert!(err.contains("example.com:443: DNS"), "{err:?}");
+        assert!(err.ends_with("\r\x1b[J"), "{err:?}");
+        let (exit, _, err) = console_capture(&["nope.example"], console, |_, options| {
+            busy(options);
+            Err(CheckError::Dns(DnsError::NxDomain { name: "nope.example".into() }))
+        });
+        assert_eq!(exit, Exit::CheckFailed);
+        assert!(err.ends_with("\r\x1b[Jerror: DNS: 'nope.example' does not exist (NXDOMAIN)\n"), "{err:?}");
     }
 
     fn report_with(severities: &[Severity]) -> Report {
