@@ -52,6 +52,7 @@ The target host is always contacted. `--offline` guarantees that **no other** ho
 
 ```
 tls-check [<options>] <hostname>[:<port>]
+tls-check --list-checks [--quick | --full] [--offline] [--json]
 ```
 
 The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1]:443`. Internationalized hostnames (`bücher.de`, also for `--sni`) are converted to their punycode form (`xn--bcher-kva.de`, IDNA/UTS 46), which is used for DNS, SNI, certificate verification and in the report.
@@ -84,6 +85,7 @@ The port defaults to `443`. IPv6 literals are written in brackets: `[2001:db8::1
 | `--no-color` | Disable colored output (also honors `NO_COLOR` and is automatic when not a terminal) |
 | `--progress` | Show live progress (running phases and connections per address) on stderr even when stderr is not a terminal; it is then printed as plain lines, one per change, at most once a second (default: shown only when stderr is a terminal, also with `--json`, and cleared before the report is written) |
 | `--no-progress` | Never show live progress |
+| `--list-checks` | List every check (finding ID) with its severities, modes and conditions instead of checking a target (no target given, exit code `0`); `--quick`/`--full` and `--offline` filter, `--json` prints JSON; other options are ignored. See [Findings and severities](#findings-and-severities) |
 
 ### STARTTLS
 
@@ -141,36 +143,36 @@ Every check produces a finding with one of four severities:
 
 Examples of findings:
 
-| Finding | Severity |
-|---|---|
-| Certificate expired, not yet valid, hostname mismatch, untrusted chain, expired or not yet valid intermediate certificate sent | `CRIT` |
-| Missing intermediate certificate (chain does not validate as sent) | `CRIT` |
-| Certificate revoked | `CRIT` |
-| Certificate expires in fewer than 3 days (⅙ of the lifetime if that is less, e.g. for 6-day certificates) | `CRIT` |
-| Less than ⅓ of the certificate's total lifetime remaining | `WARN` |
-| SSLv3 enabled, NULL/EXPORT/anonymous/RC4/DES cipher suites, DH parameters ≤ 1024 bit, TLS compression (CRIME), no secure renegotiation (RFC 5746) (full mode) | `CRIT` |
-| TLS 1.0 / 1.1 enabled, 3DES or other 64-bit block ciphers, cipher suites without forward secrecy, CBC suites with SSLv3/TLS 1.0 (BEAST), DH parameters < 2048 bit (full mode) | `WARN` |
-| TLS 1.3 not supported (full mode) | `WARN` |
-| Handshake signature schemes with MD5/SHA-1/SHA-224 accepted (full mode; `INFO` if the server prefers stronger ones) | `WARN` |
-| No post-quantum hybrid key exchange (`X25519MLKEM768`) | `WARN` |
-| RSA/DSA key < 2048 bit, EC key < 256 bit, SHA-1/MD5/MD2 signature on a non-root certificate, self-signed leaf certificate (`INFO` if it is installed as a trust anchor), certificate that cannot be parsed | `CRIT` |
-| Server on a STARTTLS port does not offer STARTTLS | `CRIT` |
-| TLS handshake with a current TLS library fails (full mode; outside full mode the check fails with exit code `3`) | `CRIT` |
-| With `--all-ips`: an address cannot be checked while others can, addresses negotiate different protocol versions | `WARN` |
-| Handshake signature does not verify against the leaf certificate's key (server uses a key that does not belong to its certificate) | `CRIT` |
-| Missing intermediate certificate that could be fetched via AIA (online mode), wrong chain order, certificate sent that does not belong to the chain | `WARN` |
-| EC key on a curve other than P-256, P-384 or P-521 | `WARN` |
-| SCTs do not satisfy Chrome's CT policy (publicly trusted certificates, online mode), SCT list cannot be parsed | `WARN` |
-| Trusted by the system store but not by Mozilla (or vice versa) | `WARN` |
-| CAA record does not permit the actual issuer | `WARN` |
-| DANE/TLSA records do not match the chain (DNSSEC-secure records; `WARN` otherwise), DNSSEC validation of the TLSA records fails (bogus) | `CRIT` |
-| TLSA records not DNSSEC-secure (unsigned zone, or the status cannot be determined because the resolver does not pass DNSSEC records) | `WARN` |
-| No or invalid HSTS header, or `max-age` below 6 months (full mode, HTTP only) | `WARN` |
-| OCSP response invalid (stapled or from the responder), responder does not know the certificate, downloaded CRL invalid | `WARN` |
-| No stapled OCSP response (certificate names a responder), OCSP responder unreachable, CRL download failed, no SCTs (publicly trusted certificates, online mode), SCT from a log not in the CT log list, CT log list download failed, CAA lookup or CCADB download failed, issuer not in CCADB's CAA identifiers, TLSA lookup failed, only unusable TLSA records | `INFO` |
-| Root certificate or a duplicate certificate sent, system trust store unavailable, one address family's DNS query failed, some addresses unreachable before one connected, addresses with different cipher suites or leaf certificates (`--all-ips`), incomplete scan (full mode), HSTS request failed (full mode) | `INFO` |
+| Finding | Severity | IDs |
+|---|---|---|
+| Certificate expired, not yet valid, hostname mismatch, untrusted chain, expired or not yet valid intermediate certificate sent | `CRIT` | `cert.expired`, `cert.not_yet_valid`, `cert.hostname_mismatch`, `cert.untrusted`, `cert.intermediate_expired`, `cert.intermediate_not_yet_valid` |
+| Missing intermediate certificate (chain does not validate as sent) | `CRIT` | `cert.chain_incomplete` |
+| Certificate revoked | `CRIT` | `cert.revoked` |
+| Certificate expires in fewer than 3 days (⅙ of the lifetime if that is less, e.g. for 6-day certificates) | `CRIT` | `cert.expires_soon` |
+| Less than ⅓ of the certificate's total lifetime remaining | `WARN` | `cert.expires_soon` |
+| SSLv3 enabled, NULL/EXPORT/anonymous/RC4/DES cipher suites, DH parameters ≤ 1024 bit, TLS compression (CRIME), no secure renegotiation (RFC 5746) (full mode) | `CRIT` | `proto.sslv3`, `cipher.insecure`, `kx.weak_dh`, `tls.compression`, `tls.insecure_renegotiation` |
+| TLS 1.0 / 1.1 enabled, 3DES or other 64-bit block ciphers, cipher suites without forward secrecy, CBC suites with SSLv3/TLS 1.0 (BEAST), DH parameters < 2048 bit (full mode) | `WARN` | `proto.legacy_tls`, `cipher.block64`, `cipher.no_forward_secrecy`, `cipher.beast`, `kx.weak_dh` |
+| TLS 1.3 not supported (full mode) | `WARN` | `proto.no_tls13` |
+| Handshake signature schemes with MD5/SHA-1/SHA-224 accepted (full mode; `INFO` if the server prefers stronger ones) | `WARN` | `sig.weak_scheme` |
+| No post-quantum hybrid key exchange (`X25519MLKEM768`) | `WARN` | `kx.no_pq` |
+| RSA/DSA key < 2048 bit, EC key < 256 bit, SHA-1/MD5/MD2 signature on a non-root certificate, self-signed leaf certificate (`INFO` if it is installed as a trust anchor), certificate that cannot be parsed | `CRIT` | `cert.weak_key`, `cert.weak_signature`, `cert.self_signed`, `cert.unparseable` |
+| Server on a STARTTLS port does not offer STARTTLS | `CRIT` | `starttls.not_offered` |
+| TLS handshake with a current TLS library fails (full mode; outside full mode the check fails with exit code `3`) | `CRIT` | `tls.handshake_failed` |
+| With `--all-ips`: an address cannot be checked while others can, addresses negotiate different protocol versions | `WARN` | `ip.failed`, `ip.version_mismatch` |
+| Handshake signature does not verify against the leaf certificate's key (server uses a key that does not belong to its certificate) | `CRIT` | `tls.bad_signature` |
+| Missing intermediate certificate that could be fetched via AIA (online mode), wrong chain order, certificate sent that does not belong to the chain | `WARN` | `cert.chain_incomplete`, `cert.chain_order`, `cert.chain_extra` |
+| EC key on a curve other than P-256, P-384 or P-521 | `WARN` | `cert.uncommon_curve` |
+| SCTs do not satisfy Chrome's CT policy (publicly trusted certificates, online mode), SCT list cannot be parsed | `WARN` | `ct.policy_not_met`, `ct.malformed` |
+| Trusted by the system store but not by Mozilla (or vice versa) | `WARN` | `cert.trust_mismatch` |
+| CAA record does not permit the actual issuer | `WARN` | `caa.not_permitted` |
+| DANE/TLSA records do not match the chain (DNSSEC-secure records; `WARN` otherwise), DNSSEC validation of the TLSA records fails (bogus) | `CRIT` | `dane.mismatch`, `dane.bogus` |
+| TLSA records not DNSSEC-secure (unsigned zone, or the status cannot be determined because the resolver does not pass DNSSEC records) | `WARN` | `dane.insecure` |
+| No or invalid HSTS header, or `max-age` below 6 months (full mode, HTTP only) | `WARN` | `hsts.missing`, `hsts.invalid`, `hsts.short_max_age` |
+| OCSP response invalid (stapled or from the responder), responder does not know the certificate, downloaded CRL invalid | `WARN` | `ocsp.invalid`, `ocsp.unknown`, `crl.invalid` |
+| No stapled OCSP response (certificate names a responder), OCSP responder unreachable, CRL download failed, no SCTs (publicly trusted certificates, online mode), SCT from a log not in the CT log list, CT log list download failed, CAA lookup or CCADB download failed, issuer not in CCADB's CAA identifiers, TLSA lookup failed, only unusable TLSA records | `INFO` | `ocsp.not_stapled`, `ocsp.query_failed`, `crl.fetch_failed`, `ct.no_scts`, `ct.unknown_log`, `ct.log_list_failed`, `caa.lookup_failed`, `caa.identifiers_failed`, `caa.unknown_issuer`, `dane.lookup_failed`, `dane.unusable` |
+| Root certificate or a duplicate certificate sent, system trust store unavailable, one address family's DNS query failed, some addresses unreachable before one connected, addresses with different cipher suites or leaf certificates (`--all-ips`), incomplete scan (full mode), HSTS request failed (full mode) | `INFO` | `cert.root_sent`, `cert.chain_duplicate`, `cert.system_store_unavailable`, `dns.partial_failure`, `tcp.unreachable_address`, `ip.cipher_mismatch`, `ip.leaf_mismatch`, `scan.incomplete`, `hsts.request_failed` |
 
-Each finding carries a stable machine-readable ID (e.g. `cert.expired`, `kx.no_pq`) shown in the human output and in the `id` field of the JSON output; the complete list with descriptions is `FindingId` in `crates/model/src/finding_id.rs`.
+Each finding carries a stable machine-readable ID (e.g. `cert.expired`, `kx.no_pq`) shown in the human output and in the `id` field of the JSON output. `tls-check --list-checks` lists all of them, grouped by area, with their possible severities, the modes they can occur in (`QUICK`, `FULL`), whether they need third-party lookups (`ONLINE`) and further conditions (e.g. HTTP targets, STARTTLS, `--all-ips`); `--quick`/`--full` and `--offline` restrict the list to the checks that can occur in that mode, `--json` prints it as JSON with each finding's description and grade caps ([`schema/catalog.schema.json`](schema/catalog.schema.json)).
 
 ### JSON output
 

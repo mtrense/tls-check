@@ -17,11 +17,17 @@ use crate::duration::parse_duration;
 #[allow(clippy::struct_excessive_bools, reason = "independent CLI flags")]
 #[allow(clippy::doc_markdown, reason = "doc comments are rendered as plain --help text")]
 #[derive(Debug, Parser)]
-#[command(name = "tls-check", version = env!("TLS_CHECK_VERSION"), about, max_term_width = 100)]
+#[command(
+    name = "tls-check",
+    version = env!("TLS_CHECK_VERSION"),
+    about,
+    max_term_width = 100,
+    override_usage = "tls-check [OPTIONS] <TARGET>\n       tls-check --list-checks [--quick | --full] [--offline] [--json]"
+)]
 pub struct Args {
     /// Target to check: <hostname>[:<port>], <ip>[:<port>] or [<ipv6>]:<port> (port defaults to 443)
-    #[arg(value_name = "TARGET", value_parser = parse_target)]
-    pub target: Target,
+    #[arg(value_name = "TARGET", value_parser = parse_target, required_unless_present = "list_checks")]
+    pub target: Option<Target>,
 
     /// One handshake, one IP (default)
     #[arg(long, conflicts_with = "full")]
@@ -122,6 +128,10 @@ pub struct Args {
     /// Never show live progress
     #[arg(long)]
     pub no_progress: bool,
+
+    /// List the checks and their findings instead of checking a target (filtered by --quick/--full and --offline; --json for JSON)
+    #[arg(long, conflicts_with = "target")]
+    pub list_checks: bool,
 }
 
 /// Default `--crit-days`; the engine shortens it for short-lived certificates.
@@ -176,7 +186,7 @@ impl Args {
             return Err("--alpn: empty protocol name in the list".into());
         }
         // An IP-literal target is not resolved, so a filter excluding its family would leave nothing.
-        if let (Some(family), Host::Ip(ip)) = (self.family(), &self.target.host) {
+        if let (Some(family), Some(Target { host: Host::Ip(ip), .. })) = (self.family(), &self.target) {
             let target_family = if ip.is_ipv4() { Family::Ipv4 } else { Family::Ipv6 };
             if family != target_family {
                 let flag = if family == Family::Ipv4 { "-4" } else { "-6" };
@@ -243,7 +253,8 @@ mod tests {
     #[test]
     fn defaults() {
         let a = parse(&["example.com"]).unwrap();
-        assert_eq!(a.target, "example.com:443".parse().unwrap());
+        assert_eq!(a.target, Some("example.com:443".parse().unwrap()));
+        assert!(!a.list_checks);
         assert!(!a.full && !a.quick && !a.offline && !a.json && !a.all_ips && !a.no_color);
         assert!(!a.progress && !a.no_progress);
         assert_eq!(a.timeout, Duration::from_secs(10));
@@ -299,8 +310,19 @@ mod tests {
         assert_eq!(a.ca_file, Some(PathBuf::from("ca.pem")));
         assert_eq!(a.timeout, Duration::from_millis(500));
         assert_eq!((a.warn_days, a.crit_days), (Some(30), Some(7)));
-        assert_eq!(a.target.port, 8443);
+        assert_eq!(a.target.as_ref().unwrap().port, 8443);
         assert!(a.validate().is_ok());
+    }
+
+    #[test]
+    fn list_checks_needs_no_target_and_takes_none() {
+        let a = parse(&["--list-checks"]).unwrap();
+        assert!(a.list_checks);
+        assert_eq!(a.target, None);
+        let a = parse(&["--list-checks", "--full", "--offline", "--json"]).unwrap();
+        assert!(a.list_checks && a.full && a.offline && a.json);
+        assert_eq!(kind(&["--list-checks", "example.com"]), ErrorKind::ArgumentConflict);
+        assert_eq!(kind(&[]), ErrorKind::MissingRequiredArgument);
     }
 
     #[test]

@@ -17,6 +17,17 @@ fn help_exits_0() {
 }
 
 #[test]
+fn list_checks_needs_no_target_and_exits_0() {
+    let out = tls_check(&["--list-checks", "--full", "--offline", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stderr, b"");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON catalog");
+    let ids: Vec<_> = json["checks"].as_array().expect("checks").iter().map(|c| c["id"].clone()).collect();
+    assert!(ids.contains(&"hsts.missing".into()), "{ids:?}");
+    assert!(!ids.contains(&"caa.not_permitted".into()), "{ids:?}");
+}
+
+#[test]
 fn invalid_port_exits_4_with_clear_message() {
     let out = tls_check(&["foo:bar"]);
     assert_eq!(out.status.code(), Some(4));

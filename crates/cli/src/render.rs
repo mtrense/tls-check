@@ -9,9 +9,9 @@ use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
 use tls_check_model::{
-    Caa, ChainEntry, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, Enumeration, ErrorReport, Finding,
-    FindingId, Grade, Preference, Renegotiation, Report, Revocation, RevocationStatus, Scan, SctSource,
-    Severity, Support, Target, TlsaRecord,
+    Caa, ChainEntry, Check, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, Enumeration, ErrorReport,
+    Finding, FindingId, Grade, Mode, Preference, Renegotiation, Report, Revocation, RevocationStatus, Scan,
+    SctSource, Severity, Support, Target, TlsaRecord,
 };
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
@@ -529,6 +529,76 @@ fn findings(p: &Painter, findings: &[Finding], out: &mut impl Write) -> io::Resu
     Ok(())
 }
 
+/// Writes the check catalog (`--list-checks`): a header, the checks grouped by area (in order of first
+/// appearance) with id, severities, marks for the modes and whether third-party lookups are needed, and the
+/// title with the conditions as a note in brackets; then a footer with the count and the `filters` that selected them.
+pub(crate) fn checks(
+    checks: &[Check],
+    filters: &[&str],
+    color: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    const SEVERITY_WIDTH: usize = 11;
+    let p = Painter { color };
+    let id_width = checks.iter().map(|c| c.id.as_str().len()).max().unwrap_or(0).max("ID".len() - 2);
+    writeln!(
+        out,
+        "{:<width$}{:<SEVERITY_WIDTH$}{:<6}{:<5}{:<8}TITLE",
+        "ID",
+        "SEVERITY",
+        "QUICK",
+        "FULL",
+        "ONLINE",
+        width = id_width + 3,
+    )?;
+    let mut areas: Vec<&str> = Vec::new();
+    for check in checks {
+        if !areas.contains(&check.area()) {
+            areas.push(check.area());
+        }
+    }
+    let mark = |set: bool| if set { "✓" } else { "" };
+    for area in areas {
+        writeln!(out)?;
+        p.heading(out, area)?;
+        for check in checks.iter().filter(|c| c.area() == area) {
+            let plain_width = check.severities.iter().map(|s| s.to_string().len() + 1).sum::<usize>() - 1;
+            let severities: Vec<_> =
+                check.severities.iter().map(|&s| p.paint(&s.to_string(), severity_style(s))).collect();
+            let conditions: Vec<_> = check.conditions.iter().map(|c| c.description()).collect();
+            let note = if conditions.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", p.paint(&format!("[{}]", conditions.join("; ")), Style::new().dimmed()))
+            };
+            writeln!(
+                out,
+                "  {:<id_width$} {}{:pad$}{:<6}{:<5}{:<8}{}{note}",
+                check.id.as_str(),
+                severities.join("/"),
+                "",
+                mark(check.modes.contains(&Mode::Quick)),
+                mark(check.modes.contains(&Mode::Full)),
+                mark(check.online),
+                check.title,
+                pad = SEVERITY_WIDTH.saturating_sub(plain_width),
+            )?;
+        }
+    }
+    writeln!(out)?;
+    let total = FindingId::ALL.len();
+    let count = if checks.len() == total && filters.is_empty() {
+        format!("{total} checks")
+    } else {
+        format!("{} of {total} checks", checks.len())
+    };
+    let filters = if filters.is_empty() { String::new() } else { format!(" ({})", filters.join(" ")) };
+    writeln!(
+        out,
+        "{count}{filters}. ONLINE: needs third-party lookups (never with --offline); [...]: conditions."
+    )
+}
+
 /// Applies styles only when colors are enabled.
 struct Painter {
     color: bool,
@@ -582,7 +652,7 @@ mod tests {
 
     use time::OffsetDateTime;
     use tls_check_model::{
-        AltName, CaaIssuer, CaaRecord, Certificate, ClientAuthRequest, CodePoint, CtLog, CtLogState,
+        AltName, CaaIssuer, CaaRecord, Certificate, Check, ClientAuthRequest, CodePoint, CtLog, CtLogState,
         DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate, FindingId,
         Fingerprints, Grade, GradeCap, Handshake, Hsts, Preference, PublicKey, Renegotiation,
         RevocationSource, Scan, Sct, Support, TlsaRecord, TrustResult, TrustStoreKind,
@@ -1106,6 +1176,45 @@ mod tests {
     #[test]
     fn json_full_report() {
         insta::assert_snapshot!(render_json(&full_report()));
+    }
+
+    fn render_checks(checks: &[Check], filters: &[&str], color: bool) -> String {
+        let mut out = Vec::new();
+        self::checks(checks, filters, color, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn human_check_catalog() {
+        insta::assert_snapshot!(render_checks(&Check::all().collect::<Vec<_>>(), &[], false));
+    }
+
+    #[test]
+    fn human_check_catalog_filtered() {
+        let checks = [Check::of(FindingId::KxNoPq), Check::of(FindingId::CertTrustMismatch)];
+        let out = render_checks(&checks, &["--quick", "--offline"], false);
+        assert_eq!(
+            out,
+            "\
+ID                    SEVERITY   QUICK FULL ONLINE  TITLE
+
+kx
+  kx.no_pq            WARN       ✓     ✓            No post-quantum key exchange
+
+cert
+  cert.trust_mismatch WARN       ✓     ✓            Trust stores disagree [without --ca-file]
+
+2 of 66 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
+"
+        );
+    }
+
+    #[test]
+    fn colored_check_catalog() {
+        let out = render_checks(&[Check::of(FindingId::KxWeakDh)], &[], true);
+        assert!(out.contains(&format!("\n{}\n", "kx".style(Style::new().bold()))), "{out:?}");
+        let crit = "CRIT".style(Style::new().bold().red()).to_string();
+        assert!(out.contains(&format!("{}/{crit}  ", "WARN".style(Style::new().yellow()))), "{out:?}");
     }
 
     #[test]

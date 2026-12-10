@@ -9,7 +9,7 @@ use std::time::Duration;
 use clap::Parser;
 use clap::error::ErrorKind;
 use tls_check_engine::{CheckError, ExpiryThresholds, Options, Sni};
-use tls_check_model::{Report, Target};
+use tls_check_model::{Catalog, Check, Mode, Report, Target};
 
 pub mod args;
 #[cfg(test)] // the code runs in build.rs; included here for its tests
@@ -99,6 +99,13 @@ where
             return Exit::Usage;
         }
     };
+    if args.list_checks {
+        let _ = list_checks(&args, console.stdout_color && !args.no_color, out);
+        return Exit::Ok;
+    }
+    let Some(target) = args.target.clone() else {
+        unreachable!("clap requires a target without --list-checks");
+    };
     if let Err(msg) = args.validate() {
         let _ = writeln!(err, "error: {msg}");
         return Exit::Usage;
@@ -126,9 +133,9 @@ where
         progress: None,
     };
     let style = progress_style(&args, console);
-    let result = progress::with_progress(style, &args.target.to_string(), err, |sink| {
+    let result = progress::with_progress(style, &target.to_string(), err, |sink| {
         options.progress = sink;
-        check(&args.target, &options)
+        check(&target, &options)
     });
     match result {
         Ok(report) => {
@@ -142,11 +149,31 @@ where
         Err(e) => {
             let _ = writeln!(err, "error: {e}");
             if args.json {
-                let _ = render::json_error(&args.target, &e, out);
+                let _ = render::json_error(&target, &e, out);
             }
             Exit::CheckFailed
         }
     }
+}
+
+/// `--list-checks`: the catalog entries that can trigger with `--quick`/`--full` (both without either) and
+/// `--offline`, as a table or (`--json`) a [`Catalog`].
+fn list_checks(args: &Args, color: bool, out: &mut impl Write) -> std::io::Result<()> {
+    let mode = match (args.quick, args.full) {
+        (true, _) => Some(Mode::Quick),
+        (_, true) => Some(Mode::Full),
+        _ => None,
+    };
+    let online = !args.offline;
+    let checks: Vec<_> =
+        Check::all().filter(|c| mode.map_or(online || !c.online, |mode| c.runs_in(mode, online))).collect();
+    if args.json {
+        serde_json::to_writer_pretty(&mut *out, &Catalog::new(checks))?;
+        return writeln!(out);
+    }
+    let flags = [(args.quick, "--quick"), (args.full, "--full"), (args.offline, "--offline")];
+    let filters: Vec<_> = flags.iter().filter(|(set, _)| *set).map(|&(_, flag)| flag).collect();
+    render::checks(&checks, &filters, color, out)
 }
 
 #[cfg(test)]
@@ -170,7 +197,10 @@ mod tests {
         let (exit, out, err) = run_capture(&["--help"]);
         assert_eq!(exit, Exit::Ok);
         assert!(
-            out.starts_with("Inspect the TLS setup of live systems\n\nUsage: tls-check [OPTIONS] <TARGET>"),
+            out.starts_with(
+                "Inspect the TLS setup of live systems\n\nUsage: tls-check [OPTIONS] <TARGET>\n       tls-check \
+                 --list-checks [--quick | --full] [--offline] [--json]\n"
+            ),
             "{out}"
         );
         assert!(out.contains("--starttls <PROTO>"), "{out}");
@@ -207,6 +237,64 @@ mod tests {
             assert_eq!(out, "");
             assert!(err.starts_with("error: "), "{err}");
         }
+    }
+
+    fn list_checks(args: &[&str]) -> (Exit, String, String) {
+        let args: Vec<_> = std::iter::once("--list-checks").chain(args.iter().copied()).collect();
+        check_capture(&args, |_, _| panic!("--list-checks must not run a check"))
+    }
+
+    #[test]
+    fn list_checks_prints_the_whole_catalog() {
+        let (exit, out, err) = list_checks(&[]);
+        assert_eq!(exit, Exit::Ok);
+        assert_eq!(err, "");
+        for id in FindingId::ALL {
+            assert!(out.contains(&format!("  {id} ")), "{id} missing in {out}");
+        }
+        assert!(out.contains(&format!("{} checks", FindingId::ALL.len())), "{out}");
+        assert!(!out.contains('\x1b'), "{out:?}");
+    }
+
+    #[test]
+    fn list_checks_filters_by_mode_and_network() {
+        let shown = |args: &[&str], id: FindingId| list_checks(args).1.contains(&format!("  {id} "));
+        assert!(shown(&["--full"], FindingId::HstsMissing));
+        assert!(!shown(&["--quick"], FindingId::HstsMissing));
+        assert!(!shown(&["--full"], FindingId::TcpUnreachableAddress));
+        assert!(shown(&["--quick"], FindingId::TcpUnreachableAddress));
+        assert!(shown(&[], FindingId::CaaNotPermitted));
+        assert!(!shown(&["--offline"], FindingId::CaaNotPermitted));
+        assert!(!shown(&["--full", "--offline"], FindingId::CaaNotPermitted));
+        assert!(shown(&["--full", "--offline"], FindingId::CertExpired));
+        let (_, out, _) = list_checks(&["--full", "--offline"]);
+        let expected = Check::all().filter(|c| c.runs_in(Mode::Full, false)).count();
+        assert!(
+            out.contains(&format!("{expected} of {} checks (--full --offline)", FindingId::ALL.len())),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn list_checks_json_is_the_catalog() {
+        let (exit, out, _) = list_checks(&["--json", "--offline"]);
+        assert_eq!(exit, Exit::Ok);
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let expected = serde_json::to_value(Catalog::new(Check::all().filter(|c| !c.online))).unwrap();
+        assert_eq!(json, expected);
+        assert!(out.ends_with("}\n"));
+    }
+
+    #[test]
+    fn list_checks_is_colored_like_the_report() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let console = Console { stdout_color: true, ..Console::default() };
+        let exit =
+            run_with(["tls-check", "--list-checks"], &mut out, &mut err, console, |_, _| unreachable!());
+        assert_eq!(exit, Exit::Ok);
+        assert!(String::from_utf8(out).unwrap().contains('\x1b'));
+        let (_, out, _) = list_checks(&["--no-color"]);
+        assert!(!out.contains('\x1b'));
     }
 
     #[test]

@@ -1,0 +1,107 @@
+---
+source: crates/cli/src/render.rs
+expression: "render_checks(&Check::all().collect::<Vec<_>>(), &[], false)"
+---
+ID                                SEVERITY   QUICK FULL ONLINE  TITLE
+
+dns
+  dns.partial_failure             INFO       ✓     ✓            DNS lookup of one address family failed [host name targets]
+
+tcp
+  tcp.unreachable_address         INFO       ✓                  Addresses unreachable [host name targets; several addresses, without --all-ips]
+
+starttls
+  starttls.not_offered            CRIT       ✓     ✓            STARTTLS not offered [STARTTLS]
+
+ip
+  ip.failed                       WARN       ✓     ✓            Address could not be checked [host name targets; every address checked (--all-ips or --full)]
+  ip.version_mismatch             WARN       ✓     ✓            Addresses negotiate different protocol versions [host name targets; every address checked (--all-ips or --full)]
+  ip.cipher_mismatch              INFO       ✓     ✓            Addresses negotiate different cipher suites [host name targets; every address checked (--all-ips or --full)]
+  ip.leaf_mismatch                INFO       ✓     ✓            Addresses present different leaf certificates [host name targets; every address checked (--all-ips or --full)]
+
+kx
+  kx.no_pq                        WARN       ✓     ✓            No post-quantum key exchange
+  kx.weak_dh                      WARN/CRIT        ✓            Weak DH parameters (Logjam)
+
+tls
+  tls.bad_signature               CRIT       ✓     ✓            Handshake signature does not verify
+  tls.handshake_failed            CRIT             ✓            TLS handshake failed
+  tls.compression                 CRIT             ✓            TLS compression enabled (CRIME)
+  tls.insecure_renegotiation      CRIT             ✓            Secure renegotiation not supported
+
+cert
+  cert.unparseable                CRIT       ✓     ✓            Certificate cannot be parsed
+  cert.hostname_mismatch          CRIT       ✓     ✓            Certificate does not match the host name
+  cert.expired                    CRIT       ✓     ✓            Certificate expired
+  cert.not_yet_valid              CRIT       ✓     ✓            Certificate not yet valid
+  cert.expires_soon               WARN/CRIT  ✓     ✓            Certificate expires soon
+  cert.weak_key                   CRIT       ✓     ✓            Weak certificate key
+  cert.uncommon_curve             WARN       ✓     ✓            Uncommon certificate key curve
+  cert.weak_signature             CRIT       ✓     ✓            Weak certificate signature
+  cert.self_signed                INFO/CRIT  ✓     ✓            Leaf certificate is self-signed
+  cert.chain_order                WARN       ✓     ✓            Certificate chain is not in order
+  cert.chain_extra                WARN       ✓     ✓            Unrelated certificate in the chain
+  cert.chain_duplicate            INFO       ✓     ✓            Certificate sent more than once
+  cert.root_sent                  INFO       ✓     ✓            Root certificate sent
+  cert.intermediate_expired       CRIT       ✓     ✓            Chain certificate expired
+  cert.intermediate_not_yet_valid CRIT       ✓     ✓            Chain certificate not yet valid
+  cert.system_store_unavailable   INFO       ✓     ✓            System trust store unavailable [without --ca-file]
+  cert.trust_mismatch             WARN       ✓     ✓            Trust stores disagree [without --ca-file]
+  cert.chain_incomplete           WARN/CRIT  ✓     ✓            Issuer certificate missing from the chain
+  cert.untrusted                  CRIT       ✓     ✓            Certificate chain is not trusted
+  cert.revoked                    CRIT       ✓     ✓            Certificate revoked
+
+ocsp
+  ocsp.not_stapled                INFO       ✓     ✓            No stapled OCSP response
+  ocsp.invalid                    WARN       ✓     ✓            OCSP response is invalid
+  ocsp.unknown                    WARN       ✓     ✓            OCSP responder does not know the certificate
+  ocsp.query_failed               INFO       ✓     ✓    ✓       OCSP responder could not be queried
+
+crl
+  crl.invalid                     WARN       ✓     ✓    ✓       CRL is invalid
+  crl.fetch_failed                INFO       ✓     ✓    ✓       CRL could not be downloaded
+
+ct
+  ct.no_scts                      INFO       ✓     ✓            No SCTs [publicly trusted leaf (not with --ca-file)]
+  ct.malformed                    WARN       ✓     ✓            SCT list cannot be parsed
+  ct.unknown_log                  INFO       ✓     ✓    ✓       SCT from an unknown CT log
+  ct.policy_not_met               WARN       ✓     ✓    ✓       SCTs do not satisfy the CT policy [publicly trusted leaf (not with --ca-file)]
+  ct.log_list_failed              INFO       ✓     ✓    ✓       CT log list could not be downloaded
+
+caa
+  caa.not_permitted               WARN       ✓     ✓    ✓       CAA records do not permit the issuer [host name targets; publicly trusted leaf (not with --ca-file)]
+  caa.unknown_issuer              INFO       ✓     ✓    ✓       Certificate issuer has no known CAA identity [host name targets; publicly trusted leaf (not with --ca-file)]
+  caa.lookup_failed               INFO       ✓     ✓    ✓       CAA records could not be looked up [host name targets]
+  caa.identifiers_failed          INFO       ✓     ✓    ✓       CAA identifiers could not be downloaded [host name targets]
+
+dane
+  dane.mismatch                   WARN/CRIT  ✓     ✓    ✓       No TLSA record matches the certificate chain [host name targets]
+  dane.insecure                   WARN       ✓     ✓    ✓       TLSA records are not DNSSEC-secure [host name targets]
+  dane.bogus                      CRIT       ✓     ✓    ✓       TLSA records fail DNSSEC validation [host name targets]
+  dane.unusable                   INFO       ✓     ✓    ✓       No usable TLSA records [host name targets]
+  dane.lookup_failed              INFO       ✓     ✓    ✓       TLSA records could not be looked up [host name targets]
+
+scan
+  scan.incomplete                 INFO             ✓            Full scan incomplete
+
+proto
+  proto.sslv3                     CRIT             ✓            SSLv3 supported (POODLE)
+  proto.legacy_tls                WARN             ✓            TLS 1.0/1.1 supported
+  proto.no_tls13                  WARN             ✓            TLS 1.3 not supported
+
+cipher
+  cipher.insecure                 CRIT             ✓            Insecure cipher suites accepted
+  cipher.block64                  WARN             ✓            64-bit block cipher suites accepted (SWEET32)
+  cipher.no_forward_secrecy       WARN             ✓            Cipher suites without forward secrecy accepted
+  cipher.beast                    WARN             ✓            CBC cipher suites with SSLv3/TLS 1.0 (BEAST)
+
+sig
+  sig.weak_scheme                 INFO/WARN        ✓            Weak handshake signature schemes accepted
+
+hsts
+  hsts.missing                    WARN             ✓            No HSTS header [HTTP targets]
+  hsts.invalid                    WARN             ✓            Invalid HSTS header [HTTP targets]
+  hsts.short_max_age              WARN             ✓            HSTS max-age below 6 months [HTTP targets]
+  hsts.request_failed             INFO             ✓            HSTS not checked [HTTP targets]
+
+66 checks. ONLINE: needs third-party lookups (never with --offline); [...]: conditions.

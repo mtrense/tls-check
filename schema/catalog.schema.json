@@ -1,0 +1,455 @@
+{
+  "$defs": {
+    "CatalogEntry": {
+      "description": "One entry of [`Catalog`]: a [`Check`] with its derived properties.",
+      "properties": {
+        "area": {
+          "description": "The id's prefix, e.g. `cert` for `cert.expired`.",
+          "type": "string"
+        },
+        "conditions": {
+          "description": "Further preconditions, all of which must hold.",
+          "items": {
+            "$ref": "#/$defs/Condition"
+          },
+          "type": "array"
+        },
+        "description": {
+          "description": "Severity and meaning (the finding id's description in the report schema).",
+          "type": "string"
+        },
+        "grade_caps": {
+          "description": "The best grade a full-mode report can get with the finding, per severity that caps (`OK` and most\n`INFO` findings do not).",
+          "items": {
+            "$ref": "#/$defs/SeverityCap"
+          },
+          "type": "array"
+        },
+        "id": {
+          "$ref": "#/$defs/FindingId"
+        },
+        "modes": {
+          "description": "The modes it can trigger in.",
+          "items": {
+            "$ref": "#/$defs/Mode"
+          },
+          "type": "array"
+        },
+        "online": {
+          "description": "Whether it needs third-party lookups, i.e. never appears with `--offline`.",
+          "type": "boolean"
+        },
+        "severities": {
+          "description": "The severities the finding can have, from harmless to critical.",
+          "items": {
+            "$ref": "#/$defs/Severity"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "Short title (the findings' titles may be more specific).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "area",
+        "title",
+        "description",
+        "severities",
+        "modes",
+        "online",
+        "conditions",
+        "grade_caps"
+      ],
+      "type": "object"
+    },
+    "Condition": {
+      "description": "A precondition (besides mode and network policy) for a finding to be possible at all.",
+      "oneOf": [
+        {
+          "const": "host_name",
+          "description": "The target is a host name (not an IP address).",
+          "type": "string"
+        },
+        {
+          "const": "first_reachable",
+          "description": "The host name resolves to several addresses and `--all-ips` is not given: the first reachable\naddress is checked.",
+          "type": "string"
+        },
+        {
+          "const": "all_addresses",
+          "description": "Every address is checked (`--all-ips`, always in full mode).",
+          "type": "string"
+        },
+        {
+          "const": "start_tls",
+          "description": "The connection is upgraded with STARTTLS.",
+          "type": "string"
+        },
+        {
+          "const": "http_target",
+          "description": "The target is an HTTP server (HTTPS port or no STARTTLS).",
+          "type": "string"
+        },
+        {
+          "const": "default_trust_stores",
+          "description": "The default trust stores are used (no `--ca-file`).",
+          "type": "string"
+        },
+        {
+          "const": "publicly_trusted",
+          "description": "The leaf certificate is publicly trusted (by the Mozilla roots, so not with `--ca-file`).",
+          "type": "string"
+        }
+      ]
+    },
+    "FindingId": {
+      "description": "Stable machine-readable identifier of a finding.",
+      "oneOf": [
+        {
+          "const": "dns.partial_failure",
+          "description": "`INFO`: one address family's DNS query failed while the other returned addresses."
+        },
+        {
+          "const": "tcp.unreachable_address",
+          "description": "`INFO`: some addresses could not be connected to before one succeeded."
+        },
+        {
+          "const": "starttls.not_offered",
+          "description": "`CRIT`: the server does not offer the STARTTLS upgrade (capability not advertised, upgrade command\n refused, IMAP `PREAUTH`, LDAP `resultCode` other than 0, PostgreSQL `N`); the address is reported as\n failed, there is no handshake."
+        },
+        {
+          "const": "ip.failed",
+          "description": "`WARN`: with `--all-ips`, an address could not be checked (connect or handshake failed) while others\n could."
+        },
+        {
+          "const": "ip.version_mismatch",
+          "description": "`WARN`: with `--all-ips`, addresses negotiate different protocol versions."
+        },
+        {
+          "const": "ip.cipher_mismatch",
+          "description": "`INFO`: with `--all-ips`, addresses negotiate different cipher suites."
+        },
+        {
+          "const": "ip.leaf_mismatch",
+          "description": "`INFO`: with `--all-ips`, addresses present different leaf certificates."
+        },
+        {
+          "const": "kx.no_pq",
+          "description": "`WARN`: no post-quantum (ML-KEM based) key exchange group negotiated."
+        },
+        {
+          "const": "tls.bad_signature",
+          "description": "`CRIT`: the server's handshake signature does not verify against the leaf certificate's key."
+        },
+        {
+          "const": "tls.handshake_failed",
+          "description": "`CRIT`: full mode: the TLS handshake with a current TLS library (rustls: TLS 1.2 and 1.3, modern\n cipher suites) failed, so current clients cannot connect; the address is reported as failed, with the\n raw prober's scan of what the server does accept. Outside full mode this aborts the check (exit code 3)."
+        },
+        {
+          "const": "cert.unparseable",
+          "description": "`CRIT`: a certificate of the presented chain could not be parsed."
+        },
+        {
+          "const": "cert.hostname_mismatch",
+          "description": "`CRIT`: the leaf certificate's SANs do not cover the target host."
+        },
+        {
+          "const": "cert.expired",
+          "description": "`CRIT`: the leaf certificate has expired."
+        },
+        {
+          "const": "cert.not_yet_valid",
+          "description": "`CRIT`: the leaf certificate is not valid yet."
+        },
+        {
+          "const": "cert.expires_soon",
+          "description": "`WARN` or `CRIT` (depending on the threshold crossed): the leaf certificate expires soon."
+        },
+        {
+          "const": "cert.weak_key",
+          "description": "`CRIT`: RSA/DSA key below 2048 bit or EC key below 256 bit."
+        },
+        {
+          "const": "cert.uncommon_curve",
+          "description": "`WARN`: EC key on a curve other than P-256, P-384 or P-521."
+        },
+        {
+          "const": "cert.weak_signature",
+          "description": "`CRIT`: certificate signed with SHA-1, MD5 or MD2."
+        },
+        {
+          "const": "cert.self_signed",
+          "description": "`CRIT` (`INFO` when the leaf is installed as a trust anchor): the leaf certificate is self-signed."
+        },
+        {
+          "const": "cert.chain_order",
+          "description": "`WARN`: the chain is not sent in issuing order."
+        },
+        {
+          "const": "cert.chain_extra",
+          "description": "`WARN`: a certificate sent does not belong to the chain."
+        },
+        {
+          "const": "cert.chain_duplicate",
+          "description": "`INFO`: a certificate is sent more than once."
+        },
+        {
+          "const": "cert.root_sent",
+          "description": "`INFO`: the root certificate is sent (unnecessary)."
+        },
+        {
+          "const": "cert.intermediate_expired",
+          "description": "`CRIT`: an intermediate or root certificate sent has expired."
+        },
+        {
+          "const": "cert.intermediate_not_yet_valid",
+          "description": "`CRIT`: an intermediate or root certificate sent is not valid yet."
+        },
+        {
+          "const": "cert.system_store_unavailable",
+          "description": "`INFO`: the system trust store could not be loaded; only the Mozilla roots were used."
+        },
+        {
+          "const": "cert.trust_mismatch",
+          "description": "`WARN`: some trust stores trust the chain, others do not."
+        },
+        {
+          "const": "cert.chain_incomplete",
+          "description": "`CRIT`: the issuer of the topmost certificate sent is missing (no path to a trusted root); `WARN` if\n downloading it via AIA (online) completed the chain."
+        },
+        {
+          "const": "cert.untrusted",
+          "description": "`CRIT`: the chain is not trusted by any trust store used."
+        },
+        {
+          "const": "cert.revoked",
+          "description": "`CRIT`: the leaf certificate is revoked (stated by a verified OCSP response or CRL)."
+        },
+        {
+          "const": "ocsp.not_stapled",
+          "description": "`INFO`: the leaf certificate names an OCSP responder, but the server staples no OCSP response."
+        },
+        {
+          "const": "ocsp.invalid",
+          "description": "`WARN`: an OCSP response (stapled or from the responder) is unusable: malformed, unsuccessful, not\n about the leaf, wrongly signed or outside its validity period."
+        },
+        {
+          "const": "ocsp.unknown",
+          "description": "`WARN`: the OCSP responder states that it does not know the leaf certificate."
+        },
+        {
+          "const": "ocsp.query_failed",
+          "description": "`INFO`: the OCSP responder could not be queried (unreachable, HTTP error, timeout) (online only)."
+        },
+        {
+          "const": "crl.invalid",
+          "description": "`WARN`: a downloaded CRL is unusable: malformed, issued by another CA, wrongly signed, outside its\n validity period, not covering the leaf or of an unsupported kind (e.g. delta CRL) (online only)."
+        },
+        {
+          "const": "crl.fetch_failed",
+          "description": "`INFO`: a CRL could not be downloaded (unreachable, HTTP error, timeout, too large, not `http://`) (online only)."
+        },
+        {
+          "const": "ct.no_scts",
+          "description": "`INFO`: the leaf certificate is trusted by the Mozilla roots but no SCT was found (embedded or in the\n stapled OCSP response; SCTs sent in the TLS extension are not seen); browsers require SCTs for publicly\n trusted certificates."
+        },
+        {
+          "const": "ct.malformed",
+          "description": "`WARN`: the SCT list embedded in the leaf certificate or in the stapled OCSP response cannot be parsed."
+        },
+        {
+          "const": "ct.unknown_log",
+          "description": "`INFO`: an SCT comes from a log that is not in the CT log list (online only)."
+        },
+        {
+          "const": "ct.policy_not_met",
+          "description": "`WARN`: the SCTs of a leaf trusted by the Mozilla roots do not satisfy Chrome's CT policy: too few SCTs\n from logs usable at the time (2, embedded in certificates valid for more than 180 days 3), or not from\n at least two log operators (online only)."
+        },
+        {
+          "const": "ct.log_list_failed",
+          "description": "`INFO`: the CT log list could not be downloaded, so SCTs were not checked against it (online only)."
+        },
+        {
+          "const": "caa.not_permitted",
+          "description": "`WARN`: the target's CAA records do not permit the CA that issued the (publicly trusted) leaf\n certificate; CAs check CAA at issuance, so the records may have changed since, but renewing with this\n CA would fail (online only)."
+        },
+        {
+          "const": "caa.unknown_issuer",
+          "description": "`INFO`: the target has CAA records restricting issuance, but the leaf's issuer is not in CCADB's list\n of CAA identifiers, so it cannot be judged (online only)."
+        },
+        {
+          "const": "caa.lookup_failed",
+          "description": "`INFO`: the CAA records could not be looked up (DNS failure or timeout) (online only)."
+        },
+        {
+          "const": "caa.identifiers_failed",
+          "description": "`INFO`: CCADB's list of CAA identifiers could not be downloaded, so the issuers were not judged against\n the CAA records (online only)."
+        },
+        {
+          "const": "dane.mismatch",
+          "description": "`CRIT` (`WARN` if the TLSA records are not DNSSEC-secure): no usable TLSA record of the target's\n service matches the endpoint's certificate chain; DANE clients (e.g. mail servers delivering via SMTP)\n refuse the connection (online only)."
+        },
+        {
+          "const": "dane.insecure",
+          "description": "`WARN`: the target's service has TLSA records, but they are not DNSSEC-secure (unsigned zone or the\n validation status could not be determined), so DANE clients ignore them (online only)."
+        },
+        {
+          "const": "dane.bogus",
+          "description": "`CRIT`: DNSSEC validation of the TLSA query failed (bogus); validating resolvers answer SERVFAIL, so\n DANE clients cannot connect (online only)."
+        },
+        {
+          "const": "dane.unusable",
+          "description": "`INFO`: the target's service has TLSA records, but none DANE clients can use (unknown usage, selector\n or matching type, or malformed data), so DANE does not apply (online only)."
+        },
+        {
+          "const": "dane.lookup_failed",
+          "description": "`INFO`: the TLSA records could not be looked up (DNS failure or timeout) (online only)."
+        },
+        {
+          "const": "scan.incomplete",
+          "description": "`INFO`: full mode: a protocol version could not be probed or an enumeration (cipher suites, groups,\n signature schemes, renegotiation) stopped early (connection failure, timeout, unexpected answer), so\n the scan results of this endpoint may be incomplete; the absence of a weak setting is not proven."
+        },
+        {
+          "const": "proto.sslv3",
+          "description": "`CRIT`: full mode: the server accepts `SSLv3` (POODLE)."
+        },
+        {
+          "const": "proto.legacy_tls",
+          "description": "`WARN`: full mode: the server accepts TLS 1.0 or 1.1 (deprecated by RFC 8996)."
+        },
+        {
+          "const": "proto.no_tls13",
+          "description": "`WARN`: full mode: the server does not accept TLS 1.3."
+        },
+        {
+          "const": "cipher.insecure",
+          "description": "`CRIT`: full mode: the server accepts cipher suites without encryption (NULL) or server authentication\n (anonymous), export-grade suites (FREAK, Logjam), RC4 or single DES."
+        },
+        {
+          "const": "cipher.block64",
+          "description": "`WARN`: full mode: the server accepts cipher suites with a 64-bit block cipher such as 3DES (SWEET32)."
+        },
+        {
+          "const": "cipher.no_forward_secrecy",
+          "description": "`WARN`: full mode: the server accepts cipher suites with a static key exchange (no forward secrecy)."
+        },
+        {
+          "const": "cipher.beast",
+          "description": "`WARN`: full mode: the server accepts CBC cipher suites with `SSLv3` or TLS 1.0 (BEAST; mitigated in\n current clients)."
+        },
+        {
+          "const": "kx.weak_dh",
+          "description": "`CRIT` (`WARN` from 1025 to 2047 bit): full mode: the DH parameters of DHE cipher suites are shorter\n than 2048 bit (Logjam)."
+        },
+        {
+          "const": "tls.compression",
+          "description": "`CRIT`: full mode: the server compresses TLS records (CRIME)."
+        },
+        {
+          "const": "tls.insecure_renegotiation",
+          "description": "`CRIT`: full mode: the server does not support secure renegotiation (RFC 5746); whether it allows\n renegotiation at all is not tested."
+        },
+        {
+          "const": "sig.weak_scheme",
+          "description": "`WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with\n MD5, SHA-1 or SHA-224 based signature schemes."
+        },
+        {
+          "const": "hsts.missing",
+          "description": "`WARN`: full mode, HTTP targets: the response to `HEAD /` carries no `Strict-Transport-Security`\n header, so browsers do not enforce HTTPS for the host."
+        },
+        {
+          "const": "hsts.invalid",
+          "description": "`WARN`: full mode, HTTP targets: the `Strict-Transport-Security` header is invalid (e.g. no or\n malformed `max-age`, repeated directives); browsers ignore it."
+        },
+        {
+          "const": "hsts.short_max_age",
+          "description": "`WARN`: full mode, HTTP targets: the HSTS `max-age` is shorter than 6 months (180 days); `max-age=0`\n removes the policy."
+        },
+        {
+          "const": "hsts.request_failed",
+          "description": "`INFO`: full mode, HTTP targets: the `HEAD /` request for the HSTS header failed (connection,\n timeout, no HTTP/1.1 response)."
+        }
+      ],
+      "type": "string"
+    },
+    "Grade": {
+      "description": "Overall letter grade (full mode only), ordered from best to worst.",
+      "enum": [
+        "A+",
+        "A",
+        "A-",
+        "B",
+        "C",
+        "F"
+      ],
+      "type": "string"
+    },
+    "Mode": {
+      "description": "The check mode a finding can trigger in.",
+      "oneOf": [
+        {
+          "const": "quick",
+          "description": "The default: one handshake (per address) and the certificate analysis.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "`--full`: additionally the raw prober's scan, every address and HSTS.",
+          "type": "string"
+        }
+      ]
+    },
+    "Severity": {
+      "description": "Severity of a finding, ordered from harmless to critical.",
+      "enum": [
+        "ok",
+        "info",
+        "warn",
+        "crit"
+      ],
+      "type": "string"
+    },
+    "SeverityCap": {
+      "description": "A grade cap of a [`CatalogEntry`]: the finding at `severity` caps the grade at `grade`.",
+      "properties": {
+        "grade": {
+          "$ref": "#/$defs/Grade"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        }
+      },
+      "required": [
+        "severity",
+        "grade"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The catalog as printed by `--list-checks --json`: the selected entries with their area, description and\ngrade caps.",
+  "properties": {
+    "checks": {
+      "description": "The entries, in finding id order (as defined in the code, roughly by area).",
+      "items": {
+        "$ref": "#/$defs/CatalogEntry"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1,
+      "description": "Version of the JSON format (`SCHEMA_VERSION` in the model, shared with the report).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version",
+    "checks"
+  ],
+  "title": "Catalog",
+  "type": "object"
+}

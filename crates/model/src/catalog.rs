@@ -7,7 +7,7 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::{FindingId, Grade, Severity};
+use crate::{FindingId, Grade, SCHEMA_VERSION, Severity};
 use Condition::{
     AllAddresses, DefaultTrustStores, FirstReachable, HostName, HttpTarget, PubliclyTrusted, StartTls,
 };
@@ -320,6 +320,78 @@ impl Check {
     }
 }
 
+/// The catalog as printed by `--list-checks --json`: the selected entries with their area, description and
+/// grade caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Catalog {
+    /// Version of the JSON format (`SCHEMA_VERSION` in the model, shared with the report).
+    #[schemars(extend("const" = SCHEMA_VERSION))]
+    pub schema_version: u32,
+    /// The entries, in finding id order (as defined in the code, roughly by area).
+    pub checks: Vec<CatalogEntry>,
+}
+
+impl Catalog {
+    /// A catalog of the given entries (e.g. [`Check::all`] filtered by [`Check::runs_in`]).
+    pub fn new(checks: impl IntoIterator<Item = Check>) -> Self {
+        Catalog {
+            schema_version: SCHEMA_VERSION,
+            checks: checks.into_iter().map(CatalogEntry::from).collect(),
+        }
+    }
+
+    /// Every entry.
+    pub fn all() -> Self {
+        Catalog::new(Check::all())
+    }
+}
+
+/// One entry of [`Catalog`]: a [`Check`] with its derived properties.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct CatalogEntry {
+    pub id: FindingId,
+    /// The id's prefix, e.g. `cert` for `cert.expired`.
+    pub area: &'static str,
+    /// Short title (the findings' titles may be more specific).
+    pub title: &'static str,
+    /// Severity and meaning (the finding id's description in the report schema).
+    pub description: &'static str,
+    /// The severities the finding can have, from harmless to critical.
+    pub severities: &'static [Severity],
+    /// The modes it can trigger in.
+    pub modes: &'static [Mode],
+    /// Whether it needs third-party lookups, i.e. never appears with `--offline`.
+    pub online: bool,
+    /// Further preconditions, all of which must hold.
+    pub conditions: &'static [Condition],
+    /// The best grade a full-mode report can get with the finding, per severity that caps (`OK` and most
+    /// `INFO` findings do not).
+    pub grade_caps: Vec<SeverityCap>,
+}
+
+/// A grade cap of a [`CatalogEntry`]: the finding at `severity` caps the grade at `grade`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct SeverityCap {
+    pub severity: Severity,
+    pub grade: Grade,
+}
+
+impl From<Check> for CatalogEntry {
+    fn from(check: Check) -> Self {
+        CatalogEntry {
+            id: check.id,
+            area: check.area(),
+            title: check.title,
+            description: check.description(),
+            severities: check.severities,
+            modes: check.modes,
+            online: check.online,
+            conditions: check.conditions,
+            grade_caps: check.grade_caps().map(|(severity, grade)| SeverityCap { severity, grade }).collect(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -458,5 +530,34 @@ mod tests {
         );
         let json = serde_json::to_value(Condition::DefaultTrustStores).unwrap();
         assert_eq!(json, "default_trust_stores");
+    }
+
+    #[test]
+    fn catalog_json_has_area_description_and_grade_caps() {
+        let catalog = Catalog::new([Check::of(FindingId::KxWeakDh), Check::of(FindingId::HstsMissing)]);
+        let json = serde_json::to_value(&catalog).unwrap();
+        assert_eq!(json["schema_version"], SCHEMA_VERSION);
+        assert_eq!(
+            json["checks"][0],
+            serde_json::json!({
+                "id": "kx.weak_dh",
+                "area": "kx",
+                "title": "Weak DH parameters (Logjam)",
+                "description": Check::of(FindingId::KxWeakDh).description(),
+                "severities": ["warn", "crit"],
+                "modes": ["full"],
+                "online": false,
+                "conditions": [],
+                "grade_caps": [{"severity": "warn", "grade": "B"}, {"severity": "crit", "grade": "F"}],
+            })
+        );
+        assert_eq!(json["checks"][1]["conditions"], serde_json::json!(["http_target"]));
+        assert_eq!(json["checks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn catalog_of_everything() {
+        assert_eq!(Catalog::all().checks.len(), FindingId::ALL.len());
+        assert_eq!(Catalog::all().checks[0].id, FindingId::ALL[0]);
     }
 }

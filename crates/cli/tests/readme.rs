@@ -1,12 +1,12 @@
-//! Keeps README.md consistent with the code: options, STARTTLS ports, finding ids, error kinds and
-//! `just` recipes the README lists must exist, and the ones that exist must be listed.
+//! Keeps README.md consistent with the code: options, STARTTLS ports, finding ids (and the findings table
+//! with the check catalog), error kinds and `just` recipes the README lists must exist, and the ones that exist must be listed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use clap::CommandFactory;
 use tls_check::Args;
-use tls_check_model::{FindingId, StartTls};
+use tls_check_model::{Check, FindingId, Severity, StartTls};
 
 fn workspace_file(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(name);
@@ -155,4 +155,56 @@ fn development_table_lists_exactly_the_just_recipes() {
         .filter(|name| name != "default")
         .collect();
     assert_eq!(documented, actual, "README `## Development` vs. Justfile");
+}
+
+fn severity(span: &str) -> Option<Severity> {
+    match span {
+        "OK" => Some(Severity::Ok),
+        "INFO" => Some(Severity::Info),
+        "WARN" => Some(Severity::Warn),
+        "CRIT" => Some(Severity::Crit),
+        _ => None,
+    }
+}
+
+/// The "Examples of findings" table (`| Finding | Severity | IDs |`) covers every catalog entry: each id is
+/// listed in at least one row, the row's severity is one the entry can have, and every severity the entry
+/// can have is named (in backticks) in one of its rows.
+#[test]
+fn findings_table_matches_the_check_catalog() {
+    let readme = readme();
+    let section = section(&readme, "## Findings and severities");
+    let table = section.split("Examples of findings:").nth(1).expect("findings table");
+    let rows: Vec<_> = table
+        .lines()
+        .skip_while(|l| !l.starts_with('|'))
+        .take_while(|l| l.starts_with('|'))
+        .skip(2)
+        .collect();
+    assert_ne!(rows.len(), 0, "no rows");
+    let mut named: BTreeMap<FindingId, BTreeSet<Severity>> = BTreeMap::new();
+    for row in rows {
+        let cells: Vec<_> = row.split('|').map(str::trim).collect();
+        let [_, finding, row_severity, ids, _] = cells[..] else { panic!("row needs 3 cells: {row}") };
+        let row_severity =
+            severity(row_severity.trim_matches('`')).unwrap_or_else(|| panic!("severity: {row}"));
+        let mentioned: BTreeSet<_> = code_spans(finding).into_iter().filter_map(severity).collect();
+        let ids: Vec<FindingId> = code_spans(ids)
+            .into_iter()
+            .map(|id| id.parse().unwrap_or_else(|_| panic!("unknown id {id} in {row}")))
+            .collect();
+        assert!(!ids.is_empty(), "no ids: {row}");
+        for id in ids {
+            let check = Check::of(id);
+            assert!(check.severities.contains(&row_severity), "{id} cannot be {row_severity}: {row}");
+            let entry = named.entry(id).or_default();
+            entry.insert(row_severity);
+            entry.extend(mentioned.iter().filter(|s| check.severities.contains(s)));
+        }
+    }
+    for check in Check::all() {
+        let listed = named.get(&check.id).cloned().unwrap_or_default();
+        let expected: BTreeSet<_> = check.severities.iter().copied().collect();
+        assert_eq!(listed, expected, "README findings table: severities of {}", check.id);
+    }
 }

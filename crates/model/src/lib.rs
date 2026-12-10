@@ -8,7 +8,7 @@ pub mod schema;
 pub mod starttls;
 pub mod target;
 
-pub use catalog::{Check, Condition, Mode};
+pub use catalog::{Catalog, CatalogEntry, Check, Condition, Mode, SeverityCap};
 pub use finding_id::{FindingId, UnknownFindingId};
 pub use report::{
     AltName, Caa, CaaIssuer, CaaRecord, Certificate, ChainEntry, CheckedEndpoint, ClientAuthRequest,

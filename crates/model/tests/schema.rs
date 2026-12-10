@@ -27,6 +27,21 @@ fn check_file(name: &str, schema: &Value) {
 fn schema_files_are_up_to_date() {
     check_file("report.schema.json", &schema::report());
     check_file("error.schema.json", &schema::error());
+    check_file("catalog.schema.json", &schema::catalog());
+}
+
+#[test]
+fn catalog_schema_describes_the_entries() {
+    let catalog = schema::catalog();
+    assert_eq!(catalog["properties"]["schema_version"]["const"], 1);
+    let entry = &catalog["$defs"]["CatalogEntry"]["properties"];
+    for field in
+        ["id", "area", "title", "description", "severities", "modes", "online", "conditions", "grade_caps"]
+    {
+        assert!(entry.get(field).is_some(), "{field} missing in {entry}");
+    }
+    let conditions = catalog["$defs"]["Condition"].to_string();
+    assert!(conditions.contains("\"default_trust_stores\""), "{conditions}");
 }
 
 #[test]

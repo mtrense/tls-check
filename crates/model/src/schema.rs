@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::{ErrorReport, Report};
+use crate::{Catalog, ErrorReport, Report};
 
 /// Schema of a successful check's output ([`Report`]).
 pub fn report() -> Value {
@@ -14,4 +14,9 @@ pub fn report() -> Value {
 /// Schema of a failed check's output ([`ErrorReport`], exit code 3).
 pub fn error() -> Value {
     schemars::schema_for!(ErrorReport).to_value()
+}
+
+/// Schema of `--list-checks --json` ([`Catalog`]).
+pub fn catalog() -> Value {
+    schemars::schema_for!(Catalog).to_value()
 }
