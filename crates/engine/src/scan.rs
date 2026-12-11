@@ -1,5 +1,6 @@
-//! Full mode: the raw prober's enumerations for one endpoint — protocol versions, then per supported
-//! version cipher suites, groups, signature schemes and renegotiation/compression.
+//! Full mode: the raw prober's enumerations for one endpoint — protocol versions (`SSLv2` with a hello of
+//! its own), then per supported version cipher suites, groups, signature schemes and
+//! renegotiation/compression.
 
 use std::future::Future;
 
@@ -7,16 +8,17 @@ use crate::progress::{Phase, Reporter};
 use futures_util::future::{OptionFuture, join_all};
 use tls_check_model::registry::ProtocolVersion;
 use tls_check_model::{
-    CodePoint, Enumeration, Finding, FindingId, Preference, Renegotiation, Scan, Severity, Support,
-    VersionScan,
+    CipherSpec, CodePoint, Enumeration, Finding, FindingId, Preference, Renegotiation, Scan, Severity,
+    Support, VersionScan,
 };
 use tls_check_probe::{
     self as probe, Connect, GroupEnumeration, PROBED_VERSIONS, ProbeOptions, RenegotiationCompression,
-    SignatureEnumeration, SuiteEnumeration, VersionSupport,
+    SignatureEnumeration, Ssl2Support, SuiteEnumeration, VersionSupport,
 };
 
 /// The raw probes of one endpoint; [`Probes`] in production, fakes in tests.
 pub(crate) trait Prober: Sync {
+    fn ssl2(&self) -> impl Future<Output = Ssl2Support>;
     fn version(&self, version: ProtocolVersion) -> impl Future<Output = VersionSupport>;
     fn suites(&self, version: ProtocolVersion) -> impl Future<Output = SuiteEnumeration>;
     fn groups(&self, version: ProtocolVersion) -> impl Future<Output = GroupEnumeration>;
@@ -34,6 +36,10 @@ pub(crate) struct Probes<C> {
 }
 
 impl<C: Connect + Sync> Prober for Probes<C> {
+    fn ssl2(&self) -> impl Future<Output = Ssl2Support> {
+        probe::probe_ssl2(&self.connector, &self.options)
+    }
+
     fn version(&self, version: ProtocolVersion) -> impl Future<Output = VersionSupport> {
         probe::probe_version(&self.connector, version, &self.options)
     }
@@ -80,14 +86,16 @@ impl Plan {
     }
 }
 
-/// Probes every version of [`PROBED_VERSIONS`] concurrently, then runs the enumerations of all supported
-/// versions concurrently (the connector's limit bounds the connections); returns the scan and a
+/// Probes `SSLv2` and every version of [`PROBED_VERSIONS`] concurrently, then runs the enumerations of all
+/// supported versions concurrently (the connector's limit bounds the connections); returns the scan and a
 /// `scan.incomplete` finding if any probe failed or stopped early. Every probe is a phase of `reporter`.
 pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan, Option<Finding>) {
-    let supports = join_all(
-        PROBED_VERSIONS.map(|version| reporter.during(Phase::Version(version), prober.version(version))),
-    )
-    .await;
+    let (ssl2, supports) = tokio::join!(
+        reporter.during(Phase::Version(ProtocolVersion::Ssl2), prober.ssl2()),
+        join_all(
+            PROBED_VERSIONS.map(|version| reporter.during(Phase::Version(version), prober.version(version))),
+        ),
+    );
     let supported = |version: &ProtocolVersion| {
         PROBED_VERSIONS
             .iter()
@@ -119,6 +127,7 @@ pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan,
             version: CodePoint::version(version.id()),
             support: Support::Supported,
             detail: None,
+            cipher_specs: None,
             cipher_suites: Some(enumeration(
                 &suites.suites,
                 CodePoint::cipher_suite,
@@ -140,9 +149,31 @@ pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan,
         }
     }))
     .await;
-    let scan = Scan { versions };
+    let scan = Scan { versions: [ssl2_scan(ssl2)].into_iter().chain(versions).collect() };
     let finding = incomplete_finding(&scan);
     (scan, finding)
+}
+
+/// `SSLv2` has no enumerations: its `SERVER-HELLO` lists the cipher specs.
+fn ssl2_scan(support: Ssl2Support) -> VersionScan {
+    let (support, detail, cipher_specs) = match support {
+        Ssl2Support::Supported { cipher_specs } => {
+            (Support::Supported, None, Some(cipher_specs.into_iter().map(CipherSpec::ssl2).collect()))
+        }
+        Ssl2Support::NotSupported(rejection) => (Support::NotSupported, Some(rejection.to_string()), None),
+        Ssl2Support::Failed(reason) => (Support::Unknown, Some(reason), None),
+    };
+    VersionScan {
+        version: CodePoint::version(ProtocolVersion::Ssl2.id()),
+        support,
+        detail,
+        cipher_specs,
+        cipher_suites: None,
+        groups: None,
+        dh_bits: None,
+        signature_schemes: None,
+        renegotiation: None,
+    }
 }
 
 fn not_supported(version: ProtocolVersion, support: &VersionSupport) -> VersionScan {
@@ -155,6 +186,7 @@ fn not_supported(version: ProtocolVersion, support: &VersionSupport) -> VersionS
         version: CodePoint::version(version.id()),
         support,
         detail: Some(detail),
+        cipher_specs: None,
         cipher_suites: None,
         groups: None,
         dh_bits: None,
@@ -218,7 +250,7 @@ mod tests {
 
     use super::*;
     use crate::progress::{Event, Phase, Reporter};
-    use ProtocolVersion::{Ssl3, Tls10, Tls11, Tls12, Tls13};
+    use ProtocolVersion::{Ssl2, Ssl3, Tls10, Tls11, Tls12, Tls13};
 
     /// Canned answers per version; records every probe as `"<probe> <version>"`. Every probe takes one
     /// (virtual) second, so tests with paused time can tell concurrent from sequential runs.
@@ -229,6 +261,8 @@ mod tests {
         groups: HashMap<ProtocolVersion, GroupEnumeration>,
         schemes: HashMap<ProtocolVersion, SignatureEnumeration>,
         renegotiation: HashMap<ProtocolVersion, Result<RenegotiationCompression, String>>,
+        /// `None`: closes without an answer.
+        ssl2: Option<Ssl2Support>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -266,6 +300,11 @@ mod tests {
     }
 
     impl Prober for Fake {
+        async fn ssl2(&self) -> Ssl2Support {
+            self.record("version", Ssl2).await;
+            self.ssl2.clone().unwrap_or(Ssl2Support::NotSupported(Rejection::Closed))
+        }
+
         async fn version(&self, version: ProtocolVersion) -> VersionSupport {
             self.record("version", version).await;
             self.versions[&version].clone()
@@ -330,6 +369,7 @@ mod tests {
         assert_eq!(
             ids,
             [
+                ("SSLv2", Support::NotSupported),
                 ("SSLv3", Support::Supported),
                 ("TLSv1.0", Support::Supported),
                 ("TLSv1.1", Support::Supported),
@@ -338,6 +378,7 @@ mod tests {
             ]
         );
         let mut expected: Vec<_> = [
+            "version SSLv2",
             "version SSLv3",
             "version TLSv1.0",
             "version TLSv1.1",
@@ -383,6 +424,7 @@ mod tests {
         let mut expected: Vec<_> = PROBED_VERSIONS
             .map(|v| format!("{:?}", Phase::Version(v)))
             .into_iter()
+            .chain([format!("{:?}", Phase::Version(Ssl2))])
             .chain(
                 [
                     Phase::CipherSuites(Tls12),
@@ -398,6 +440,51 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(started, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ssl2_comes_first_with_its_cipher_specs_and_no_enumerations() {
+        let mut fake = Fake::supporting(&[Tls12]);
+        fake.ssl2 = Some(Ssl2Support::Supported { cipher_specs: vec![0x02_0080, 0x01_0080, 0x08_0080] });
+
+        let (scan, finding) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(finding, None);
+        assert_eq!(scan.versions[0].version.name, "SSLv2");
+        let ssl2 = version_scan(&scan, Ssl2);
+        assert_eq!((ssl2.support, &ssl2.detail), (Support::Supported, &None));
+        let specs: Vec<_> = ssl2.cipher_specs.iter().flatten().map(|s| s.name.as_str()).collect();
+        assert_eq!(specs, ["SSL_CK_RC4_128_EXPORT40_WITH_MD5", "SSL_CK_RC4_128_WITH_MD5", "0x080080"]);
+        assert_eq!(
+            (&ssl2.cipher_suites, &ssl2.groups, &ssl2.signature_schemes, &ssl2.renegotiation),
+            (&None, &None, &None, &None)
+        );
+        assert!(
+            !fake.calls().iter().any(|c| c.ends_with("SSLv2") && c != "version SSLv2"),
+            "{:?}",
+            fake.calls()
+        );
+        assert_eq!(version_scan(&scan, Tls12).cipher_specs, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ssl2_rejections_and_failures() {
+        let mut fake = Fake::supporting(&[Tls12]);
+        fake.ssl2 = Some(Ssl2Support::NotSupported(Rejection::Ssl2Error(1)));
+        let (result, finding) = scan(&fake, Reporter::new(None, None)).await;
+        let ssl2 = version_scan(&result, Ssl2);
+        assert_eq!(ssl2.support, Support::NotSupported);
+        assert_eq!(ssl2.detail.as_deref(), Some("SSLv2 error 0x0001 (NO-CIPHER-ERROR)"));
+        assert_eq!(ssl2.cipher_specs, None);
+        assert_eq!(finding, None);
+
+        fake.ssl2 = Some(Ssl2Support::Failed("connect: refused".into()));
+        let (scan, finding) = scan(&fake, Reporter::new(None, None)).await;
+        assert_eq!(version_scan(&scan, Ssl2).support, Support::Unknown);
+        assert_eq!(
+            finding.unwrap().detail.as_deref(),
+            Some("SSLv2: connect: refused; the results may lack accepted settings")
+        );
     }
 
     #[tokio::test(start_paused = true)]

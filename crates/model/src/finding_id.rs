@@ -168,6 +168,9 @@ finding_ids! {
     /// signature schemes, renegotiation) stopped early (connection failure, timeout, unexpected answer), so
     /// the scan results of this endpoint may be incomplete; the absence of a weak setting is not proven.
     ScanIncomplete = "scan.incomplete",
+    /// `CRIT`: full mode: the server speaks `SSLv2` (DROWN: its RSA key lets attackers decrypt TLS sessions
+    /// using the same key, also on other servers).
+    ProtoSslv2 = "proto.sslv2",
     /// `CRIT`: full mode: the server accepts `SSLv3` (POODLE).
     ProtoSslv3 = "proto.sslv3",
     /// `WARN`: full mode: the server accepts TLS 1.0 or 1.1 (deprecated by RFC 8996).

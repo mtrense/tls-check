@@ -293,6 +293,7 @@ mod tests {
             version: CodePoint::new(0, name),
             support,
             detail: None,
+            cipher_specs: None,
             cipher_suites: suites.map(|suites| Enumeration {
                 values: suites.iter().map(|s| CodePoint::new(0, *s)).collect(),
                 preference: None,

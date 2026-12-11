@@ -64,11 +64,35 @@ expression: render_json(&graded_report())
         "versions": [
           {
             "version": {
+              "id": 2,
+              "name": "SSLv2"
+            },
+            "support": "supported",
+            "detail": null,
+            "cipher_specs": [
+              {
+                "id": 65664,
+                "name": "SSL_CK_RC4_128_WITH_MD5"
+              },
+              {
+                "id": 131200,
+                "name": "SSL_CK_RC4_128_EXPORT40_WITH_MD5"
+              }
+            ],
+            "cipher_suites": null,
+            "groups": null,
+            "dh_bits": null,
+            "signature_schemes": null,
+            "renegotiation": null
+          },
+          {
+            "version": {
               "id": 768,
               "name": "SSLv3"
             },
             "support": "unknown",
             "detail": "connect: refused",
+            "cipher_specs": null,
             "cipher_suites": null,
             "groups": null,
             "dh_bits": null,
@@ -82,6 +106,7 @@ expression: render_json(&graded_report())
             },
             "support": "supported",
             "detail": null,
+            "cipher_specs": null,
             "cipher_suites": {
               "values": [
                 {
@@ -104,6 +129,7 @@ expression: render_json(&graded_report())
             },
             "support": "not_supported",
             "detail": "connection closed without an answer",
+            "cipher_specs": null,
             "cipher_suites": null,
             "groups": null,
             "dh_bits": null,
@@ -117,6 +143,7 @@ expression: render_json(&graded_report())
             },
             "support": "supported",
             "detail": null,
+            "cipher_specs": null,
             "cipher_suites": {
               "values": [
                 {
@@ -177,6 +204,7 @@ expression: render_json(&graded_report())
             },
             "support": "supported",
             "detail": null,
+            "cipher_specs": null,
             "cipher_suites": {
               "values": [
                 {

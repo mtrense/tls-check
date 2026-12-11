@@ -15,7 +15,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{Alert, ClientHello, Extension, KeyShareEntry, ParseError, ServerFlight, ServerResponse};
 
-/// Versions [`enumerate`] probes, oldest first (`SSLv2` needs a different hello format and is not probed).
+/// Versions [`enumerate`] probes, oldest first (`SSLv2` needs a different hello format, see
+/// [`crate::probe_ssl2`]).
 pub const PROBED_VERSIONS: [ProtocolVersion; 5] = [
     ProtocolVersion::Ssl3,
     ProtocolVersion::Tls10,
@@ -110,6 +111,8 @@ pub enum Rejection {
     OtherVersion(u16),
     /// The answer is not a valid TLS `ServerHello` or alert.
     Malformed(ParseError),
+    /// An `SSLv2` `ERROR` message with this code (answer to the `SSLv2` hello, see [`crate::probe_ssl2`]).
+    Ssl2Error(u16),
 }
 
 impl fmt::Display for Rejection {
@@ -123,8 +126,26 @@ impl fmt::Display for Rejection {
                 None => write!(f, "server answered with version {id:#06x}"),
             },
             Rejection::Malformed(error) => error.fmt(f),
+            Rejection::Ssl2Error(code) => {
+                write!(f, "SSLv2 error {code:#06x}")?;
+                match ssl2_error_name(*code) {
+                    Some(name) => write!(f, " ({name})"),
+                    None => Ok(()),
+                }
+            }
         }
     }
+}
+
+/// `SSLv2` error codes (draft-hickman-netscape-ssl-00, appendix B).
+fn ssl2_error_name(code: u16) -> Option<&'static str> {
+    Some(match code {
+        1 => "NO-CIPHER-ERROR",
+        2 => "NO-CERTIFICATE-ERROR",
+        4 => "BAD-CERTIFICATE-ERROR",
+        6 => "UNSUPPORTED-CERTIFICATE-TYPE-ERROR",
+        _ => return None,
+    })
 }
 
 /// Probes every version of [`PROBED_VERSIONS`], one after the other; results oldest first.
@@ -203,6 +224,16 @@ pub(crate) async fn exchange_with<C: Connect, R>(
     parse: impl Fn(&[u8]) -> Result<Option<R>, ParseError>,
 ) -> Result<Answer<R>, String> {
     let bytes = hello.encode().map_err(|e| e.to_string())?;
+    exchange_bytes(connector, bytes, timeout, parse).await
+}
+
+/// [`exchange_with`] sending `bytes` as they are (e.g. an `SSLv2` hello).
+pub(crate) async fn exchange_bytes<C: Connect, R>(
+    connector: &C,
+    bytes: Vec<u8>,
+    timeout: Duration,
+    parse: impl Fn(&[u8]) -> Result<Option<R>, ParseError>,
+) -> Result<Answer<R>, String> {
     let mut stream = connector.connect().await.map_err(|e| e.to_string())?;
     let talk = async {
         if stream.write_all(&bytes).await.is_err() || stream.flush().await.is_err() {

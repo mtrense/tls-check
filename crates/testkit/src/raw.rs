@@ -130,13 +130,69 @@ impl Scripted {
     }
 }
 
-/// One TLS record (header and fragment); `None` if the stream ends first.
+/// One TLS record (header and fragment), or an `SSLv2` record with a 2-byte header (high bit set); `None`
+/// if the stream ends first.
 async fn read_record<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>> {
-    let mut header = [0; 5];
-    stream.read_exact(&mut header).await.ok()?;
-    let mut fragment = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+    let mut first = [0; 2];
+    stream.read_exact(&mut first).await.ok()?;
+    let (header, len) = if first[0] & 0x80 == 0 {
+        let mut rest = [0; 3];
+        stream.read_exact(&mut rest).await.ok()?;
+        ([&first[..], &rest].concat(), u16::from_be_bytes([rest[1], rest[2]]))
+    } else {
+        (first.to_vec(), u16::from_be_bytes([first[0] & 0x7f, first[1]]))
+    };
+    let mut fragment = vec![0; usize::from(len)];
     stream.read_exact(&mut fragment).await.ok()?;
     Some([&header[..], &fragment].concat())
+}
+
+/// An `SSLv2` record with a 2-byte header around `message`.
+pub fn ssl2_record(message: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(message.len()).unwrap();
+    assert!(len < 0x8000, "SSLv2 record too long");
+    [&(len | 0x8000).to_be_bytes()[..], message].concat()
+}
+
+fn ssl2_specs(specs: &[u32]) -> Vec<u8> {
+    specs.iter().flat_map(|s| s.to_be_bytes()[1..].to_vec()).collect()
+}
+
+/// An `SSLv2` `CLIENT-HELLO` record (version `0x0002`, no session id, 16-byte challenge) offering `specs`.
+pub fn ssl2_client_hello_record(specs: &[u32]) -> Vec<u8> {
+    let specs = ssl2_specs(specs);
+    let mut message = vec![1, 0, 2];
+    message.extend(u16::try_from(specs.len()).unwrap().to_be_bytes());
+    message.extend([0, 0, 0, 16]);
+    message.extend(specs);
+    message.extend([7; 16]);
+    ssl2_record(&message)
+}
+
+/// An `SSLv2` `SERVER-HELLO` record: no session id hit, an X.509 `certificate`, `version`, `specs` and a
+/// 16-byte connection id.
+pub fn ssl2_server_hello(version: u16, specs: &[u32], certificate: &[u8]) -> Vec<u8> {
+    let specs = ssl2_specs(specs);
+    let mut message = vec![4, 0, 1];
+    message.extend(version.to_be_bytes());
+    message.extend(u16::try_from(certificate.len()).unwrap().to_be_bytes());
+    message.extend(u16::try_from(specs.len()).unwrap().to_be_bytes());
+    message.extend(16_u16.to_be_bytes());
+    message.extend(certificate);
+    message.extend(specs);
+    message.extend([9; 16]);
+    ssl2_record(&message)
+}
+
+/// An `SSLv2` `ERROR` record with `code` (e.g. 1 = `NO-CIPHER-ERROR`).
+pub fn ssl2_error(code: u16) -> Vec<u8> {
+    ssl2_record(&[&[0][..], &code.to_be_bytes()].concat())
+}
+
+/// The cipher specs of an `SSLv2` `CLIENT-HELLO` record (2-byte header).
+pub fn sent_ssl2_cipher_specs(hello: &[u8]) -> Vec<u32> {
+    let len = u16_at(hello, 5);
+    hello[11..11 + len].chunks(3).map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]])).collect()
 }
 
 /// A TLS record (record version TLS 1.2).
@@ -417,5 +473,36 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(server.connections(), 1);
         assert_eq!(server.offered(), Vec::<Vec<u16>>::new());
+    }
+}
+
+#[cfg(test)]
+mod ssl2_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn an_ssl2_hello_is_read_as_one_record() {
+        let server = Scripted::new(vec![Reply::Bytes(ssl2_error(1))]);
+        let mut client = server.duplex();
+        let hello = ssl2_client_hello_record(&[0x01_0080, 0x07_00c0]);
+        client.write_all(&hello).await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, [0x80, 3, 0, 0, 1]);
+        let received = server.hellos.lock().unwrap()[0].clone();
+        assert_eq!(received, hello);
+        assert_eq!(sent_ssl2_cipher_specs(&received), [0x01_0080, 0x07_00c0]);
+    }
+
+    #[test]
+    fn ssl2_server_hello_layout() {
+        let hello = ssl2_server_hello(0x0002, &[0x01_0080], b"cert");
+        // header, type 4, session id hit 0, certificate type 1 (X.509), version, lengths 4 / 3 / 16
+        assert_eq!(&hello[..13], [0x80, 34, 4, 0, 1, 0, 2, 0, 4, 0, 3, 0, 16]);
+        assert_eq!(&hello[13..17], b"cert");
+        assert_eq!(&hello[17..20], [1, 0, 0x80]);
+        assert_eq!(hello.len(), 2 + 34);
     }
 }

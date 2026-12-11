@@ -82,6 +82,8 @@ pub enum ParseError {
     MalformedKeyExchange,
     /// The `Certificate` message is truncated or inconsistent.
     MalformedCertificate,
+    /// The answer to an `SSLv2` hello is malformed; names the problem.
+    Ssl2(&'static str),
     /// The encrypted TLS 1.3 handshake cannot be read (unusable key share or suite, decryption failed).
     Tls13(&'static str),
 }
@@ -97,6 +99,7 @@ impl fmt::Display for ParseError {
             ParseError::Malformed(field) => write!(f, "malformed ServerHello: {field}"),
             ParseError::MalformedKeyExchange => f.write_str("malformed ServerKeyExchange"),
             ParseError::MalformedCertificate => f.write_str("malformed Certificate message"),
+            ParseError::Ssl2(problem) => write!(f, "malformed SSLv2 answer: {problem}"),
             ParseError::Tls13(reason) => write!(f, "encrypted TLS 1.3 handshake: {reason}"),
         }
     }

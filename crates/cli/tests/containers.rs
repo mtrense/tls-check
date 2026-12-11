@@ -143,6 +143,7 @@ mod containers {
         assert_eq!(
             support,
             [
+                ("SSLv2", "not_supported"),
                 ("SSLv3", "not_supported"),
                 ("TLSv1.0", "supported"),
                 ("TLSv1.1", "supported"),
@@ -151,7 +152,7 @@ mod containers {
             ],
             "{report}"
         );
-        let tls12 = &versions[3];
+        let tls12 = &versions[4];
         let suites: Vec<_> = tls12["cipher_suites"]["values"]
             .as_array()
             .unwrap()

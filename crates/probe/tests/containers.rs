@@ -9,8 +9,9 @@ mod containers {
 
     use tls_check_model::registry::ProtocolVersion;
     use tls_check_probe::{
-        COMPRESSION_NULL, Connect, Preference, ProbeOptions, VersionSupport, enumerate, enumerate_groups,
-        enumerate_signature_schemes, enumerate_suites, probe_renegotiation_compression,
+        COMPRESSION_NULL, Connect, Preference, ProbeOptions, Ssl2Support, VersionSupport, enumerate,
+        enumerate_groups, enumerate_signature_schemes, enumerate_suites, probe_renegotiation_compression,
+        probe_ssl2,
     };
 
     const PORT: u16 = 14433;
@@ -34,6 +35,14 @@ mod containers {
             .map(|(version, _)| *version)
             .collect();
         assert_eq!(supported, [Tls10, Tls11, Tls12, Tls13], "{results:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    async fn ssl2_is_not_supported() {
+        // OpenSSL 3 has no SSLv2 and rejects the SSLv2 hello
+        let support = probe_ssl2(&connector(), &options()).await;
+        assert!(matches!(support, Ssl2Support::NotSupported(_)), "{support:?}");
     }
 
     #[tokio::test]

@@ -18,11 +18,16 @@ Handshake
   Time         0 ms
 
 Protocols
+  SSLv2        supported
   SSLv3        unknown (connect: refused)
   TLSv1.0      supported
   TLSv1.1      not supported (connection closed without an answer)
   TLSv1.2      supported
   TLSv1.3      supported
+
+SSLv2
+  Ciphers      SSL_CK_RC4_128_WITH_MD5
+               SSL_CK_RC4_128_EXPORT40_WITH_MD5
 
 TLSv1.0
   Ciphers      TLS_RSA_WITH_AES_128_CBC_SHA

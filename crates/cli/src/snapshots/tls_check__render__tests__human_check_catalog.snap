@@ -85,6 +85,7 @@ scan
   scan.incomplete                 INFO             ✓            Full scan incomplete
 
 proto
+  proto.sslv2                     CRIT             ✓            SSLv2 supported (DROWN)
   proto.sslv3                     CRIT             ✓            SSLv3 supported (POODLE)
   proto.legacy_tls                WARN             ✓            TLS 1.0/1.1 supported
   proto.no_tls13                  WARN             ✓            TLS 1.3 not supported
@@ -104,4 +105,4 @@ hsts
   hsts.short_max_age              WARN             ✓            HSTS max-age below 6 months [HTTP targets]
   hsts.request_failed             INFO             ✓            HSTS not checked [HTTP targets]
 
-66 checks. ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
+67 checks. ONLINE: needs third-party lookups (never with --offline); [...]: conditions.

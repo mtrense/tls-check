@@ -2,7 +2,7 @@
 //! protocol versions, weak cipher suites, DH parameters, compression, renegotiation, signature schemes.
 
 use tls_check_model::registry::{
-    CipherMode, CipherStrength, CipherSuite, ProtocolVersion, SignatureScheme, Weakness,
+    CipherMode, CipherStrength, CipherSuite, ProtocolVersion, SignatureScheme, Ssl2CipherSpec, Weakness,
 };
 use tls_check_model::{Finding, FindingId, Preference, Scan, Severity, Support, VersionScan};
 
@@ -14,6 +14,7 @@ const DH_BROKEN_BITS: u32 = 1024;
 /// enumeration or an unknown version (see `scan.incomplete`) yields no finding for what it may have missed.
 pub(crate) fn findings(scan: &Scan) -> Vec<Finding> {
     [
+        sslv2(scan),
         sslv3(scan),
         legacy_tls(scan),
         no_tls13(scan),
@@ -51,6 +52,29 @@ fn protocol(v: &VersionScan) -> Option<ProtocolVersion> {
 
 fn supported(scan: &Scan) -> impl Iterator<Item = &VersionScan> {
     scan.versions.iter().filter(|v| v.support == Support::Supported)
+}
+
+/// DROWN: any `SSLv2` support exposes the RSA key, whatever specs are offered (none offered: CVE-2015-3197).
+fn sslv2(scan: &Scan) -> Option<Finding> {
+    let v = supported(scan).find(|v| protocol(v) == Some(ProtocolVersion::Ssl2))?;
+    let specs: Vec<_> = v
+        .cipher_specs
+        .iter()
+        .flatten()
+        .map(|spec| match Ssl2CipherSpec::from_id(spec.id) {
+            Some(known) if known.export => format!("{spec} (export)"),
+            _ => spec.to_string(),
+        })
+        .collect();
+    let offered = if specs.is_empty() {
+        "The server offered no cipher specs but may accept them anyway (CVE-2015-3197)".to_owned()
+    } else {
+        format!("Offered cipher specs: {}", specs.join(", "))
+    };
+    Some(Finding::new(FindingId::ProtoSslv2, Severity::Crit, "SSLv2 supported (DROWN)").with_detail(format!(
+        "SSLv2 is broken (RFC 6176): attackers can use it to decrypt TLS connections to every server using \
+         the same RSA key (DROWN, CVE-2016-0800); disable it. {offered}"
+    )))
 }
 
 fn sslv3(scan: &Scan) -> Option<Finding> {
@@ -231,6 +255,8 @@ mod tests {
         CodePoint, Enumeration, FindingId, Preference, Renegotiation, Severity, Support, VersionScan,
     };
 
+    use tls_check_model::CipherSpec;
+
     use super::*;
     use ProtocolVersion::{Ssl3, Tls10, Tls11, Tls12, Tls13};
 
@@ -248,6 +274,7 @@ mod tests {
                         VersionScan {
                             support: Support::Supported,
                             detail: None,
+                            cipher_specs: None,
                             cipher_suites: Some(enumeration(CodePoint::cipher_suite, &[suite], None)),
                             ..unsupported(version)
                         }
@@ -264,6 +291,7 @@ mod tests {
             version: CodePoint::version(version.id()),
             support: Support::NotSupported,
             detail: Some("connection closed without an answer".into()),
+            cipher_specs: None,
             cipher_suites: None,
             groups: None,
             dh_bits: None,
@@ -317,6 +345,53 @@ mod tests {
         assert_eq!(findings[0].title, "SSLv3 supported (POODLE)");
         assert_eq!(findings[1].title, "Deprecated TLS versions supported: TLSv1.0, TLSv1.1");
         assert_eq!(findings[2].title, "TLS 1.3 not supported");
+    }
+
+    fn with_ssl2(mut scan: Scan, support: Support, specs: Option<&[u32]>) -> Scan {
+        scan.versions.insert(
+            0,
+            VersionScan {
+                support,
+                cipher_specs: specs.map(|s| s.iter().copied().map(CipherSpec::ssl2).collect()),
+                ..unsupported(ProtocolVersion::Ssl2)
+            },
+        );
+        scan
+    }
+
+    #[test]
+    fn ssl2_is_drown_with_the_offered_specs() {
+        let findings =
+            findings(&with_ssl2(scan(&[Tls12, Tls13]), Support::Supported, Some(&[0x01_0080, 0x02_0080])));
+        assert_eq!(summary(&findings), [("proto.sslv2", Severity::Crit)]);
+        assert_eq!(findings[0].title, "SSLv2 supported (DROWN)");
+        assert_eq!(
+            findings[0].detail.as_deref(),
+            Some(
+                "SSLv2 is broken (RFC 6176): attackers can use it to decrypt TLS connections to every server \
+                 using the same RSA key (DROWN, CVE-2016-0800); disable it. Offered cipher specs: \
+                 SSL_CK_RC4_128_WITH_MD5, SSL_CK_RC4_128_EXPORT40_WITH_MD5 (export)"
+            )
+        );
+    }
+
+    #[test]
+    fn ssl2_without_specs_is_still_drown() {
+        let findings = findings(&with_ssl2(scan(&[Tls12, Tls13]), Support::Supported, Some(&[])));
+        let detail = only(&findings, FindingId::ProtoSslv2).detail.as_deref().unwrap();
+        assert!(
+            detail.ends_with(
+                "disable it. The server offered no cipher specs but may accept them anyway (CVE-2015-3197)"
+            ),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn rejected_or_unknown_ssl2_is_no_finding() {
+        for support in [Support::NotSupported, Support::Unknown] {
+            assert_eq!(findings(&with_ssl2(scan(&[Tls12, Tls13]), support, None)), []);
+        }
     }
 
     #[test]

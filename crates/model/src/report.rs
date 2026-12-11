@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::finding_id::FindingId;
-use crate::registry::{CipherSuite, NamedGroup, ProtocolVersion, SignatureScheme};
+use crate::registry::{CipherSuite, NamedGroup, ProtocolVersion, SignatureScheme, Ssl2CipherSpec};
 use crate::target::Target;
 
 /// Version of the JSON format, the `schema_version` field of [`Report`] and [`ErrorReport`].
@@ -135,6 +135,28 @@ impl CodePoint {
 
     fn named(id: u16, name: Option<&str>) -> Self {
         CodePoint { id, name: name.map_or_else(|| format!("{id:#06x}"), str::to_owned) }
+    }
+}
+
+/// An `SSLv2` cipher spec: a 3-byte code with its name (from [`Ssl2CipherSpec`], hex for unknown codes).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct CipherSpec {
+    pub id: u32,
+    pub name: String,
+}
+
+impl CipherSpec {
+    pub fn ssl2(id: u32) -> Self {
+        CipherSpec {
+            id,
+            name: Ssl2CipherSpec::from_id(id).map_or_else(|| format!("{id:#08x}"), |s| s.name.to_owned()),
+        }
+    }
+}
+
+impl fmt::Display for CipherSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
     }
 }
 
@@ -635,7 +657,7 @@ impl fmt::Display for Hsts {
 /// Full mode (`--full`): what the raw prober found out about one endpoint, beyond the one handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Scan {
-    /// Every probed protocol version (`SSLv3` … TLS 1.3), oldest first.
+    /// Every probed protocol version (`SSLv2` … TLS 1.3), oldest first.
     pub versions: Vec<VersionScan>,
 }
 
@@ -652,7 +674,11 @@ pub struct VersionScan {
     /// How the server turned the version down (not supported), or why it could not be probed (unknown);
     /// `None` if supported.
     pub detail: Option<String>,
-    /// The accepted cipher suites.
+    /// `SSLv2` only: the cipher specs the server offered in its `SERVER-HELLO` (3-byte codes, no TLS cipher
+    /// suites); may be empty (CVE-2015-3197: the server accepts specs it does not offer). `None` for other
+    /// versions and when not supported.
+    pub cipher_specs: Option<Vec<CipherSpec>>,
+    /// The accepted cipher suites (`None` for `SSLv2`, see `cipher_specs`).
     pub cipher_suites: Option<Enumeration>,
     /// The accepted key exchange groups: TLS 1.3 groups (elliptic curves, `ffdhe*`, ML-KEM and hybrids), or
     /// the ECDHE curves before TLS 1.3.
@@ -1137,6 +1163,17 @@ mod tests {
         assert_eq!(CodePoint::signature_scheme(0x0840), CodePoint::new(0x0840, "0x0840"));
     }
 
+    #[test]
+    fn ssl2_cipher_specs_are_named_from_the_registry_or_in_hex() {
+        let spec = CipherSpec::ssl2(0x07_00c0);
+        assert_eq!(spec.to_string(), "SSL_CK_DES_192_EDE3_CBC_WITH_MD5");
+        assert_eq!(
+            serde_json::to_string(&spec).unwrap(),
+            r#"{"id":458944,"name":"SSL_CK_DES_192_EDE3_CBC_WITH_MD5"}"#
+        );
+        assert_eq!(CipherSpec::ssl2(0x08_0080).name, "0x080080");
+    }
+
     fn certificate() -> Certificate {
         Certificate {
             subject: "CN=example.com".into(),
@@ -1285,6 +1322,7 @@ mod tests {
                     version: CodePoint::version(0x0300),
                     support: Support::NotSupported,
                     detail: Some("connection closed without an answer".into()),
+                    cipher_specs: None,
                     cipher_suites: None,
                     groups: None,
                     dh_bits: None,
@@ -1295,6 +1333,7 @@ mod tests {
                     version: CodePoint::version(0x0303),
                     support: Support::Supported,
                     detail: None,
+                    cipher_specs: None,
                     cipher_suites: Some(Enumeration {
                         values: vec![CodePoint::cipher_suite(0xc02f), CodePoint::cipher_suite(0x0060)],
                         preference: Some(Preference::Server),
@@ -1320,9 +1359,11 @@ mod tests {
             json,
             serde_json::json!({"versions": [
                 {"version": {"id": 0x0300, "name": "SSLv3"}, "support": "not_supported",
-                 "detail": "connection closed without an answer", "cipher_suites": null, "groups": null,
-                 "dh_bits": null, "signature_schemes": null, "renegotiation": null},
+                 "detail": "connection closed without an answer", "cipher_specs": null,
+                 "cipher_suites": null, "groups": null, "dh_bits": null, "signature_schemes": null,
+                 "renegotiation": null},
                 {"version": {"id": 0x0303, "name": "TLSv1.2"}, "support": "supported", "detail": null,
+                 "cipher_specs": null,
                  "cipher_suites": {"values": [
                      {"id": 0xc02f, "name": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
                      {"id": 0x0060, "name": "0x0060"}], "preference": "server", "incomplete": null},

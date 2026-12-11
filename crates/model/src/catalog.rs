@@ -223,6 +223,7 @@ const CATALOG: &[Check] = &[
     entry(Id::DaneUnusable, "No usable TLSA records", INFO, QUICK_FULL, true, &[HostName]),
     entry(Id::DaneLookupFailed, "TLSA records could not be looked up", INFO, QUICK_FULL, true, &[HostName]),
     entry(Id::ScanIncomplete, "Full scan incomplete", INFO, FULL, false, &[]),
+    entry(Id::ProtoSslv2, "SSLv2 supported (DROWN)", CRIT, FULL, false, &[]),
     entry(Id::ProtoSslv3, "SSLv3 supported (POODLE)", CRIT, FULL, false, &[]),
     entry(Id::ProtoLegacyTls, "TLS 1.0/1.1 supported", WARN, FULL, false, &[]),
     entry(Id::ProtoNoTls13, "TLS 1.3 not supported", WARN, FULL, false, &[]),

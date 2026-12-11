@@ -506,7 +506,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
                 Box::pin(tls_check_probe::fetch_extension_scts(&probes.connector, &probes.options))
             ),
             aia::complete(&handshaken.chain, trust, &self.stores.stores, lookups, now),
-            OptionFuture::from(options.full.then(|| scan::scan(&probes, reporter))),
+            OptionFuture::from(options.full.then(|| Box::pin(scan::scan(&probes, reporter)))),
             self.hsts(peer, starttls, &negotiated, &server_name, &handshake_options),
         );
         let (scan, scan_finding) = scanned.unzip();
@@ -678,7 +678,7 @@ impl<C: Connector> EndpointCheck<'_, C> {
             connector: self.probe_connector(peer, starttls, server_name),
             options: ProbeOptions { sni, timeout: self.options.timeout },
         };
-        let (scan, scan_finding) = scan::scan(&probes, self.reporter(peer)).await;
+        let (scan, scan_finding) = Box::pin(scan::scan(&probes, self.reporter(peer))).await;
         let risks = risks::findings(&scan)
             .into_iter()
             .map(|risk| Finding { title: format!("{peer}: {}", risk.title), ..risk });
@@ -2611,7 +2611,7 @@ mod tests {
         let [Endpoint::Failed(failed)] = &report.endpoints[..] else { panic!("{:?}", report.endpoints) };
         assert_eq!(failed.error.kind, ErrorKind::Handshake);
         let scan = failed.scan.as_ref().unwrap();
-        assert_eq!(scan.versions.len(), 5);
+        assert_eq!(scan.versions.len(), 6);
         assert!(scan.versions.iter().all(|v| v.support == Support::Unknown), "{scan:?}");
         assert_eq!(ids(&report), ["tls.handshake_failed", "scan.incomplete"]);
         let finding = &report.findings[0];
@@ -2702,6 +2702,7 @@ mod tests {
         assert_eq!(
             support,
             [
+                ("SSLv2", Support::NotSupported),
                 ("SSLv3", Support::NotSupported),
                 ("TLSv1.0", Support::NotSupported),
                 ("TLSv1.1", Support::NotSupported),
@@ -2709,7 +2710,7 @@ mod tests {
                 ("TLSv1.3", Support::Supported),
             ]
         );
-        let tls13 = &scan.versions[4];
+        let tls13 = &scan.versions[5];
         let mut suites: Vec<_> = tls13.cipher_suites.as_ref().unwrap().values.iter().map(|s| s.id).collect();
         suites.sort_unstable();
         assert_eq!(suites, [0x1301, 0x1302, 0x1303]);
@@ -2726,7 +2727,7 @@ mod tests {
                 .iter()
                 .any(|s| s.name == "ecdsa_secp256r1_sha256")
         );
-        let tls12 = &scan.versions[3];
+        let tls12 = &scan.versions[4];
         assert!(tls12.cipher_suites.as_ref().unwrap().values.iter().any(|s| s.id == 0xc02b), "{tls12:?}");
         assert_eq!(
             tls12.renegotiation,

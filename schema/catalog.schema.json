@@ -312,6 +312,10 @@
           "description": "`INFO`: full mode: a protocol version could not be probed or an enumeration (cipher suites, groups,\n signature schemes, renegotiation) stopped early (connection failure, timeout, unexpected answer), so\n the scan results of this endpoint may be incomplete; the absence of a weak setting is not proven."
         },
         {
+          "const": "proto.sslv2",
+          "description": "`CRIT`: full mode: the server speaks `SSLv2` (DROWN: its RSA key lets attackers decrypt TLS sessions\n using the same key, also on other servers)."
+        },
+        {
           "const": "proto.sslv3",
           "description": "`CRIT`: full mode: the server accepts `SSLv3` (POODLE)."
         },

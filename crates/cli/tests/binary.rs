@@ -64,7 +64,8 @@ fn full_mode_lists_versions_and_cipher_suites() {
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     for line in [
-        "Protocols\n  SSLv3        not supported",
+        "Protocols\n  SSLv2        not supported (",
+        "\n  SSLv3        not supported",
         "\n  TLSv1.2      supported\n  TLSv1.3      supported\n",
         "\nTLSv1.3\n  Ciphers      TLS_",
         "\n  Secure reneg yes\n  Compression  none\n",

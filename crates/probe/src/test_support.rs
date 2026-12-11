@@ -7,7 +7,8 @@ use std::io;
 pub(crate) use tls_check_testkit::raw::{
     Reply, Scripted, alert, dhe_params, ecdhe_params, handshake_message, hello_retry, key_exchange_flight,
     legacy_server_hello, record, sent_compression_methods, sent_extension, sent_groups,
-    sent_signature_schemes, sent_suites, server_hello, signed_ecdhe_params, tls12_certificate, tls13_answer,
+    sent_signature_schemes, sent_ssl2_cipher_specs, sent_suites, server_hello, signed_ecdhe_params,
+    ssl2_client_hello_record, ssl2_error, ssl2_record, ssl2_server_hello, tls12_certificate, tls13_answer,
     tls13_certificate, tls13_server_hello,
 };
 use tokio::io::DuplexStream;

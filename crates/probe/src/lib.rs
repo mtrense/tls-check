@@ -7,7 +7,8 @@
 //! detection per version, see [`enumerate_suites`], supported groups, see [`enumerate_groups`], and
 //! signature schemes (TLS 1.2 and 1.3; for TLS 1.3 the probe decrypts the server's handshake to read the
 //! `CertificateVerify`), see [`enumerate_signature_schemes`], and secure renegotiation and compression
-//! support, see [`probe_renegotiation_compression`], and SCTs from the TLS extension, which rustls does not
+//! support, see [`probe_renegotiation_compression`], and `SSLv2` support (`SSLv2`-format hello), see
+//! [`probe_ssl2`], and SCTs from the TLS extension, which rustls does not
 //! request, see [`fetch_extension_scts`].
 
 mod client_hello;
@@ -17,6 +18,7 @@ mod renegotiation;
 mod sct;
 mod server_hello;
 mod signatures;
+mod ssl2;
 mod suites;
 #[cfg(test)]
 mod test_support;
@@ -34,6 +36,7 @@ pub use server_hello::{
     ServerKeyExchange, ServerResponse,
 };
 pub use signatures::{SignatureEnumeration, enumerate_signature_schemes};
+pub use ssl2::{Ssl2Response, Ssl2Support, probe_ssl2};
 pub use suites::{Preference, SuiteEnumeration, enumerate_suites};
 pub use versions::{
     Connect, MAX_SUITES_PER_HELLO, PROBED_VERSIONS, ProbeOptions, Rejection, VersionSupport, enumerate,

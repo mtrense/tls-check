@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file. The format is b
 ### Added
 - Live progress on stderr (running phases and connections per address), shown when stderr is a terminal and cleared before the report; `--progress` forces it as plain lines, `--no-progress` turns it off
 - `--list-checks`: lists every check (finding ID) grouped by area with its severities, modes and conditions, without a target; `--quick`/`--full` and `--offline` filter, `--json` prints it as JSON (schema `schema/catalog.schema.json`)
+- Full mode probes SSLv2 with an SSLv2-format hello: an `SSLv2` row in Protocols, the offered cipher specs (`cipher_specs` in the JSON `scan`) and a `CRIT` finding `proto.sslv2` (DROWN)
 
 ## [0.2.0] - 2026-12-06
 

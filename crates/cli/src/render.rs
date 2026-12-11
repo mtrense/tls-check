@@ -286,8 +286,8 @@ fn endpoint_sections(
 }
 
 /// Full mode: the Protocols section (one row per probed version) and a section per supported version with
-/// its cipher suites (one per line), groups, DH size, signature schemes and renegotiation/compression,
-/// headings followed by `suffix`.
+/// its cipher suites (one per line; `SSLv2`: cipher specs), groups, DH size, signature schemes and
+/// renegotiation/compression, headings followed by `suffix`.
 fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -> io::Result<()> {
     writeln!(out)?;
     p.heading(out, &format!("Protocols{suffix}"))?;
@@ -301,6 +301,14 @@ fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -
         writeln!(out)?;
         p.heading(out, &format!("{}{suffix}", version.version))?;
         let mut rows = Vec::new();
+        if let Some(specs) = &version.cipher_specs {
+            let lines = if specs.is_empty() {
+                vec!["none".to_owned()]
+            } else {
+                specs.iter().map(ToString::to_string).collect()
+            };
+            rows.extend(labeled("Ciphers", lines));
+        }
         if let Some(suites) = &version.cipher_suites {
             rows.extend(labeled("Ciphers", enumeration_lines(suites, true)));
         }
@@ -652,9 +660,9 @@ mod tests {
 
     use time::OffsetDateTime;
     use tls_check_model::{
-        AltName, CaaIssuer, CaaRecord, Certificate, Check, ClientAuthRequest, CodePoint, CtLog, CtLogState,
-        DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate, FindingId,
-        Fingerprints, Grade, GradeCap, Handshake, Hsts, Preference, PublicKey, Renegotiation,
+        AltName, CaaIssuer, CaaRecord, Certificate, Check, CipherSpec, ClientAuthRequest, CodePoint, CtLog,
+        CtLogState, DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate,
+        FindingId, Fingerprints, Grade, GradeCap, Handshake, Hsts, Preference, PublicKey, Renegotiation,
         RevocationSource, Scan, Sct, Support, TlsaRecord, TrustResult, TrustStoreKind,
         UnparseableCertificate, Validity, VersionScan,
     };
@@ -818,13 +826,14 @@ mod tests {
         Enumeration { values, preference, incomplete: None }
     }
 
-    /// Full mode: one endpoint with TLS 1.0, 1.2 and 1.3; `SSLv3` unknown, TLS 1.1 rejected.
+    /// Full mode: one endpoint with `SSLv2`, TLS 1.0, 1.2 and 1.3; `SSLv3` unknown, TLS 1.1 rejected.
     fn scanned_report() -> Report {
         let mut report = minimal_report();
         let unprobed = |id: u16, support: Support, detail: &str| VersionScan {
             version: CodePoint::version(id),
             support,
             detail: Some(detail.into()),
+            cipher_specs: None,
             cipher_suites: None,
             groups: None,
             dh_bits: None,
@@ -835,6 +844,7 @@ mod tests {
             version: CodePoint::version(0x0301),
             support: Support::Supported,
             detail: None,
+            cipher_specs: None,
             cipher_suites: Some(enumeration(vec![CodePoint::cipher_suite(0x002f)], None)),
             groups: None,
             dh_bits: None,
@@ -845,6 +855,7 @@ mod tests {
             version: CodePoint::version(0x0303),
             support: Support::Supported,
             detail: None,
+            cipher_specs: None,
             cipher_suites: Some(Enumeration {
                 values: [0xc02f, 0xc030, 0x0060].map(CodePoint::cipher_suite).to_vec(),
                 preference: Some(Preference::Server),
@@ -869,14 +880,22 @@ mod tests {
             version: CodePoint::version(0x0304),
             support: Support::Supported,
             detail: None,
+            cipher_specs: None,
             cipher_suites: Some(enumeration(vec![CodePoint::cipher_suite(0x1301)], None)),
             groups: Some(enumeration(vec![CodePoint::group(0x11ec)], None)),
             dh_bits: None,
             signature_schemes: Some(enumeration(Vec::new(), None)),
             renegotiation: None,
         };
+        let ssl2 = VersionScan {
+            support: Support::Supported,
+            detail: None,
+            cipher_specs: Some([0x01_0080, 0x02_0080].map(CipherSpec::ssl2).to_vec()),
+            ..unprobed(0x0002, Support::Supported, "")
+        };
         let scan = Scan {
             versions: vec![
+                ssl2,
                 unprobed(0x0300, Support::Unknown, "connect: refused"),
                 tls10,
                 unprobed(0x0302, Support::NotSupported, "connection closed without an answer"),
@@ -1204,7 +1223,7 @@ kx
 cert
   cert.trust_mismatch WARN       ✓     ✓            Trust stores disagree [without --ca-file]
 
-2 of 66 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
+2 of 67 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
 "
         );
     }

@@ -394,6 +394,24 @@
       ],
       "type": "object"
     },
+    "CipherSpec": {
+      "description": "An `SSLv2` cipher spec: a 3-byte code with its name (from [`Ssl2CipherSpec`], hex for unknown codes).",
+      "properties": {
+        "id": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
     "ClientAuthRequest": {
       "description": "A server's request for a client certificate (`CertificateRequest`).",
       "properties": {
@@ -997,6 +1015,10 @@
           "description": "`INFO`: full mode: a protocol version could not be probed or an enumeration (cipher suites, groups,\n signature schemes, renegotiation) stopped early (connection failure, timeout, unexpected answer), so\n the scan results of this endpoint may be incomplete; the absence of a weak setting is not proven."
         },
         {
+          "const": "proto.sslv2",
+          "description": "`CRIT`: full mode: the server speaks `SSLv2` (DROWN: its RSA key lets attackers decrypt TLS sessions\n using the same key, also on other servers)."
+        },
+        {
           "const": "proto.sslv3",
           "description": "`CRIT`: full mode: the server accepts `SSLv3` (POODLE)."
         },
@@ -1461,7 +1483,7 @@
       "description": "Full mode (`--full`): what the raw prober found out about one endpoint, beyond the one handshake.",
       "properties": {
         "versions": {
-          "description": "Every probed protocol version (`SSLv3` … TLS 1.3), oldest first.",
+          "description": "Every probed protocol version (`SSLv2` … TLS 1.3), oldest first.",
           "items": {
             "$ref": "#/$defs/VersionScan"
           },
@@ -1697,6 +1719,16 @@
     "VersionScan": {
       "description": "One protocol version in full mode: whether the server accepts it and, if so, what it offers with it.\n\nThe enumerations are `None` where not probed: only for supported versions; groups for TLS 1.3 and the\nhighest supported of TLS 1.0–1.2 (curves and DH parameters rarely differ between those), signature\nschemes for TLS 1.2 and 1.3, renegotiation and compression for the highest supported of TLS 1.0–1.2 and\nfor `SSLv3`.",
       "properties": {
+        "cipher_specs": {
+          "description": "`SSLv2` only: the cipher specs the server offered in its `SERVER-HELLO` (3-byte codes, no TLS cipher\nsuites); may be empty (CVE-2015-3197: the server accepts specs it does not offer). `None` for other\nversions and when not supported.",
+          "items": {
+            "$ref": "#/$defs/CipherSpec"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "cipher_suites": {
           "anyOf": [
             {
@@ -1706,7 +1738,7 @@
               "type": "null"
             }
           ],
-          "description": "The accepted cipher suites."
+          "description": "The accepted cipher suites (`None` for `SSLv2`, see `cipher_specs`)."
         },
         "detail": {
           "description": "How the server turned the version down (not supported), or why it could not be probed (unknown);\n`None` if supported.",
