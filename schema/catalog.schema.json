@@ -368,6 +368,14 @@
           "description": "`CRIT`: full mode: the server reacts differently to RSA key exchange messages with valid and invalid\n `PKCS#1` v1.5 padding (ROBOT, a Bleichenbacher oracle): attackers can decrypt recorded sessions\n using RSA key exchange and sign messages with the server's key."
         },
         {
+          "const": "tls.ccs_injection",
+          "description": "`CRIT`: full mode: the server accepts a `ChangeCipherSpec` before the key exchange (CCS injection,\n CVE-2014-0224): a man in the middle can make both sides use weak keys and read and modify the traffic."
+        },
+        {
+          "const": "tls.ticketbleed",
+          "description": "`CRIT`: full mode: resuming a session from its ticket, the server pads a short session ID to 32 bytes\n from its memory (Ticketbleed, CVE-2016-9244): attackers can read up to 31 bytes of memory per\n connection, e.g. other clients' session keys."
+        },
+        {
           "const": "sig.weak_scheme",
           "description": "`WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with\n MD5, SHA-1 or SHA-224 based signature schemes."
         },

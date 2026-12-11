@@ -17,10 +17,8 @@
 use tls_check_model::registry::ProtocolVersion;
 
 use crate::server_hello::{CONTENT_TYPE_ALERT, CONTENT_TYPE_HANDSHAKE, MAX_RECORD_LEN};
-use crate::versions::{Answer, hellos, judge, no_common_suite, padded, read_until, timeout};
-use crate::{
-    ClientHello, Connect, Extension, ParseError, ProbeOptions, ServerHello, ServerResponse, VersionSupport,
-};
+use crate::versions::{AcceptedFlight, Answer, accepted_flight, hellos, padded, read_until, timeout};
+use crate::{ClientHello, Connect, Extension, ParseError, ProbeOptions};
 
 /// `heartbeat` extension (RFC 6520 §2).
 pub const EXT_HEARTBEAT: u16 = 15;
@@ -66,48 +64,18 @@ pub async fn probe_heartbleed<C: Connect>(
     version: ProtocolVersion,
     options: &ProbeOptions,
 ) -> Result<Heartbleed, String> {
-    let mut last = None;
-    for hello in heartbleed_hellos(version, options.sni.as_deref()) {
-        let bytes = hello.encode().map_err(|e| e.to_string())?;
-        let mut stream = connector.connect().await.map_err(|e| e.to_string())?;
-        let mut received = Vec::new();
-        let answer = timeout(
-            options.timeout,
-            read_until(&mut stream, &mut received, Some(&bytes), |r| {
-                ServerHello::parse_through_hello_done(r)
-            }),
-        )
-        .await;
-        if let Answer::Response(ServerResponse::ServerHello(server_hello)) = &answer
-            && server_hello.selected_version() == version.id()
-        {
-            if server_hello.extension(EXT_HEARTBEAT).is_none() {
-                return Ok(Heartbleed::NoHeartbeat);
-            }
-            let requests = requests(server_hello.version);
-            let reaction = timeout(
-                options.timeout,
-                read_until(&mut stream, &mut received, Some(&requests), heartbeat_answer),
-            )
-            .await;
-            return judge_reaction(reaction);
-        }
-        let support = judge(version, answer);
-        if !no_common_suite(&support) {
-            return Err(match support {
-                VersionSupport::NotSupported(rejection) => rejection.to_string(),
-                VersionSupport::Failed(reason) => reason,
-                VersionSupport::Supported { .. } => "server answered with a HelloRetryRequest".into(),
-            });
-        }
-        if let VersionSupport::NotSupported(rejection) = support {
-            last = Some(rejection);
-        }
+    let hellos = heartbleed_hellos(version, options.sni.as_deref());
+    let no_hellos = || format!("{version} has no heartbeat hello");
+    let AcceptedFlight { mut stream, mut received, server_hello } =
+        accepted_flight(connector, version, hellos, options, no_hellos).await?;
+    if server_hello.extension(EXT_HEARTBEAT).is_none() {
+        return Ok(Heartbleed::NoHeartbeat);
     }
-    Err(match last {
-        Some(rejection) => format!("server accepted none of the hellos ({rejection})"),
-        None => format!("{version} has no heartbeat hello"),
-    })
+    let requests = requests(server_hello.version);
+    let reaction =
+        timeout(options.timeout, read_until(&mut stream, &mut received, Some(&requests), heartbeat_answer))
+            .await;
+    judge_reaction(reaction)
 }
 
 /// The over-long request (no payload, no padding) followed by the well-formed one, as records of
@@ -433,7 +401,7 @@ mod tests {
         let result = probe_heartbleed(&connector, ProtocolVersion::Tls12, &options()).await;
         assert_eq!(result, Ok(Heartbleed::NoHeartbeat));
         let support = crate::probe_version(&connector, ProtocolVersion::Tls12, &options()).await;
-        assert!(matches!(support, VersionSupport::Supported { .. }));
+        assert!(matches!(support, crate::VersionSupport::Supported { .. }));
     }
 
     // Live hosts (`just test-live`).

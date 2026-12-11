@@ -1,7 +1,7 @@
 //! Full mode: the raw prober's enumerations for one endpoint — protocol versions (`SSLv2` with a hello of
 //! its own), then per supported version cipher suites, groups, signature schemes and
-//! renegotiation/compression, `TLS_FALLBACK_SCSV` with the second-highest supported version, Heartbleed and
-//! ROBOT with the highest supported of TLS 1.0–1.2.
+//! renegotiation/compression, `TLS_FALLBACK_SCSV` with the second-highest supported version, Heartbleed,
+//! ROBOT and CCS injection with the highest supported of TLS 1.0–1.2, and Ticketbleed with TLS 1.2.
 
 use std::future::Future;
 
@@ -9,8 +9,8 @@ use crate::progress::{Phase, Reporter};
 use futures_util::future::{OptionFuture, join_all};
 use tls_check_model::registry::ProtocolVersion;
 use tls_check_model::{
-    CipherSpec, CodePoint, Enumeration, FallbackScsv, Finding, FindingId, Heartbleed, Preference,
-    Renegotiation, Robot, Scan, Severity, Support, VersionScan,
+    CcsInjection, CipherSpec, CodePoint, Enumeration, FallbackScsv, Finding, FindingId, Heartbleed,
+    Preference, Renegotiation, Robot, Scan, Severity, Support, Ticketbleed, VersionScan,
 };
 use tls_check_probe::{
     self as probe, Connect, GroupEnumeration, PROBED_VERSIONS, ProbeOptions, RenegotiationCompression,
@@ -35,6 +35,12 @@ pub(crate) trait Prober: Sync {
     fn heartbleed(&self, version: ProtocolVersion)
     -> impl Future<Output = Result<probe::Heartbleed, String>>;
     fn robot(&self, version: ProtocolVersion) -> impl Future<Output = Result<probe::Robot, String>>;
+    fn ccs_injection(
+        &self,
+        version: ProtocolVersion,
+    ) -> impl Future<Output = Result<probe::CcsInjection, String>>;
+    /// Always with TLS 1.2.
+    fn ticketbleed(&self) -> impl Future<Output = Result<probe::Ticketbleed, String>>;
 }
 
 /// [`tls_check_probe`] over connections from `connector`.
@@ -88,6 +94,17 @@ impl<C: Connect + Sync> Prober for Probes<C> {
     fn robot(&self, version: ProtocolVersion) -> impl Future<Output = Result<probe::Robot, String>> {
         probe::probe_robot(&self.connector, version, &self.options)
     }
+
+    fn ccs_injection(
+        &self,
+        version: ProtocolVersion,
+    ) -> impl Future<Output = Result<probe::CcsInjection, String>> {
+        probe::probe_ccs_injection(&self.connector, version, &self.options)
+    }
+
+    fn ticketbleed(&self) -> impl Future<Output = Result<probe::Ticketbleed, String>> {
+        probe::probe_ticketbleed(&self.connector, &self.options)
+    }
 }
 
 /// Which enumerations run for a supported version.
@@ -114,8 +131,9 @@ impl Plan {
 
 /// Probes `SSLv2` and every version of [`PROBED_VERSIONS`] concurrently, then runs the enumerations of all
 /// supported versions concurrently, together with the `TLS_FALLBACK_SCSV` probe of the highest supported
-/// version below the highest one and the Heartbleed and ROBOT probes of the highest supported of TLS 1.0–1.2
-/// (the connector's limit bounds the connections); returns the scan and a
+/// version below the highest one, the Heartbleed, ROBOT and CCS injection probes of the highest supported of
+/// TLS 1.0–1.2 and the Ticketbleed probe if TLS 1.2 is supported (the connector's limit bounds the
+/// connections); returns the scan and a
 /// `scan.incomplete` finding if any probe failed or stopped early. Every probe is a phase of `reporter`.
 pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan, Option<Finding>) {
     let (ssl2, supports) = tokio::join!(
@@ -145,6 +163,13 @@ pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan,
     let robot = OptionFuture::from(
         highest_legacy.map(|version| reporter.during(Phase::Robot(version), prober.robot(version))),
     );
+    let ccs = OptionFuture::from(
+        highest_legacy
+            .map(|version| reporter.during(Phase::CcsInjection(version), prober.ccs_injection(version))),
+    );
+    let tls12 = supported(&ProtocolVersion::Tls12);
+    let ticketbleed =
+        OptionFuture::from(tls12.then(|| reporter.during(Phase::Ticketbleed, prober.ticketbleed())));
     let versions = join_all(PROBED_VERSIONS.into_iter().zip(supports).map(|(version, support)| async move {
         let VersionSupport::Supported { .. } = support else {
             return not_supported(version, &support);
@@ -188,12 +213,15 @@ pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan,
             }),
         }
     }));
-    let (versions, fallback, heartbleed, robot) = tokio::join!(versions, fallback, heartbleed, robot);
+    let (versions, fallback, heartbleed, robot, ccs, ticketbleed) =
+        tokio::join!(versions, fallback, heartbleed, robot, ccs, ticketbleed);
     let scan = Scan {
         versions: [ssl2_scan(ssl2)].into_iter().chain(versions).collect(),
         fallback_scsv: fallback_version.zip(fallback).map(|(version, result)| fallback_scsv(version, result)),
         heartbleed: highest_legacy.zip(heartbleed).map(|(version, result)| heartbleed_scan(version, result)),
         robot: highest_legacy.zip(robot).map(|(version, result)| robot_scan(version, result)),
+        ccs_injection: highest_legacy.zip(ccs).map(|(version, result)| ccs_scan(version, result)),
+        ticketbleed: ticketbleed.map(ticketbleed_scan),
     };
     let finding = incomplete_finding(&scan);
     (scan, finding)
@@ -235,6 +263,29 @@ fn robot_scan(version: ProtocolVersion, result: Result<probe::Robot, String>) ->
         rsa_key_exchange,
         strong_oracle,
         shortened_flow,
+        detail,
+    }
+}
+
+fn ccs_scan(version: ProtocolVersion, result: Result<probe::CcsInjection, String>) -> CcsInjection {
+    let (vulnerable, reaction, detail) = match result {
+        Ok(probe::CcsInjection { vulnerable, reaction }) => (Some(vulnerable), Some(reaction), None),
+        Err(reason) => (None, None, Some(reason)),
+    };
+    CcsInjection { version: CodePoint::version(version.id()), vulnerable, reaction, detail }
+}
+
+fn ticketbleed_scan(result: Result<probe::Ticketbleed, String>) -> Ticketbleed {
+    let (vulnerable, session_ticket, detail) = match result {
+        Ok(probe::Ticketbleed::NoTicket) => (Some(false), Some(false), None),
+        Ok(probe::Ticketbleed::NotVulnerable) => (Some(false), Some(true), None),
+        Ok(probe::Ticketbleed::Vulnerable) => (Some(true), Some(true), None),
+        Err(reason) => (None, None, Some(reason)),
+    };
+    Ticketbleed {
+        version: CodePoint::version(ProtocolVersion::Tls12.id()),
+        vulnerable,
+        session_ticket,
         detail,
     }
 }
@@ -334,6 +385,16 @@ fn incomplete_finding(scan: &Scan) -> Option<Finding> {
     {
         reasons.push(format!("{} ROBOT: {reason}", robot.version));
     }
+    if let Some(ccs) = &scan.ccs_injection
+        && let Some(reason) = &ccs.detail
+    {
+        reasons.push(format!("{} CCS injection: {reason}", ccs.version));
+    }
+    if let Some(ticketbleed) = &scan.ticketbleed
+        && let Some(reason) = &ticketbleed.detail
+    {
+        reasons.push(format!("{} Ticketbleed: {reason}", ticketbleed.version));
+    }
     (!reasons.is_empty()).then(|| {
         Finding::new(FindingId::ScanIncomplete, Severity::Info, "full scan incomplete")
             .with_detail(format!("{}; the results may lack accepted settings", reasons.join("; ")))
@@ -369,6 +430,10 @@ mod tests {
         heartbleed: Option<Result<probe::Heartbleed, String>>,
         /// `None`: no RSA key exchange.
         robot: Option<Result<probe::Robot, String>>,
+        /// `None`: refused with `unexpected_message`.
+        ccs: Option<Result<probe::CcsInjection, String>>,
+        /// `None`: no session ticket.
+        ticketbleed: Option<Result<probe::Ticketbleed, String>>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -466,6 +531,20 @@ mod tests {
             self.record("robot", version).await;
             self.robot.clone().unwrap_or(Ok(probe::Robot::NoRsaKeyExchange))
         }
+
+        async fn ccs_injection(&self, version: ProtocolVersion) -> Result<probe::CcsInjection, String> {
+            self.record("ccs_injection", version).await;
+            self.ccs.clone().unwrap_or_else(|| Ok(refused()))
+        }
+
+        async fn ticketbleed(&self) -> Result<probe::Ticketbleed, String> {
+            self.record("ticketbleed", Tls12).await;
+            self.ticketbleed.clone().unwrap_or(Ok(probe::Ticketbleed::NoTicket))
+        }
+    }
+
+    fn refused() -> probe::CcsInjection {
+        probe::CcsInjection { vulnerable: false, reaction: "fatal alert unexpected_message (10)".into() }
     }
 
     fn version_scan(scan: &Scan, version: ProtocolVersion) -> &VersionScan {
@@ -519,6 +598,8 @@ mod tests {
             "fallback_scsv TLSv1.2",
             "heartbleed TLSv1.2",
             "robot TLSv1.2",
+            "ccs_injection TLSv1.2",
+            "ticketbleed TLSv1.2",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -561,6 +642,8 @@ mod tests {
                     Phase::FallbackScsv(Tls12),
                     Phase::Heartbleed(Tls12),
                     Phase::Robot(Tls12),
+                    Phase::CcsInjection(Tls12),
+                    Phase::Ticketbleed,
                 ]
                 .map(|phase| format!("{phase:?}")),
             )
@@ -626,6 +709,7 @@ mod tests {
         assert_eq!(
             probed,
             [
+                "ccs_injection TLSv1.1",
                 "fallback_scsv TLSv1.0",
                 "groups TLSv1.1",
                 "heartbleed TLSv1.1",
@@ -952,5 +1036,94 @@ mod tests {
             finding.unwrap().detail.as_deref(),
             Some("TLSv1.2 ROBOT: connection refused; the results may lack accepted settings")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ccs_injection_with_the_highest_version_before_tls13() {
+        let mut fake = Fake::supporting(&[Ssl3, Tls10, Tls11, Tls13]);
+
+        let (result, finding) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(finding, None);
+        let probed: Vec<_> = fake.calls().into_iter().filter(|c| c.starts_with("ccs")).collect();
+        assert_eq!(probed, ["ccs_injection TLSv1.1"]);
+        let ccs = |vulnerable, reaction: &str| CcsInjection {
+            version: CodePoint::version(0x0302),
+            vulnerable: Some(vulnerable),
+            reaction: Some(reaction.into()),
+            detail: None,
+        };
+        assert_eq!(result.ccs_injection, Some(ccs(false, "fatal alert unexpected_message (10)")));
+
+        fake.ccs = Some(Ok(probe::CcsInjection {
+            vulnerable: true,
+            reaction: "fatal alert bad_record_mac (20)".into(),
+        }));
+        let (result, _) = scan(&fake, Reporter::new(None, None)).await;
+        assert_eq!(result.ccs_injection, Some(ccs(true, "fatal alert bad_record_mac (20)")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_ccs_injection_probe_makes_the_scan_incomplete() {
+        let mut fake = Fake::supporting(&[Tls12]);
+        fake.ccs = Some(Err("unexpected record of type 20".into()));
+
+        let (scan, finding) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(
+            scan.ccs_injection,
+            Some(CcsInjection {
+                version: CodePoint::version(0x0303),
+                vulnerable: None,
+                reaction: None,
+                detail: Some("unexpected record of type 20".into())
+            })
+        );
+        assert_eq!(
+            finding.unwrap().detail.as_deref(),
+            Some(
+                "TLSv1.2 CCS injection: unexpected record of type 20; the results may lack accepted settings"
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ticketbleed_only_with_tls12() {
+        let mut fake = Fake::supporting(&[Tls11, Tls12, Tls13]);
+        let ticketbleed = |vulnerable, session_ticket, detail: Option<&str>| Ticketbleed {
+            version: CodePoint::version(0x0303),
+            vulnerable,
+            session_ticket,
+            detail: detail.map(str::to_owned),
+        };
+
+        let (result, finding) = scan(&fake, Reporter::new(None, None)).await;
+        assert_eq!(finding, None);
+        assert_eq!(result.ticketbleed, Some(ticketbleed(Some(false), Some(false), None)));
+
+        fake.ticketbleed = Some(Ok(probe::Ticketbleed::NotVulnerable));
+        let (result, _) = scan(&fake, Reporter::new(None, None)).await;
+        assert_eq!(result.ticketbleed, Some(ticketbleed(Some(false), Some(true), None)));
+
+        fake.ticketbleed = Some(Ok(probe::Ticketbleed::Vulnerable));
+        let (result, _) = scan(&fake, Reporter::new(None, None)).await;
+        assert_eq!(result.ticketbleed, Some(ticketbleed(Some(true), Some(true), None)));
+
+        fake.ticketbleed = Some(Err("the server did not resume the session from its ticket".into()));
+        let (result, finding) = scan(&fake, Reporter::new(None, None)).await;
+        let reason = "the server did not resume the session from its ticket";
+        assert_eq!(result.ticketbleed, Some(ticketbleed(None, None, Some(reason))));
+        assert_eq!(
+            finding.unwrap().detail.as_deref(),
+            Some(format!("TLSv1.2 Ticketbleed: {reason}; the results may lack accepted settings").as_str())
+        );
+
+        let fake = Fake::supporting(&[Tls11, Tls13]);
+        let (result, _) = scan(&fake, Reporter::new(None, None)).await;
+        assert_eq!(
+            (result.ticketbleed, result.ccs_injection.map(|c| c.version.name)),
+            (None, Some("TLSv1.1".into()))
+        );
+        assert!(!fake.calls().iter().any(|c| c.starts_with("ticketbleed")), "{:?}", fake.calls());
     }
 }

@@ -10,8 +10,9 @@ mod containers {
     use tls_check_model::registry::ProtocolVersion;
     use tls_check_probe::{
         COMPRESSION_NULL, Connect, FallbackScsv, Heartbleed, Preference, ProbeOptions, Ssl2Support,
-        VersionSupport, enumerate, enumerate_groups, enumerate_signature_schemes, enumerate_suites,
-        probe_fallback_scsv, probe_heartbleed, probe_renegotiation_compression, probe_ssl2,
+        Ticketbleed, VersionSupport, enumerate, enumerate_groups, enumerate_signature_schemes,
+        enumerate_suites, probe_ccs_injection, probe_fallback_scsv, probe_heartbleed,
+        probe_renegotiation_compression, probe_ssl2, probe_ticketbleed,
     };
 
     const PORT: u16 = 14433;
@@ -136,5 +137,22 @@ mod containers {
             let result = probe_heartbleed(&connector(), version, &options()).await;
             assert_eq!(result, Ok(Heartbleed::NoHeartbeat), "{version}");
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    async fn early_change_cipher_spec_is_refused() {
+        for version in [ProtocolVersion::Tls10, ProtocolVersion::Tls12] {
+            let result = probe_ccs_injection(&connector(), version, &options()).await.unwrap();
+            assert!(!result.vulnerable, "{version}: {result:?}");
+            assert_eq!(result.reaction, "fatal alert unexpected_message (10)", "{version}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    async fn ticket_resumption_echoes_the_session_id() {
+        // s_server issues TLS 1.2 session tickets by default
+        assert_eq!(probe_ticketbleed(&connector(), &options()).await, Ok(Ticketbleed::NotVulnerable));
     }
 }

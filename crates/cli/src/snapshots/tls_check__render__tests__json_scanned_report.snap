@@ -262,6 +262,24 @@ expression: render_json(&scanned_report())
           "strong_oracle": null,
           "shortened_flow": null,
           "detail": null
+        },
+        "ccs_injection": {
+          "version": {
+            "id": 771,
+            "name": "TLSv1.2"
+          },
+          "vulnerable": false,
+          "reaction": "fatal alert unexpected_message (10)",
+          "detail": null
+        },
+        "ticketbleed": {
+          "version": {
+            "id": 771,
+            "name": "TLSv1.2"
+          },
+          "vulnerable": false,
+          "session_ticket": true,
+          "detail": null
         }
       },
       "hsts": {

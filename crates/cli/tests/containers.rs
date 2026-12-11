@@ -170,6 +170,18 @@ mod containers {
             (&false.into(), &true.into()),
             "{robot}"
         );
+        let ccs = &endpoint["scan"]["ccs_injection"];
+        assert_eq!(
+            (&ccs["version"]["name"], &ccs["vulnerable"]),
+            (&"TLSv1.2".into(), &false.into()),
+            "{ccs}"
+        );
+        let ticketbleed = &endpoint["scan"]["ticketbleed"];
+        assert_eq!(
+            (&ticketbleed["vulnerable"], &ticketbleed["session_ticket"]),
+            (&false.into(), &true.into()),
+            "{ticketbleed}"
+        );
         let findings: Vec<_> = endpoint["findings"]
             .as_array()
             .unwrap()
@@ -192,6 +204,8 @@ mod containers {
             "tls.compression",
             "tls.insecure_renegotiation",
             "tls.robot",
+            "tls.ccs_injection",
+            "tls.ticketbleed",
             "scan.incomplete",
         ] {
             assert!(!findings.iter().any(|(id, _)| *id == absent), "{absent}: {findings:?}");

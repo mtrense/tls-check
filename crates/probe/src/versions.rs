@@ -13,7 +13,9 @@ use std::time::Duration;
 use tls_check_model::registry::{CipherSuite, GroupKind, NamedGroup, ProtocolVersion};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{Alert, ClientHello, Extension, KeyShareEntry, ParseError, ServerFlight, ServerResponse};
+use crate::{
+    Alert, ClientHello, Extension, KeyShareEntry, ParseError, ServerFlight, ServerHello, ServerResponse,
+};
 
 /// Versions [`enumerate`] probes, oldest first (`SSLv2` needs a different hello format, see
 /// [`crate::probe_ssl2`]).
@@ -286,6 +288,64 @@ pub(crate) async fn read_until<S: AsyncRead + AsyncWrite + Unpin, R>(
             Ok(n) => received.extend_from_slice(&buf[..n]),
         }
     }
+}
+
+/// A connection on which the server answered a hello with a TLS ≤ 1.2 `ServerHello` for the probed
+/// version, its flight read up to `ServerHelloDone`.
+pub(crate) struct AcceptedFlight<S> {
+    pub(crate) stream: S,
+    /// Everything received so far (the flight, possibly more).
+    pub(crate) received: Vec<u8>,
+    pub(crate) server_hello: ServerHello,
+}
+
+/// Tries `hellos` (TLS ≤ 1.2 hellos for `version`, one connection each) until the server answers one with
+/// a `ServerHello` for `version`, read up to `ServerHelloDone`; a hello without a common cipher suite moves
+/// on to the next one.
+///
+/// # Errors
+///
+/// The reason when the server accepted none of the hellos, answered with another version, another alert or
+/// something unexpected, or could not be reached; `no_hellos` when `hellos` is empty.
+pub(crate) async fn accepted_flight<C: Connect>(
+    connector: &C,
+    version: ProtocolVersion,
+    hellos: Vec<ClientHello>,
+    options: &ProbeOptions,
+    no_hellos: impl FnOnce() -> String,
+) -> Result<AcceptedFlight<C::Stream>, String> {
+    let mut last = None;
+    for hello in hellos {
+        let bytes = hello.encode().map_err(|e| e.to_string())?;
+        let mut stream = connector.connect().await.map_err(|e| e.to_string())?;
+        let mut received = Vec::new();
+        let answer = timeout(
+            options.timeout,
+            read_until(&mut stream, &mut received, Some(&bytes), ServerHello::parse_through_hello_done),
+        )
+        .await;
+        if let Answer::Response(ServerResponse::ServerHello(server_hello)) = &answer
+            && server_hello.selected_version() == version.id()
+        {
+            let server_hello = server_hello.clone();
+            return Ok(AcceptedFlight { stream, received, server_hello });
+        }
+        let support = judge(version, answer);
+        if !no_common_suite(&support) {
+            return Err(match support {
+                VersionSupport::NotSupported(rejection) => rejection.to_string(),
+                VersionSupport::Failed(reason) => reason,
+                VersionSupport::Supported { .. } => "server answered with a HelloRetryRequest".into(),
+            });
+        }
+        if let VersionSupport::NotSupported(rejection) = support {
+            last = Some(rejection);
+        }
+    }
+    Err(match last {
+        Some(rejection) => format!("server accepted none of the hellos ({rejection})"),
+        None => no_hellos(),
+    })
 }
 
 pub(crate) fn judge(version: ProtocolVersion, answer: Answer) -> VersionSupport {

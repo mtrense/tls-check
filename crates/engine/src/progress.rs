@@ -91,6 +91,10 @@ pub enum Phase {
     Heartbleed(ProtocolVersion),
     /// Full mode: ROBOT, with this version.
     Robot(ProtocolVersion),
+    /// Full mode: CCS injection, with this version.
+    CcsInjection(ProtocolVersion),
+    /// Full mode: Ticketbleed (always TLS 1.2).
+    Ticketbleed,
     /// Full mode, HTTP targets: the HSTS request.
     Hsts,
 }

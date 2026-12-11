@@ -30,6 +30,8 @@ tls
   tls.insecure_renegotiation      CRIT             ✓            Secure renegotiation not supported
   tls.heartbleed                  CRIT             ✓            Heartbleed (CVE-2014-0160)
   tls.robot                       CRIT             ✓            ROBOT (Bleichenbacher oracle)
+  tls.ccs_injection               CRIT             ✓            CCS injection (CVE-2014-0224)
+  tls.ticketbleed                 CRIT             ✓            Ticketbleed (CVE-2016-9244)
 
 cert
   cert.unparseable                CRIT       ✓     ✓            Certificate cannot be parsed
@@ -108,4 +110,4 @@ hsts
   hsts.short_max_age              WARN             ✓            HSTS max-age below 6 months [HTTP targets]
   hsts.request_failed             INFO             ✓            HSTS not checked [HTTP targets]
 
-70 checks. ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
+72 checks. ONLINE: needs third-party lookups (never with --offline); [...]: conditions.

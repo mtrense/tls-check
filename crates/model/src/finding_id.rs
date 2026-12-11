@@ -209,6 +209,13 @@ finding_ids! {
     /// `PKCS#1` v1.5 padding (ROBOT, a Bleichenbacher oracle): attackers can decrypt recorded sessions
     /// using RSA key exchange and sign messages with the server's key.
     TlsRobot = "tls.robot",
+    /// `CRIT`: full mode: the server accepts a `ChangeCipherSpec` before the key exchange (CCS injection,
+    /// CVE-2014-0224): a man in the middle can make both sides use weak keys and read and modify the traffic.
+    TlsCcsInjection = "tls.ccs_injection",
+    /// `CRIT`: full mode: resuming a session from its ticket, the server pads a short session ID to 32 bytes
+    /// from its memory (Ticketbleed, CVE-2016-9244): attackers can read up to 31 bytes of memory per
+    /// connection, e.g. other clients' session keys.
+    TlsTicketbleed = "tls.ticketbleed",
     /// `WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with
     /// MD5, SHA-1 or SHA-224 based signature schemes.
     SigWeakScheme = "sig.weak_scheme",

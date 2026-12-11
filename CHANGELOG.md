@@ -11,6 +11,7 @@ All notable changes to this project are documented in this file. The format is b
 - Full mode checks `TLS_FALLBACK_SCSV` (RFC 7507) with the second-highest supported version: a `Fallback` row in Protocols, `fallback_scsv` in the JSON `scan` and a finding `proto.no_fallback_scsv` (`WARN`, `INFO` when the TLS 1.3 downgrade sentinel still protects TLS 1.3 clients; caps the grade at A-)
 - Full mode probes Heartbleed (CVE-2014-0160) non-destructively with the highest supported of TLS 1.0–1.2: a `Heartbleed` row in Protocols, `heartbleed` in the JSON `scan` and a `CRIT` finding `tls.heartbleed`
 - Full mode checks for ROBOT (Bleichenbacher oracle) with the highest supported of TLS 1.0–1.2: five `ClientKeyExchange` messages with valid and broken PKCS#1 padding over RSA key exchange, with and without `ChangeCipherSpec`/`Finished`; a `ROBOT` row in Protocols, `robot` in the JSON `scan` and a `CRIT` finding `tls.robot` (strong or weak oracle)
+- Full mode probes CCS injection (CVE-2014-0224) with the highest supported of TLS 1.0–1.2 (two early `ChangeCipherSpec` records) and Ticketbleed (CVE-2016-9244) with TLS 1.2 (resuming the server's own session ticket with a 16-byte session ID): `CCS inject` and `Ticketbleed` rows in Protocols, `ccs_injection` and `ticketbleed` in the JSON `scan` and `CRIT` findings `tls.ccs_injection` and `tls.ticketbleed`
 
 ## [0.2.0] - 2026-12-06
 

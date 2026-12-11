@@ -14,11 +14,12 @@ tls-check-model.workspace = true
 # ROBOT: raw RSA encryption of crafted PKCS#1 v1.5 blocks, the leaf certificate's RSA key
 num-bigint.workspace = true
 x509-parser.workspace = true
+# Ticketbleed: a complete TLS 1.2 handshake to obtain a session ticket
+rustls.workspace = true
+tokio-rustls.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "time"] }
 
 [dev-dependencies]
-# cross-check: rustls' server-side Acceptor must parse the ClientHellos built here
-rustls.workspace = true
 # self-signed certificate for the rustls server answering in the ServerHello parser tests
 tls-check-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util"] }

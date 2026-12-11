@@ -177,6 +177,8 @@ fn label(phase: Phase) -> String {
         Phase::FallbackScsv(v) => format!("{v} fallback SCSV"),
         Phase::Heartbleed(v) => format!("{v} Heartbleed"),
         Phase::Robot(v) => format!("{v} ROBOT"),
+        Phase::CcsInjection(v) => format!("{v} CCS injection"),
+        Phase::Ticketbleed => "TLSv1.2 Ticketbleed".to_owned(),
         Phase::Hsts => "HSTS".into(),
     }
 }

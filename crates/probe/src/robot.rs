@@ -279,7 +279,7 @@ async fn write<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> io::Resul
 }
 
 /// Reads until the first record after the handshake records already in `received`.
-async fn read_reaction<S: AsyncRead + Unpin>(
+pub(crate) async fn read_reaction<S: AsyncRead + Unpin>(
     stream: &mut S,
     mut received: Vec<u8>,
 ) -> Result<Reaction, ParseError> {
@@ -297,7 +297,7 @@ async fn read_reaction<S: AsyncRead + Unpin>(
 }
 
 /// [`Reaction::Reset`] for a reset connection, [`Reaction::Closed`] otherwise.
-fn closed(error: &io::Error) -> Reaction {
+pub(crate) fn closed(error: &io::Error) -> Reaction {
     match error.kind() {
         io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => Reaction::Reset,
         _ => Reaction::Closed,

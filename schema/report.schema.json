@@ -200,6 +200,40 @@
       ],
       "type": "object"
     },
+    "CcsInjection": {
+      "description": "CCS injection (CVE-2014-0224): whether the server accepts a `ChangeCipherSpec` before the key exchange\n(two are sent right after its `ServerHelloDone`; one that fails to decrypt the second accepted the first).",
+      "properties": {
+        "detail": {
+          "description": "Why the probe failed; `None` if it succeeded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reaction": {
+          "description": "The server's reaction to the early `ChangeCipherSpec` records, e.g.\n`fatal alert unexpected_message (10)` or `connection closed`; `None` if unknown.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "$ref": "#/$defs/CodePoint",
+          "description": "The version the probe used: the highest supported of TLS 1.0–1.2."
+        },
+        "vulnerable": {
+          "description": "Whether the server accepted the early `ChangeCipherSpec`; `None` if unknown (see `detail`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
     "Certificate": {
       "description": "One certificate of the presented chain, as parsed (not judged).",
       "properties": {
@@ -1105,6 +1139,14 @@
           "description": "`CRIT`: full mode: the server reacts differently to RSA key exchange messages with valid and invalid\n `PKCS#1` v1.5 padding (ROBOT, a Bleichenbacher oracle): attackers can decrypt recorded sessions\n using RSA key exchange and sign messages with the server's key."
         },
         {
+          "const": "tls.ccs_injection",
+          "description": "`CRIT`: full mode: the server accepts a `ChangeCipherSpec` before the key exchange (CCS injection,\n CVE-2014-0224): a man in the middle can make both sides use weak keys and read and modify the traffic."
+        },
+        {
+          "const": "tls.ticketbleed",
+          "description": "`CRIT`: full mode: resuming a session from its ticket, the server pads a short session ID to 32 bytes\n from its memory (Ticketbleed, CVE-2016-9244): attackers can read up to 31 bytes of memory per\n connection, e.g. other clients' session keys."
+        },
+        {
           "const": "sig.weak_scheme",
           "description": "`WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with\n MD5, SHA-1 or SHA-224 based signature schemes."
         },
@@ -1610,6 +1652,17 @@
     "Scan": {
       "description": "Full mode (`--full`): what the raw prober found out about one endpoint, beyond the one handshake.",
       "properties": {
+        "ccs_injection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CcsInjection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "CCS injection (CVE-2014-0224), probed with the highest supported of TLS 1.0–1.2; `None` if not\nprobed (none of them supported)."
+        },
         "fallback_scsv": {
           "anyOf": [
             {
@@ -1642,6 +1695,17 @@
             }
           ],
           "description": "ROBOT (Bleichenbacher oracle, CVE-2017-13099 and others), probed with the highest supported of\nTLS 1.0–1.2; `None` if not probed (none of them supported)."
+        },
+        "ticketbleed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ticketbleed"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ticketbleed (CVE-2016-9244), probed with TLS 1.2; `None` if not probed (TLS 1.2 not supported)."
         },
         "versions": {
           "description": "Every probed protocol version (`SSLv2` … TLS 1.3), oldest first.",
@@ -1752,6 +1816,40 @@
       "required": [
         "host",
         "port"
+      ],
+      "type": "object"
+    },
+    "Ticketbleed": {
+      "description": "Ticketbleed (CVE-2016-9244): whether the server, resuming a session from its ticket, echoes a 16-byte\nsession ID padded to 32 bytes from its memory.",
+      "properties": {
+        "detail": {
+          "description": "Why the probe failed; `None` if it succeeded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_ticket": {
+          "description": "Whether the server issued a session ticket in a TLS 1.2 handshake (without, nothing was resumed);\n`None` if unknown.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "version": {
+          "$ref": "#/$defs/CodePoint",
+          "description": "The version the probe used: TLS 1.2."
+        },
+        "vulnerable": {
+          "description": "Whether the server echoed more than the session ID sent; `None` if unknown (see `detail`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "version"
       ],
       "type": "object"
     },

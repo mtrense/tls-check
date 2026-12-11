@@ -9,9 +9,10 @@ use owo_colors::{OwoColorize, Style};
 use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
 use tls_check_model::{
-    Caa, ChainEntry, Check, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, Enumeration, ErrorReport,
-    FallbackScsv, Finding, FindingId, Grade, Heartbleed, Mode, Preference, Renegotiation, Report, Revocation,
-    RevocationStatus, Robot, Scan, SctSource, Severity, Support, Target, TlsaRecord,
+    Caa, CcsInjection, ChainEntry, Check, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, Enumeration,
+    ErrorReport, FallbackScsv, Finding, FindingId, Grade, Heartbleed, Mode, Preference, Renegotiation,
+    Report, Revocation, RevocationStatus, Robot, Scan, SctSource, Severity, Support, Target, Ticketbleed,
+    TlsaRecord,
 };
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
@@ -285,8 +286,8 @@ fn endpoint_sections(
     Ok(())
 }
 
-/// Full mode: the Protocols section (one row per probed version, then `TLS_FALLBACK_SCSV`, Heartbleed and
-/// ROBOT if probed) and a section per supported version with
+/// Full mode: the Protocols section (one row per probed version, then `TLS_FALLBACK_SCSV`, Heartbleed,
+/// ROBOT, CCS injection and Ticketbleed if probed) and a section per supported version with
 /// its cipher suites (one per line; `SSLv2`: cipher specs), groups, DH size, signature schemes and
 /// renegotiation/compression, headings followed by `suffix`.
 fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -> io::Result<()> {
@@ -306,6 +307,12 @@ fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -
     }
     if let Some(robot) = &scan.robot {
         row(out, "ROBOT", robot_status(robot))?;
+    }
+    if let Some(ccs) = &scan.ccs_injection {
+        row(out, "CCS inject", ccs_status(ccs))?;
+    }
+    if let Some(ticketbleed) = &scan.ticketbleed {
+        row(out, "Ticketbleed", ticketbleed_status(ticketbleed))?;
     }
     for version in scan.versions.iter().filter(|v| v.support == Support::Supported) {
         writeln!(out)?;
@@ -409,6 +416,30 @@ fn robot_status(robot: &Robot) -> String {
         (Some(false), Some(false)) => format!("not vulnerable ({version}, no RSA key exchange)"),
         (Some(false), _) => format!("not vulnerable ({version}, same reaction to valid and invalid padding)"),
         (None, _) => format!("unknown ({})", robot.detail.as_deref().unwrap_or("-")),
+    }
+}
+
+/// `not vulnerable (<version>, early ChangeCipherSpec refused: <reaction>)`, `vulnerable (<version>, early
+/// ChangeCipherSpec accepted: <reaction>)` or `unknown (<detail>)`.
+fn ccs_status(ccs: &CcsInjection) -> String {
+    let version = &ccs.version;
+    let reaction = ccs.reaction.as_deref().unwrap_or("-");
+    match ccs.vulnerable {
+        Some(true) => format!("vulnerable ({version}, early ChangeCipherSpec accepted: {reaction})"),
+        Some(false) => format!("not vulnerable ({version}, early ChangeCipherSpec refused: {reaction})"),
+        None => format!("unknown ({})", ccs.detail.as_deref().unwrap_or("-")),
+    }
+}
+
+/// `not vulnerable (<version>, no session tickets|session ID echoed as sent)`, `vulnerable (<version>,
+/// session ID padded to 32 bytes)` or `unknown (<detail>)`.
+fn ticketbleed_status(ticketbleed: &Ticketbleed) -> String {
+    let version = &ticketbleed.version;
+    match (ticketbleed.vulnerable, ticketbleed.session_ticket) {
+        (Some(true), _) => format!("vulnerable ({version}, session ID padded to 32 bytes)"),
+        (Some(false), Some(false)) => format!("not vulnerable ({version}, no session tickets)"),
+        (Some(false), _) => format!("not vulnerable ({version}, session ID echoed as sent)"),
+        (None, _) => format!("unknown ({})", ticketbleed.detail.as_deref().unwrap_or("-")),
     }
 }
 
@@ -712,10 +743,10 @@ mod tests {
 
     use time::OffsetDateTime;
     use tls_check_model::{
-        AltName, CaaIssuer, CaaRecord, Certificate, Check, CipherSpec, ClientAuthRequest, CodePoint, CtLog,
-        CtLogState, DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FallbackScsv,
-        FetchedCertificate, FindingId, Fingerprints, Grade, GradeCap, Handshake, Heartbleed, Hsts,
-        Preference, PublicKey, Renegotiation, RevocationSource, Robot, Scan, Sct, Support, TlsaRecord,
+        AltName, CaaIssuer, CaaRecord, CcsInjection, Certificate, Check, CipherSpec, ClientAuthRequest,
+        CodePoint, CtLog, CtLogState, DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint,
+        FallbackScsv, FetchedCertificate, FindingId, Fingerprints, Grade, GradeCap, Handshake, Heartbleed,
+        Hsts, Preference, PublicKey, Renegotiation, RevocationSource, Robot, Scan, Sct, Support, TlsaRecord,
         TrustResult, TrustStoreKind, UnparseableCertificate, Validity, VersionScan,
     };
     use tls_check_net::DnsError;
@@ -879,6 +910,33 @@ mod tests {
     }
 
     /// Full mode: one endpoint with `SSLv2`, TLS 1.0, 1.2 and 1.3; `SSLv3` unknown, TLS 1.1 rejected.
+    fn no_heartbeat() -> Heartbleed {
+        Heartbleed {
+            version: CodePoint::version(0x0303),
+            vulnerable: Some(false),
+            heartbeat: Some(false),
+            detail: None,
+        }
+    }
+
+    fn ccs_refused() -> CcsInjection {
+        CcsInjection {
+            version: CodePoint::version(0x0303),
+            vulnerable: Some(false),
+            reaction: Some("fatal alert unexpected_message (10)".into()),
+            detail: None,
+        }
+    }
+
+    fn ticket_echoed() -> Ticketbleed {
+        Ticketbleed {
+            version: CodePoint::version(0x0303),
+            vulnerable: Some(false),
+            session_ticket: Some(true),
+            detail: None,
+        }
+    }
+
     fn robot_not_vulnerable() -> Robot {
         Robot {
             version: CodePoint::version(0x0303),
@@ -971,13 +1029,10 @@ mod tests {
                 downgrade_sentinel: None,
                 detail: None,
             }),
-            heartbleed: Some(Heartbleed {
-                version: CodePoint::version(0x0303),
-                vulnerable: Some(false),
-                heartbeat: Some(false),
-                detail: None,
-            }),
+            heartbleed: Some(no_heartbeat()),
             robot: Some(robot_not_vulnerable()),
+            ccs_injection: Some(ccs_refused()),
+            ticketbleed: Some(ticket_echoed()),
         };
         let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { unreachable!() };
         endpoint.scan = Some(scan);
@@ -1227,6 +1282,49 @@ mod tests {
         assert_eq!(status(None, None, None, None, Some("reset")), "unknown (reset)");
     }
 
+    #[test]
+    fn ccs_status_per_result() {
+        let status = |vulnerable, reaction: Option<&str>, detail: Option<&str>| {
+            ccs_status(&CcsInjection {
+                version: CodePoint::version(0x0303),
+                vulnerable,
+                reaction: reaction.map(str::to_owned),
+                detail: detail.map(str::to_owned),
+            })
+        };
+        assert_eq!(
+            status(Some(false), Some("connection closed"), None),
+            "not vulnerable (TLSv1.2, early ChangeCipherSpec refused: connection closed)"
+        );
+        assert_eq!(
+            status(Some(true), Some("fatal alert bad_record_mac (20)"), None),
+            "vulnerable (TLSv1.2, early ChangeCipherSpec accepted: fatal alert bad_record_mac (20))"
+        );
+        assert_eq!(status(None, None, Some("reset")), "unknown (reset)");
+    }
+
+    #[test]
+    fn ticketbleed_status_per_result() {
+        let status = |vulnerable, session_ticket, detail: Option<&str>| {
+            ticketbleed_status(&Ticketbleed {
+                version: CodePoint::version(0x0303),
+                vulnerable,
+                session_ticket,
+                detail: detail.map(str::to_owned),
+            })
+        };
+        assert_eq!(status(Some(false), Some(false), None), "not vulnerable (TLSv1.2, no session tickets)");
+        assert_eq!(
+            status(Some(false), Some(true), None),
+            "not vulnerable (TLSv1.2, session ID echoed as sent)"
+        );
+        assert_eq!(
+            status(Some(true), Some(true), None),
+            "vulnerable (TLSv1.2, session ID padded to 32 bytes)"
+        );
+        assert_eq!(status(None, None, Some("reset")), "unknown (reset)");
+    }
+
     /// `--all-ips` with a failed address and two differing checked ones.
     fn all_ips_report() -> Report {
         let mut report = Report::new("example.com".parse().unwrap());
@@ -1374,7 +1472,7 @@ kx
 cert
   cert.trust_mismatch WARN       ✓     ✓            Trust stores disagree [without --ca-file]
 
-2 of 70 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
+2 of 72 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
 "
         );
     }

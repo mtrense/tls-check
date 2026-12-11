@@ -1,6 +1,6 @@
 //! Full mode: risks derived from the configuration the raw prober found — protocol versions, weak cipher
 //! suites, DH parameters, compression, renegotiation, signature schemes — and from its active probes
-//! (`TLS_FALLBACK_SCSV`, Heartbleed, ROBOT).
+//! (`TLS_FALLBACK_SCSV`, Heartbleed, ROBOT, CCS injection, Ticketbleed).
 
 use tls_check_model::registry::{
     CipherMode, CipherStrength, CipherSuite, ProtocolVersion, SignatureScheme, Ssl2CipherSpec, Weakness,
@@ -43,6 +43,8 @@ pub(crate) fn findings(scan: &Scan) -> Vec<Finding> {
         insecure_renegotiation(scan),
         heartbleed(scan),
         robot(scan),
+        ccs_injection(scan),
+        ticketbleed(scan),
         weak_signature_schemes(scan),
     ]
     .into_iter()
@@ -260,6 +262,30 @@ fn heartbleed(scan: &Scan) -> Option<Finding> {
     )
 }
 
+/// Only when the server is known to accept the early `ChangeCipherSpec`, not when the probe failed.
+fn ccs_injection(scan: &Scan) -> Option<Finding> {
+    let ccs = scan.ccs_injection.as_ref().filter(|c| c.vulnerable == Some(true))?;
+    Some(Finding::new(FindingId::TlsCcsInjection, Severity::Crit, "CCS injection (CVE-2014-0224)").with_detail(
+        format!(
+            "With {} the server accepted a ChangeCipherSpec before the key exchange (it then answered {}): a man \
+             in the middle can make it use weak keys and read and modify the traffic; update the TLS library \
+             (OpenSSL 0.9.8za, 1.0.0m, 1.0.1h or later)",
+            ccs.version,
+            ccs.reaction.as_deref().unwrap_or("-")
+        ),
+    ))
+}
+
+/// Only when the server is known to pad the session ID, not when the probe failed.
+fn ticketbleed(scan: &Scan) -> Option<Finding> {
+    scan.ticketbleed.as_ref().filter(|t| t.vulnerable == Some(true))?;
+    Some(Finding::new(FindingId::TlsTicketbleed, Severity::Crit, "Ticketbleed (CVE-2016-9244)").with_detail(
+        "Resuming a TLS 1.2 session from its ticket, the server echoed a 16-byte session ID as 32 bytes, padded \
+         from its memory: attackers can read memory such as other clients' session keys; update the load \
+         balancer (F5 BIG-IP: see K05121675) or disable session tickets",
+    ))
+}
+
 /// Only when the server is known to be an oracle, not when the probe failed. Weak oracles are `CRIT` too:
 /// they need more queries, but the attack stays practical.
 fn robot(scan: &Scan) -> Option<Finding> {
@@ -314,8 +340,8 @@ fn weak_signature_schemes(scan: &Scan) -> Option<Finding> {
 mod tests {
     use tls_check_model::registry::ProtocolVersion;
     use tls_check_model::{
-        CodePoint, Enumeration, FallbackScsv, FindingId, Heartbleed, Preference, Renegotiation, Robot,
-        Severity, Support, VersionScan,
+        CcsInjection, CodePoint, Enumeration, FallbackScsv, FindingId, Heartbleed, Preference, Renegotiation,
+        Robot, Severity, Support, Ticketbleed, VersionScan,
     };
 
     use tls_check_model::CipherSpec;
@@ -349,6 +375,8 @@ mod tests {
             fallback_scsv: None,
             heartbleed: None,
             robot: None,
+            ccs_injection: None,
+            ticketbleed: None,
         }
     }
 
@@ -756,6 +784,71 @@ mod tests {
         }
     }
 
+    fn with_ccs(mut scan: Scan, vulnerable: Option<bool>) -> Scan {
+        scan.ccs_injection = Some(CcsInjection {
+            version: CodePoint::version(Tls12.id()),
+            vulnerable,
+            reaction: vulnerable.map(|v| {
+                if v { "fatal alert bad_record_mac (20)" } else { "fatal alert unexpected_message (10)" }
+                    .into()
+            }),
+            detail: vulnerable.is_none().then(|| "connection refused".into()),
+        });
+        scan
+    }
+
+    #[test]
+    fn accepted_early_ccs_is_ccs_injection() {
+        let findings = findings(&with_ccs(scan(&[Tls12, Tls13]), Some(true)));
+        assert_eq!(summary(&findings), [("tls.ccs_injection", Severity::Crit)]);
+        assert_eq!(findings[0].title, "CCS injection (CVE-2014-0224)");
+        assert_eq!(
+            findings[0].detail.as_deref(),
+            Some(
+                "With TLSv1.2 the server accepted a ChangeCipherSpec before the key exchange (it then answered \
+                 fatal alert bad_record_mac (20)): a man in the middle can make it use weak keys and read and \
+                 modify the traffic; update the TLS library (OpenSSL 0.9.8za, 1.0.0m, 1.0.1h or later)"
+            )
+        );
+    }
+
+    #[test]
+    fn refused_or_unknown_ccs_injection_is_no_finding() {
+        assert_eq!(findings(&with_ccs(scan(&[Tls12, Tls13]), Some(false))), []);
+        assert_eq!(findings(&with_ccs(scan(&[Tls12, Tls13]), None)), []);
+    }
+
+    fn with_ticketbleed(mut scan: Scan, vulnerable: Option<bool>) -> Scan {
+        scan.ticketbleed = Some(Ticketbleed {
+            version: CodePoint::version(Tls12.id()),
+            vulnerable,
+            session_ticket: vulnerable.map(|_| true),
+            detail: vulnerable.is_none().then(|| "connection refused".into()),
+        });
+        scan
+    }
+
+    #[test]
+    fn padded_session_id_is_ticketbleed() {
+        let findings = findings(&with_ticketbleed(scan(&[Tls12, Tls13]), Some(true)));
+        assert_eq!(summary(&findings), [("tls.ticketbleed", Severity::Crit)]);
+        assert_eq!(findings[0].title, "Ticketbleed (CVE-2016-9244)");
+        assert_eq!(
+            findings[0].detail.as_deref(),
+            Some(
+                "Resuming a TLS 1.2 session from its ticket, the server echoed a 16-byte session ID as 32 bytes, \
+                 padded from its memory: attackers can read memory such as other clients' session keys; update \
+                 the load balancer (F5 BIG-IP: see K05121675) or disable session tickets"
+            )
+        );
+    }
+
+    #[test]
+    fn not_vulnerable_or_unknown_ticketbleed_is_no_finding() {
+        assert_eq!(findings(&with_ticketbleed(scan(&[Tls12, Tls13]), Some(false))), []);
+        assert_eq!(findings(&with_ticketbleed(scan(&[Tls12, Tls13]), None)), []);
+    }
+
     #[test]
     fn findings_in_severity_independent_fixed_order() {
         let mut scan = scan(&[Ssl3, Tls10, Tls12]);
@@ -768,6 +861,8 @@ mod tests {
         let scan = with_fallback(scan, Some(false), Some(false));
         let scan = with_heartbleed(scan, Some(true));
         let scan = with_robot(scan, Some(true), true, false);
+        let scan = with_ccs(scan, Some(true));
+        let scan = with_ticketbleed(scan, Some(true));
 
         let ids: Vec<_> = findings(&scan).iter().map(|f| f.id.as_str()).collect();
 
@@ -787,6 +882,8 @@ mod tests {
                 "tls.insecure_renegotiation",
                 "tls.heartbleed",
                 "tls.robot",
+                "tls.ccs_injection",
+                "tls.ticketbleed",
                 "sig.weak_scheme",
             ]
         );

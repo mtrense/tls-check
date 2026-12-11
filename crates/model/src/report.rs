@@ -668,6 +668,41 @@ pub struct Scan {
     /// ROBOT (Bleichenbacher oracle, CVE-2017-13099 and others), probed with the highest supported of
     /// TLS 1.0–1.2; `None` if not probed (none of them supported).
     pub robot: Option<Robot>,
+    /// CCS injection (CVE-2014-0224), probed with the highest supported of TLS 1.0–1.2; `None` if not
+    /// probed (none of them supported).
+    pub ccs_injection: Option<CcsInjection>,
+    /// Ticketbleed (CVE-2016-9244), probed with TLS 1.2; `None` if not probed (TLS 1.2 not supported).
+    pub ticketbleed: Option<Ticketbleed>,
+}
+
+/// CCS injection (CVE-2014-0224): whether the server accepts a `ChangeCipherSpec` before the key exchange
+/// (two are sent right after its `ServerHelloDone`; one that fails to decrypt the second accepted the first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CcsInjection {
+    /// The version the probe used: the highest supported of TLS 1.0–1.2.
+    pub version: CodePoint,
+    /// Whether the server accepted the early `ChangeCipherSpec`; `None` if unknown (see `detail`).
+    pub vulnerable: Option<bool>,
+    /// The server's reaction to the early `ChangeCipherSpec` records, e.g.
+    /// `fatal alert unexpected_message (10)` or `connection closed`; `None` if unknown.
+    pub reaction: Option<String>,
+    /// Why the probe failed; `None` if it succeeded.
+    pub detail: Option<String>,
+}
+
+/// Ticketbleed (CVE-2016-9244): whether the server, resuming a session from its ticket, echoes a 16-byte
+/// session ID padded to 32 bytes from its memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Ticketbleed {
+    /// The version the probe used: TLS 1.2.
+    pub version: CodePoint,
+    /// Whether the server echoed more than the session ID sent; `None` if unknown (see `detail`).
+    pub vulnerable: Option<bool>,
+    /// Whether the server issued a session ticket in a TLS 1.2 handshake (without, nothing was resumed);
+    /// `None` if unknown.
+    pub session_ticket: Option<bool>,
+    /// Why the probe failed; `None` if it succeeded.
+    pub detail: Option<String>,
 }
 
 /// ROBOT: whether the server reacts differently to `ClientKeyExchange` messages carrying valid and invalid
@@ -1436,6 +1471,8 @@ mod tests {
                 shortened_flow: Some(true),
                 detail: None,
             }),
+            ccs_injection: None,
+            ticketbleed: None,
         };
         let json = serde_json::to_value(&scan).unwrap();
         assert_eq!(
@@ -1460,15 +1497,49 @@ mod tests {
                              "heartbeat": true, "detail": null},
               "robot": {"version": {"id": 0x0303, "name": "TLSv1.2"}, "vulnerable": true,
                         "rsa_key_exchange": true, "strong_oracle": false, "shortened_flow": true,
-                        "detail": null}})
+                        "detail": null},
+              "ccs_injection": null, "ticketbleed": null})
         );
         assert_eq!(serde_json::from_value::<Scan>(json.clone()).unwrap(), scan);
         let mut without = json;
         without.as_object_mut().unwrap().remove("fallback_scsv");
         without.as_object_mut().unwrap().remove("heartbleed");
         without.as_object_mut().unwrap().remove("robot");
+        without.as_object_mut().unwrap().remove("ccs_injection");
+        without.as_object_mut().unwrap().remove("ticketbleed");
         let older = serde_json::from_value::<Scan>(without).unwrap();
         assert_eq!((older.fallback_scsv, older.heartbleed, older.robot), (None, None, None), "older reports");
+        assert_eq!((older.ccs_injection, older.ticketbleed), (None, None), "older reports");
+    }
+
+    #[test]
+    fn ccs_injection_and_ticketbleed_json() {
+        let ccs = CcsInjection {
+            version: CodePoint::version(0x0303),
+            vulnerable: Some(false),
+            reaction: Some("fatal alert unexpected_message (10)".into()),
+            detail: None,
+        };
+        let json = serde_json::to_value(&ccs).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"version": {"id": 0x0303, "name": "TLSv1.2"}, "vulnerable": false,
+                               "reaction": "fatal alert unexpected_message (10)", "detail": null})
+        );
+        assert_eq!(serde_json::from_value::<CcsInjection>(json).unwrap(), ccs);
+        let ticketbleed = Ticketbleed {
+            version: CodePoint::version(0x0303),
+            vulnerable: None,
+            session_ticket: None,
+            detail: Some("connection refused".into()),
+        };
+        let json = serde_json::to_value(&ticketbleed).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"version": {"id": 0x0303, "name": "TLSv1.2"}, "vulnerable": null,
+                               "session_ticket": null, "detail": "connection refused"})
+        );
+        assert_eq!(serde_json::from_value::<Ticketbleed>(json).unwrap(), ticketbleed);
     }
 
     #[test]
