@@ -662,6 +662,25 @@ pub struct Scan {
     /// `TLS_FALLBACK_SCSV` downgrade protection (RFC 7507); `None` if not probed: fewer than two of
     /// `SSLv3` … TLS 1.3 supported (nothing to fall back to).
     pub fallback_scsv: Option<FallbackScsv>,
+    /// Heartbleed (CVE-2014-0160), probed with the highest supported of TLS 1.0–1.2; `None` if not probed
+    /// (none of them supported: the heartbeat extension does not exist for `SSLv3` and TLS 1.3).
+    pub heartbleed: Option<Heartbleed>,
+}
+
+/// Heartbleed (CVE-2014-0160): whether the server answers a heartbeat request (RFC 6520) claiming more
+/// payload than it carries, sent after offering the `heartbeat` extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Heartbleed {
+    /// The version the probe used: the highest supported of TLS 1.0–1.2.
+    pub version: CodePoint,
+    /// Whether the server answered the over-long request (it leaks memory); `None` if unknown (see
+    /// `detail`).
+    pub vulnerable: Option<bool>,
+    /// Whether the server negotiated the `heartbeat` extension (without it, no request was sent); `None`
+    /// if unknown.
+    pub heartbeat: Option<bool>,
+    /// Why the probe failed; `None` if it succeeded.
+    pub detail: Option<String>,
 }
 
 /// `TLS_FALLBACK_SCSV` (RFC 7507), from a hello offering a version below the server's highest one together
@@ -1379,6 +1398,12 @@ mod tests {
                 downgrade_sentinel: Some(true),
                 detail: None,
             }),
+            heartbleed: Some(Heartbleed {
+                version: CodePoint::version(0x0303),
+                vulnerable: Some(false),
+                heartbeat: Some(true),
+                detail: None,
+            }),
         };
         let json = serde_json::to_value(&scan).unwrap();
         assert_eq!(
@@ -1398,12 +1423,16 @@ mod tests {
                  "dh_bits": 2048, "signature_schemes": null,
                  "renegotiation": {"secure": true, "compression_method": 0, "detail": null}}
             ], "fallback_scsv": {"version": {"id": 0x0300, "name": "SSLv3"}, "supported": false,
-                                 "downgrade_sentinel": true, "detail": null}})
+                                 "downgrade_sentinel": true, "detail": null},
+              "heartbleed": {"version": {"id": 0x0303, "name": "TLSv1.2"}, "vulnerable": false,
+                             "heartbeat": true, "detail": null}})
         );
         assert_eq!(serde_json::from_value::<Scan>(json.clone()).unwrap(), scan);
         let mut without = json;
         without.as_object_mut().unwrap().remove("fallback_scsv");
-        assert_eq!(serde_json::from_value::<Scan>(without).unwrap().fallback_scsv, None, "older reports");
+        without.as_object_mut().unwrap().remove("heartbleed");
+        let older = serde_json::from_value::<Scan>(without).unwrap();
+        assert_eq!((older.fallback_scsv, older.heartbleed), (None, None), "older reports");
         for (preference, name) in
             [(Preference::Server, "server"), (Preference::Client, "client"), (Preference::Mixed, "mixed")]
         {

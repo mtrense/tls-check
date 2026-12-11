@@ -27,6 +27,10 @@ pub enum Reply {
     Close,
     /// Keep the connection open without answering.
     Hang,
+    /// A conversation: the first reply answers the hello, each further one the next record the client sends
+    /// (recorded in [`Scripted::followups`]); `Bytes` keeps the connection open unless it is the last step,
+    /// `Close` and `Hang` end the dialog. Dialogs do not nest.
+    Dialog(Vec<Reply>),
 }
 
 type Respond = dyn Fn(usize, &[u8]) -> Reply + Send + Sync;
@@ -39,6 +43,9 @@ pub struct Scripted {
     respond: Arc<Respond>,
     /// The hello record of every connection, in connection order (empty while not yet or never received).
     pub hellos: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// The records clients sent after their hello in a [`Reply::Dialog`], over all connections in arrival
+    /// order.
+    pub followups: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl std::fmt::Debug for Scripted {
@@ -56,7 +63,7 @@ impl Scripted {
 
     /// `respond(connection index, hello record)` decides the reply.
     pub fn responding(respond: impl Fn(usize, &[u8]) -> Reply + Send + Sync + 'static) -> Self {
-        Scripted { respond: Arc::new(respond), hellos: Arc::default() }
+        Scripted { respond: Arc::new(respond), hellos: Arc::default(), followups: Arc::default() }
     }
 
     /// Connections seen so far.
@@ -114,20 +121,35 @@ impl Scripted {
         let Some(hello) = read_record(&mut stream).await else { return };
         let reply = (self.respond)(index, &hello);
         self.hellos.lock().unwrap()[index] = hello;
-        match reply {
-            Reply::Bytes(bytes) => {
-                let _ = stream.write_all(&bytes).await;
-                let _ = stream.shutdown().await;
+        let steps = match reply {
+            Reply::Dialog(steps) => steps,
+            single => vec![single],
+        };
+        for (step, reply) in steps.into_iter().enumerate() {
+            if step > 0 {
+                let Some(record) = read_record(&mut stream).await else { return };
+                self.followups.lock().unwrap().push(record);
             }
-            Reply::Close => {}
-            Reply::Hang => {
-                // keep the stream open until the client closes it
-                let mut rest = Vec::new();
-                let _ = stream.read_to_end(&mut rest).await;
-                std::future::pending::<()>().await;
+            match reply {
+                Reply::Bytes(bytes) => {
+                    if stream.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                Reply::Close => return,
+                Reply::Hang => hang(&mut stream).await,
+                Reply::Dialog(_) => panic!("dialogs do not nest"),
             }
         }
+        let _ = stream.shutdown().await;
     }
+}
+
+/// Keeps the stream open until the client closes it, then forever.
+async fn hang<S: AsyncRead + Unpin>(stream: &mut S) {
+    let mut rest = Vec::new();
+    let _ = stream.read_to_end(&mut rest).await;
+    std::future::pending::<()>().await;
 }
 
 /// One TLS record (header and fragment), or an `SSLv2` record with a 2-byte header (high bit set); `None`
@@ -237,6 +259,20 @@ pub fn legacy_server_hello(version: u16, suite: u16, compression: u8, extensions
         body.extend(block);
     }
     record(22, &handshake_message(2, &body))
+}
+
+/// A TLS ≤ 1.2 flight up to `ServerHelloDone`: `ServerHello` for `version`/`suite` with the extensions
+/// `(kind, data)`, then `ServerHelloDone` in a record of its own (no certificate or key exchange).
+pub fn hello_done_flight(version: u16, suite: u16, extensions: Extensions<'_>) -> Vec<u8> {
+    let hello = legacy_server_hello(version, suite, 0, extensions);
+    [hello, record(22, &handshake_message(14, &[]))].concat()
+}
+
+/// A heartbeat record (RFC 6520): message `kind` (1 request, 2 response), `payload_length` as given
+/// (may claim more than `payload`), `payload`, then `padding` zero bytes.
+pub fn heartbeat(kind: u8, payload_length: u16, payload: &[u8], padding: usize) -> Vec<u8> {
+    let message = [&[kind][..], &payload_length.to_be_bytes(), payload, &vec![0; padding]].concat();
+    record(24, &message)
 }
 
 /// A fatal alert record.
@@ -462,6 +498,51 @@ mod tests {
         tcp.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
         let error = tcp.read(&mut [0; 1]).unwrap_err();
         assert!(matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_dialog_answers_each_further_record_and_records_it() {
+        let server = Scripted::new(vec![Reply::Dialog(vec![
+            Reply::Bytes(alert(1)),
+            Reply::Bytes(alert(2)),
+            Reply::Bytes(alert(3)),
+        ])]);
+        let mut client = server.duplex();
+        client.write_all(&client_hello(&[1], &[])).await.unwrap();
+        let mut reply = [0; 7];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[..], alert(1));
+        client.write_all(&heartbeat(1, 3, b"abc", 16)).await.unwrap();
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[..], alert(2));
+        client.write_all(&record(21, &[1, 0])).await.unwrap();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, alert(3), "closed after the last step");
+        assert_eq!(*server.followups.lock().unwrap(), [heartbeat(1, 3, b"abc", 16), record(21, &[1, 0])]);
+        assert_eq!(server.offered(), [[1]]);
+    }
+
+    #[tokio::test]
+    async fn a_dialog_can_end_by_closing() {
+        let server = Scripted::new(vec![Reply::Dialog(vec![Reply::Bytes(alert(1)), Reply::Close])]);
+        let mut client = server.duplex();
+        client.write_all(&client_hello(&[1], &[])).await.unwrap();
+        client.write_all(&heartbeat(1, 0, b"", 16)).await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, alert(1));
+    }
+
+    #[test]
+    fn heartbeat_and_hello_done_layout() {
+        assert_eq!(heartbeat(1, 0x4000, b"ab", 2), [24, 3, 3, 0, 7, 1, 0x40, 0, b'a', b'b', 0, 0]);
+        let flight = hello_done_flight(0x0302, 0xc013, &[(15, &[1])]);
+        assert_eq!(
+            flight[..],
+            [legacy_server_hello(0x0302, 0xc013, 0, &[(15, &[1])]), vec![22, 3, 3, 0, 4, 14, 0, 0, 0]]
+                .concat()[..]
+        );
     }
 
     #[tokio::test]

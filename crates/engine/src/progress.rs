@@ -87,6 +87,8 @@ pub enum Phase {
     Renegotiation(ProtocolVersion),
     /// Full mode: `TLS_FALLBACK_SCSV`, offering this (lower) version.
     FallbackScsv(ProtocolVersion),
+    /// Full mode: Heartbleed, with this version.
+    Heartbleed(ProtocolVersion),
     /// Full mode, HTTP targets: the HSTS request.
     Hsts,
 }

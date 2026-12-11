@@ -11,15 +11,15 @@ use tls_check_model::registry::{Authentication, CipherSuite, KeyExchange};
 
 use crate::client_hello::KeyShareEntry;
 
-const CONTENT_TYPE_ALERT: u8 = 21;
-const CONTENT_TYPE_HANDSHAKE: u8 = 22;
+pub(crate) const CONTENT_TYPE_ALERT: u8 = 21;
+pub(crate) const CONTENT_TYPE_HANDSHAKE: u8 = 22;
 const HANDSHAKE_SERVER_HELLO: u8 = 2;
 const EXT_SUPPORTED_VERSIONS: u16 = 43;
 const EXT_KEY_SHARE: u16 = 51;
 const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 /// Longest record fragment a peer may send (2^14 plus the expansion allowed for compressed/encrypted
 /// records, RFC 5246 §6.2.3); anything longer is not TLS.
-const MAX_RECORD_LEN: usize = (1 << 14) + 2048;
+pub(crate) const MAX_RECORD_LEN: usize = (1 << 14) + 2048;
 
 /// `ServerHello.random` of a `HelloRetryRequest`: SHA-256 of `"HelloRetryRequest"` (RFC 8446 §4.1.3).
 pub const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
@@ -201,6 +201,37 @@ impl ServerFlight {
                 signature_scheme: None,
             },
             Walked::Done(flight) => flight,
+        }))
+    }
+}
+
+impl ServerHello {
+    /// Parses the server's answer from the start of `received` like [`ServerResponse::parse`], but reads
+    /// on to the `ServerHelloDone` after a TLS ≤ 1.2 `ServerHello` (whatever comes in between is skipped).
+    ///
+    /// # Errors
+    ///
+    /// See [`ParseError`].
+    pub(crate) fn parse_through_hello_done(received: &[u8]) -> Result<Option<ServerResponse>, ParseError> {
+        let mut first: Option<ServerHello> = None;
+        let walked = walk(received, |record_version, kind, body| {
+            let Some(hello) = first.take() else {
+                let hello = ServerHello::parse(record_version, body)?;
+                if hello.is_hello_retry_request() || hello.selected_version() > TLS12 {
+                    return Ok(Some(hello.into_response()));
+                }
+                first = Some(hello);
+                return Ok(None);
+            };
+            if kind == HANDSHAKE_SERVER_HELLO_DONE {
+                return Ok(Some(ServerResponse::ServerHello(hello)));
+            }
+            first = Some(hello);
+            Ok(None)
+        })?;
+        Ok(walked.map(|walked| match walked {
+            Walked::Alert(alert) => ServerResponse::Alert(alert),
+            Walked::Done(response) => response,
         }))
     }
 }
@@ -924,6 +955,41 @@ mod tests {
         let mut messages = message(2, &hello_body(0x0300, [1; 32], 0x0003, None));
         messages.extend(message(12, &[0, 1, 0xff, 0, 1, 3]));
         assert_eq!(flight(&record(22, 0x0300, &messages)).key_exchange, None);
+    }
+
+    #[test]
+    fn through_hello_done_reads_the_whole_flight() {
+        let mut messages = message(2, &hello_body(0x0303, [1; 32], 0xc02f, Some(&ext(15, &[1]))));
+        messages.extend(message(11, &[0, 0, 3, 0, 0, 0]));
+        messages.extend(message(12, &ecdhe_params(0x0017)));
+        messages.extend(message(14, &[]));
+        let bytes = [record(22, 0x0303, &messages[..60]), record(22, 0x0303, &messages[60..])].concat();
+        for len in 0..bytes.len() {
+            assert_eq!(
+                ServerHello::parse_through_hello_done(&bytes[..len]),
+                Ok(None),
+                "prefix of {len} bytes"
+            );
+        }
+        let parsed = hello(ServerHello::parse_through_hello_done(&bytes).unwrap().unwrap());
+        assert_eq!((parsed.cipher_suite, parsed.extension(15)), (0xc02f, Some(&[1][..])));
+    }
+
+    #[test]
+    fn through_hello_done_ends_at_tls13_hello_retry_and_alert() {
+        let block = ext(43, &[3, 4]);
+        let tls13 = record(22, 0x0303, &message(2, &hello_body(0x0303, [1; 32], 0x1301, Some(&block))));
+        let parsed = ServerHello::parse_through_hello_done(&tls13).unwrap().unwrap();
+        assert_eq!(hello(parsed).selected_version(), 0x0304);
+        let retry = record(
+            22,
+            0x0303,
+            &message(2, &hello_body(0x0303, HELLO_RETRY_REQUEST_RANDOM, 0x1301, Some(&block))),
+        );
+        let parsed = ServerHello::parse_through_hello_done(&retry).unwrap().unwrap();
+        assert!(matches!(parsed, ServerResponse::HelloRetryRequest(_)));
+        let alert = ServerHello::parse_through_hello_done(&record(21, 0x0303, &[2, 40])).unwrap().unwrap();
+        assert_eq!(alert, ServerResponse::Alert(Alert { level: 2, description: 40 }));
     }
 
     #[test]

@@ -28,6 +28,7 @@ tls
   tls.handshake_failed            CRIT             ✓            TLS handshake failed
   tls.compression                 CRIT             ✓            TLS compression enabled (CRIME)
   tls.insecure_renegotiation      CRIT             ✓            Secure renegotiation not supported
+  tls.heartbleed                  CRIT             ✓            Heartbleed (CVE-2014-0160)
 
 cert
   cert.unparseable                CRIT       ✓     ✓            Certificate cannot be parsed
@@ -106,4 +107,4 @@ hsts
   hsts.short_max_age              WARN             ✓            HSTS max-age below 6 months [HTTP targets]
   hsts.request_failed             INFO             ✓            HSTS not checked [HTTP targets]
 
-68 checks. ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
+69 checks. ONLINE: needs third-party lookups (never with --offline); [...]: conditions.

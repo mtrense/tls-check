@@ -242,6 +242,15 @@ expression: render_json(&scanned_report())
           "supported": true,
           "downgrade_sentinel": null,
           "detail": null
+        },
+        "heartbleed": {
+          "version": {
+            "id": 771,
+            "name": "TLSv1.2"
+          },
+          "vulnerable": false,
+          "heartbeat": false,
+          "detail": null
         }
       },
       "hsts": {

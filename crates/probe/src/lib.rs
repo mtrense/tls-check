@@ -8,13 +8,14 @@
 //! signature schemes (TLS 1.2 and 1.3; for TLS 1.3 the probe decrypts the server's handshake to read the
 //! `CertificateVerify`), see [`enumerate_signature_schemes`], and secure renegotiation and compression
 //! support, see [`probe_renegotiation_compression`], `TLS_FALLBACK_SCSV` support, see
-//! [`probe_fallback_scsv`], and `SSLv2` support (`SSLv2`-format hello), see
+//! [`probe_fallback_scsv`], Heartbleed (over-long heartbeat request), see [`probe_heartbleed`], and `SSLv2` support (`SSLv2`-format hello), see
 //! [`probe_ssl2`], and SCTs from the TLS extension, which rustls does not
 //! request, see [`fetch_extension_scts`].
 
 mod client_hello;
 mod fallback;
 mod groups;
+mod heartbleed;
 mod removal;
 mod renegotiation;
 mod sct;
@@ -30,6 +31,7 @@ mod versions;
 pub use client_hello::{ClientHello, EncodeError, Extension, KeyShareEntry, MAX_FRAGMENT_LEN};
 pub use fallback::{FALLBACK_SCSV, FallbackScsv, probe_fallback_scsv};
 pub use groups::{GroupEnumeration, enumerate_groups};
+pub use heartbleed::{EXT_HEARTBEAT, Heartbleed, OVERLONG_PAYLOAD_LENGTH, probe_heartbleed};
 pub use renegotiation::{
     COMPRESSION_DEFLATE, COMPRESSION_NULL, RenegotiationCompression, probe_renegotiation_compression,
 };

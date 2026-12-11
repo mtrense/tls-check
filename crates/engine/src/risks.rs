@@ -1,5 +1,6 @@
-//! Full mode: risks derived from the configuration the raw prober found (no active attack probes) —
-//! protocol versions, weak cipher suites, DH parameters, compression, renegotiation, signature schemes.
+//! Full mode: risks derived from the configuration the raw prober found — protocol versions, weak cipher
+//! suites, DH parameters, compression, renegotiation, signature schemes — and from its active probes
+//! (`TLS_FALLBACK_SCSV`, Heartbleed).
 
 use tls_check_model::registry::{
     CipherMode, CipherStrength, CipherSuite, ProtocolVersion, SignatureScheme, Ssl2CipherSpec, Weakness,
@@ -40,6 +41,7 @@ pub(crate) fn findings(scan: &Scan) -> Vec<Finding> {
         weak_dh(scan),
         compression(scan),
         insecure_renegotiation(scan),
+        heartbleed(scan),
         weak_signature_schemes(scan),
     ]
     .into_iter()
@@ -243,6 +245,20 @@ fn insecure_renegotiation(scan: &Scan) -> Option<Finding> {
     })
 }
 
+/// Only when the server is known to answer the over-long heartbeat request, not when the probe failed.
+fn heartbleed(scan: &Scan) -> Option<Finding> {
+    let heartbleed = scan.heartbleed.as_ref().filter(|h| h.vulnerable == Some(true))?;
+    Some(
+        Finding::new(FindingId::TlsHeartbleed, Severity::Crit, "Heartbleed (CVE-2014-0160)").with_detail(format!(
+            "With {} the server answered a heartbeat request claiming more payload than it carried, sending \
+             data from its memory: attackers can read private keys and other clients' data; update the TLS \
+             library (OpenSSL 1.0.1g or later) or disable heartbeats, then replace the private key and revoke \
+             the certificate",
+            heartbleed.version
+        )),
+    )
+}
+
 /// `WARN` if a weak scheme may be chosen for a client offering stronger ones too (the server prefers it, or
 /// follows the client's order), `INFO` if the server always prefers stronger ones.
 fn weak_signature_schemes(scan: &Scan) -> Option<Finding> {
@@ -278,8 +294,8 @@ fn weak_signature_schemes(scan: &Scan) -> Option<Finding> {
 mod tests {
     use tls_check_model::registry::ProtocolVersion;
     use tls_check_model::{
-        CodePoint, Enumeration, FallbackScsv, FindingId, Preference, Renegotiation, Severity, Support,
-        VersionScan,
+        CodePoint, Enumeration, FallbackScsv, FindingId, Heartbleed, Preference, Renegotiation, Severity,
+        Support, VersionScan,
     };
 
     use tls_check_model::CipherSpec;
@@ -311,6 +327,7 @@ mod tests {
                 })
                 .collect(),
             fallback_scsv: None,
+            heartbleed: None,
         }
     }
 
@@ -416,6 +433,38 @@ mod tests {
     fn refused_or_unknown_fallback_is_no_finding() {
         assert_eq!(findings(&with_fallback(scan(&[Tls12, Tls13]), Some(true), None)), []);
         assert_eq!(findings(&with_fallback(scan(&[Tls12, Tls13]), None, None)), []);
+    }
+
+    fn with_heartbleed(mut scan: Scan, vulnerable: Option<bool>) -> Scan {
+        scan.heartbleed = Some(Heartbleed {
+            version: CodePoint::version(Tls12.id()),
+            vulnerable,
+            heartbeat: vulnerable.map(|_| true),
+            detail: vulnerable.is_none().then(|| "reset".into()),
+        });
+        scan
+    }
+
+    #[test]
+    fn answered_overlong_heartbeat_is_heartbleed() {
+        let findings = findings(&with_heartbleed(scan(&[Tls12, Tls13]), Some(true)));
+        assert_eq!(summary(&findings), [("tls.heartbleed", Severity::Crit)]);
+        assert_eq!(findings[0].title, "Heartbleed (CVE-2014-0160)");
+        assert_eq!(
+            findings[0].detail.as_deref(),
+            Some(
+                "With TLSv1.2 the server answered a heartbeat request claiming more payload than it carried, \
+                 sending data from its memory: attackers can read private keys and other clients' data; update \
+                 the TLS library (OpenSSL 1.0.1g or later) or disable heartbeats, then replace the private key \
+                 and revoke the certificate"
+            )
+        );
+    }
+
+    #[test]
+    fn not_vulnerable_or_unknown_heartbleed_is_no_finding() {
+        assert_eq!(findings(&with_heartbleed(scan(&[Tls12, Tls13]), Some(false))), []);
+        assert_eq!(findings(&with_heartbleed(scan(&[Tls12, Tls13]), None)), []);
     }
 
     fn with_ssl2(mut scan: Scan, support: Support, specs: Option<&[u32]>) -> Scan {
@@ -655,6 +704,7 @@ mod tests {
         version(&mut scan, Tls12).signature_schemes =
             Some(enumeration(CodePoint::signature_scheme, &[0x0201], None));
         let scan = with_fallback(scan, Some(false), Some(false));
+        let scan = with_heartbleed(scan, Some(true));
 
         let ids: Vec<_> = findings(&scan).iter().map(|f| f.id.as_str()).collect();
 
@@ -672,6 +722,7 @@ mod tests {
                 "kx.weak_dh",
                 "tls.compression",
                 "tls.insecure_renegotiation",
+                "tls.heartbleed",
                 "sig.weak_scheme",
             ]
         );

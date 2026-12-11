@@ -10,7 +10,7 @@ use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
 use tls_check_model::{
     Caa, ChainEntry, Check, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, Enumeration, ErrorReport,
-    FallbackScsv, Finding, FindingId, Grade, Mode, Preference, Renegotiation, Report, Revocation,
+    FallbackScsv, Finding, FindingId, Grade, Heartbleed, Mode, Preference, Renegotiation, Report, Revocation,
     RevocationStatus, Scan, SctSource, Severity, Support, Target, TlsaRecord,
 };
 
@@ -285,7 +285,8 @@ fn endpoint_sections(
     Ok(())
 }
 
-/// Full mode: the Protocols section (one row per probed version, then `TLS_FALLBACK_SCSV` if probed) and a section per supported version with
+/// Full mode: the Protocols section (one row per probed version, then `TLS_FALLBACK_SCSV` and Heartbleed if
+/// probed) and a section per supported version with
 /// its cipher suites (one per line; `SSLv2`: cipher specs), groups, DH size, signature schemes and
 /// renegotiation/compression, headings followed by `suffix`.
 fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -> io::Result<()> {
@@ -299,6 +300,9 @@ fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -
     }
     if let Some(fallback) = &scan.fallback_scsv {
         row(out, "Fallback", fallback_status(fallback))?;
+    }
+    if let Some(heartbleed) = &scan.heartbleed {
+        row(out, "Heartbleed", heartbleed_status(heartbleed))?;
     }
     for version in scan.versions.iter().filter(|v| v.support == Support::Supported) {
         writeln!(out)?;
@@ -374,6 +378,18 @@ fn fallback_status(fallback: &FallbackScsv) -> String {
         }
         (Some(false), _) => format!("SCSV not supported ({version} fallback accepted)"),
         (None, _) => format!("unknown ({})", fallback.detail.as_deref().unwrap_or("-")),
+    }
+}
+
+/// `not vulnerable (<version>, no heartbeat extension|over-long heartbeat not answered)`, `vulnerable
+/// (<version>, over-long heartbeat answered)` or `unknown (<detail>)`.
+fn heartbleed_status(heartbleed: &Heartbleed) -> String {
+    let version = &heartbleed.version;
+    match (heartbleed.vulnerable, heartbleed.heartbeat) {
+        (Some(true), _) => format!("vulnerable ({version}, over-long heartbeat answered)"),
+        (Some(false), Some(false)) => format!("not vulnerable ({version}, no heartbeat extension)"),
+        (Some(false), _) => format!("not vulnerable ({version}, over-long heartbeat not answered)"),
+        (None, _) => format!("unknown ({})", heartbleed.detail.as_deref().unwrap_or("-")),
     }
 }
 
@@ -679,9 +695,9 @@ mod tests {
     use tls_check_model::{
         AltName, CaaIssuer, CaaRecord, Certificate, Check, CipherSpec, ClientAuthRequest, CodePoint, CtLog,
         CtLogState, DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FallbackScsv,
-        FetchedCertificate, FindingId, Fingerprints, Grade, GradeCap, Handshake, Hsts, Preference, PublicKey,
-        Renegotiation, RevocationSource, Scan, Sct, Support, TlsaRecord, TrustResult, TrustStoreKind,
-        UnparseableCertificate, Validity, VersionScan,
+        FetchedCertificate, FindingId, Fingerprints, Grade, GradeCap, Handshake, Heartbleed, Hsts,
+        Preference, PublicKey, Renegotiation, RevocationSource, Scan, Sct, Support, TlsaRecord, TrustResult,
+        TrustStoreKind, UnparseableCertificate, Validity, VersionScan,
     };
     use tls_check_net::DnsError;
 
@@ -925,6 +941,12 @@ mod tests {
                 downgrade_sentinel: None,
                 detail: None,
             }),
+            heartbleed: Some(Heartbleed {
+                version: CodePoint::version(0x0303),
+                vulnerable: Some(false),
+                heartbeat: Some(false),
+                detail: None,
+            }),
         };
         let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { unreachable!() };
         endpoint.scan = Some(scan);
@@ -1118,6 +1140,31 @@ mod tests {
         assert_eq!(status(None, None, Some("reset")), "unknown (reset)");
     }
 
+    #[test]
+    fn heartbleed_status_per_result() {
+        let status = |vulnerable, heartbeat, detail: Option<&str>| {
+            heartbleed_status(&Heartbleed {
+                version: CodePoint::version(0x0303),
+                vulnerable,
+                heartbeat,
+                detail: detail.map(str::to_owned),
+            })
+        };
+        assert_eq!(
+            status(Some(false), Some(false), None),
+            "not vulnerable (TLSv1.2, no heartbeat extension)"
+        );
+        assert_eq!(
+            status(Some(false), Some(true), None),
+            "not vulnerable (TLSv1.2, over-long heartbeat not answered)"
+        );
+        assert_eq!(
+            status(Some(true), Some(true), None),
+            "vulnerable (TLSv1.2, over-long heartbeat answered)"
+        );
+        assert_eq!(status(None, None, Some("reset")), "unknown (reset)");
+    }
+
     /// `--all-ips` with a failed address and two differing checked ones.
     fn all_ips_report() -> Report {
         let mut report = Report::new("example.com".parse().unwrap());
@@ -1265,7 +1312,7 @@ kx
 cert
   cert.trust_mismatch WARN       ✓     ✓            Trust stores disagree [without --ca-file]
 
-2 of 68 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
+2 of 69 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
 "
         );
     }

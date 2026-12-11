@@ -1,6 +1,7 @@
 //! Full mode: the raw prober's enumerations for one endpoint — protocol versions (`SSLv2` with a hello of
 //! its own), then per supported version cipher suites, groups, signature schemes and
-//! renegotiation/compression, and `TLS_FALLBACK_SCSV` with the second-highest supported version.
+//! renegotiation/compression, `TLS_FALLBACK_SCSV` with the second-highest supported version and Heartbleed
+//! with the highest supported of TLS 1.0–1.2.
 
 use std::future::Future;
 
@@ -8,8 +9,8 @@ use crate::progress::{Phase, Reporter};
 use futures_util::future::{OptionFuture, join_all};
 use tls_check_model::registry::ProtocolVersion;
 use tls_check_model::{
-    CipherSpec, CodePoint, Enumeration, FallbackScsv, Finding, FindingId, Preference, Renegotiation, Scan,
-    Severity, Support, VersionScan,
+    CipherSpec, CodePoint, Enumeration, FallbackScsv, Finding, FindingId, Heartbleed, Preference,
+    Renegotiation, Scan, Severity, Support, VersionScan,
 };
 use tls_check_probe::{
     self as probe, Connect, GroupEnumeration, PROBED_VERSIONS, ProbeOptions, RenegotiationCompression,
@@ -31,6 +32,8 @@ pub(crate) trait Prober: Sync {
         &self,
         version: ProtocolVersion,
     ) -> impl Future<Output = Result<probe::FallbackScsv, String>>;
+    fn heartbleed(&self, version: ProtocolVersion)
+    -> impl Future<Output = Result<probe::Heartbleed, String>>;
 }
 
 /// [`tls_check_probe`] over connections from `connector`.
@@ -73,6 +76,13 @@ impl<C: Connect + Sync> Prober for Probes<C> {
     ) -> impl Future<Output = Result<probe::FallbackScsv, String>> {
         probe::probe_fallback_scsv(&self.connector, version, &self.options)
     }
+
+    fn heartbleed(
+        &self,
+        version: ProtocolVersion,
+    ) -> impl Future<Output = Result<probe::Heartbleed, String>> {
+        probe::probe_heartbleed(&self.connector, version, &self.options)
+    }
 }
 
 /// Which enumerations run for a supported version.
@@ -99,7 +109,8 @@ impl Plan {
 
 /// Probes `SSLv2` and every version of [`PROBED_VERSIONS`] concurrently, then runs the enumerations of all
 /// supported versions concurrently, together with the `TLS_FALLBACK_SCSV` probe of the highest supported
-/// version below the highest one (the connector's limit bounds the connections); returns the scan and a
+/// version below the highest one and the Heartbleed probe of the highest supported of TLS 1.0–1.2 (the
+/// connector's limit bounds the connections); returns the scan and a
 /// `scan.incomplete` finding if any probe failed or stopped early. Every probe is a phase of `reporter`.
 pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan, Option<Finding>) {
     let (ssl2, supports) = tokio::join!(
@@ -122,6 +133,9 @@ pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan,
     let fallback = OptionFuture::from(
         fallback_version
             .map(|version| reporter.during(Phase::FallbackScsv(version), prober.fallback_scsv(version))),
+    );
+    let heartbleed = OptionFuture::from(
+        highest_legacy.map(|version| reporter.during(Phase::Heartbleed(version), prober.heartbleed(version))),
     );
     let versions = join_all(PROBED_VERSIONS.into_iter().zip(supports).map(|(version, support)| async move {
         let VersionSupport::Supported { .. } = support else {
@@ -166,10 +180,11 @@ pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan,
             }),
         }
     }));
-    let (versions, fallback) = tokio::join!(versions, fallback);
+    let (versions, fallback, heartbleed) = tokio::join!(versions, fallback, heartbleed);
     let scan = Scan {
         versions: [ssl2_scan(ssl2)].into_iter().chain(versions).collect(),
         fallback_scsv: fallback_version.zip(fallback).map(|(version, result)| fallback_scsv(version, result)),
+        heartbleed: highest_legacy.zip(heartbleed).map(|(version, result)| heartbleed_scan(version, result)),
     };
     let finding = incomplete_finding(&scan);
     (scan, finding)
@@ -184,6 +199,16 @@ fn fallback_scsv(version: ProtocolVersion, result: Result<probe::FallbackScsv, S
         Err(reason) => (None, None, Some(reason)),
     };
     FallbackScsv { version: CodePoint::version(version.id()), supported, downgrade_sentinel, detail }
+}
+
+fn heartbleed_scan(version: ProtocolVersion, result: Result<probe::Heartbleed, String>) -> Heartbleed {
+    let (vulnerable, heartbeat, detail) = match result {
+        Ok(probe::Heartbleed::NoHeartbeat) => (Some(false), Some(false), None),
+        Ok(probe::Heartbleed::NotVulnerable) => (Some(false), Some(true), None),
+        Ok(probe::Heartbleed::Vulnerable) => (Some(true), Some(true), None),
+        Err(reason) => (None, None, Some(reason)),
+    };
+    Heartbleed { version: CodePoint::version(version.id()), vulnerable, heartbeat, detail }
 }
 
 /// `SSLv2` has no enumerations: its `SERVER-HELLO` lists the cipher specs.
@@ -271,6 +296,11 @@ fn incomplete_finding(scan: &Scan) -> Option<Finding> {
     {
         reasons.push(format!("{} fallback SCSV: {reason}", fallback.version));
     }
+    if let Some(heartbleed) = &scan.heartbleed
+        && let Some(reason) = &heartbleed.detail
+    {
+        reasons.push(format!("{} Heartbleed: {reason}", heartbleed.version));
+    }
     (!reasons.is_empty()).then(|| {
         Finding::new(FindingId::ScanIncomplete, Severity::Info, "full scan incomplete")
             .with_detail(format!("{}; the results may lack accepted settings", reasons.join("; ")))
@@ -302,6 +332,8 @@ mod tests {
         ssl2: Option<Ssl2Support>,
         /// `None`: refused with `inappropriate_fallback`.
         fallback: Option<Result<probe::FallbackScsv, String>>,
+        /// `None`: no heartbeat extension.
+        heartbleed: Option<Result<probe::Heartbleed, String>>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -389,6 +421,11 @@ mod tests {
             self.record("fallback_scsv", version).await;
             self.fallback.clone().unwrap_or(Ok(probe::FallbackScsv::Supported))
         }
+
+        async fn heartbleed(&self, version: ProtocolVersion) -> Result<probe::Heartbleed, String> {
+            self.record("heartbleed", version).await;
+            self.heartbleed.clone().unwrap_or(Ok(probe::Heartbleed::NoHeartbeat))
+        }
     }
 
     fn version_scan(scan: &Scan, version: ProtocolVersion) -> &VersionScan {
@@ -440,6 +477,7 @@ mod tests {
             "renegotiation SSLv3",
             "renegotiation TLSv1.2",
             "fallback_scsv TLSv1.2",
+            "heartbleed TLSv1.2",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -480,6 +518,7 @@ mod tests {
                     Phase::SignatureSchemes(Tls13),
                     Phase::Renegotiation(Tls12),
                     Phase::FallbackScsv(Tls12),
+                    Phase::Heartbleed(Tls12),
                 ]
                 .map(|phase| format!("{phase:?}")),
             )
@@ -547,6 +586,7 @@ mod tests {
             [
                 "fallback_scsv TLSv1.0",
                 "groups TLSv1.1",
+                "heartbleed TLSv1.1",
                 "renegotiation TLSv1.1",
                 "suites TLSv1.0",
                 "suites TLSv1.1"
@@ -748,6 +788,64 @@ mod tests {
             Some(
                 "TLSv1.1 fallback SCSV: fatal alert protocol_version (70); the results may lack accepted settings"
             )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbleed_with_the_highest_version_before_tls13() {
+        let mut fake = Fake::supporting(&[Ssl3, Tls10, Tls11, Tls13]);
+
+        let (result, finding) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(finding, None);
+        let probed: Vec<_> = fake.calls().into_iter().filter(|c| c.starts_with("heartbleed")).collect();
+        assert_eq!(probed, ["heartbleed TLSv1.1"]);
+        let heartbleed = |vulnerable, heartbeat| Heartbleed {
+            version: CodePoint::version(0x0302),
+            vulnerable,
+            heartbeat,
+            detail: None,
+        };
+        assert_eq!(result.heartbleed, Some(heartbleed(Some(false), Some(false))));
+
+        fake.heartbleed = Some(Ok(probe::Heartbleed::NotVulnerable));
+        let (result, _) = scan(&fake, Reporter::new(None, None)).await;
+        assert_eq!(result.heartbleed, Some(heartbleed(Some(false), Some(true))));
+
+        fake.heartbleed = Some(Ok(probe::Heartbleed::Vulnerable));
+        let (result, _) = scan(&fake, Reporter::new(None, None)).await;
+        assert_eq!(result.heartbleed, Some(heartbleed(Some(true), Some(true))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_heartbleed_probe_without_tls10_to_tls12() {
+        let fake = Fake::supporting(&[Ssl3, Tls13]);
+
+        let (scan, _) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(scan.heartbleed, None);
+        assert!(!fake.calls().iter().any(|c| c.starts_with("heartbleed")), "{:?}", fake.calls());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_heartbleed_probe_makes_the_scan_incomplete() {
+        let mut fake = Fake::supporting(&[Tls12]);
+        fake.heartbleed = Some(Err("no answer (timeout)".into()));
+
+        let (scan, finding) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(
+            scan.heartbleed,
+            Some(Heartbleed {
+                version: CodePoint::version(0x0303),
+                vulnerable: None,
+                heartbeat: None,
+                detail: Some("no answer (timeout)".into())
+            })
+        );
+        assert_eq!(
+            finding.unwrap().detail.as_deref(),
+            Some("TLSv1.2 Heartbleed: no answer (timeout); the results may lack accepted settings")
         );
     }
 }

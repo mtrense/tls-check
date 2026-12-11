@@ -9,9 +9,9 @@ mod containers {
 
     use tls_check_model::registry::ProtocolVersion;
     use tls_check_probe::{
-        COMPRESSION_NULL, Connect, FallbackScsv, Preference, ProbeOptions, Ssl2Support, VersionSupport,
-        enumerate, enumerate_groups, enumerate_signature_schemes, enumerate_suites, probe_fallback_scsv,
-        probe_renegotiation_compression, probe_ssl2,
+        COMPRESSION_NULL, Connect, FallbackScsv, Heartbleed, Preference, ProbeOptions, Ssl2Support,
+        VersionSupport, enumerate, enumerate_groups, enumerate_signature_schemes, enumerate_suites,
+        probe_fallback_scsv, probe_heartbleed, probe_renegotiation_compression, probe_ssl2,
     };
 
     const PORT: u16 = 14433;
@@ -125,6 +125,16 @@ mod containers {
         for version in [ProtocolVersion::Tls10, ProtocolVersion::Tls12] {
             let result = probe_fallback_scsv(&connector(), version, &options()).await;
             assert_eq!(result, Ok(FallbackScsv::Supported), "{version}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    async fn heartbleed_is_not_possible_without_heartbeats() {
+        // OpenSSL 3 dropped the heartbeat extension (TLS heartbeats were removed in 1.1.0)
+        for version in [ProtocolVersion::Tls10, ProtocolVersion::Tls12] {
+            let result = probe_heartbleed(&connector(), version, &options()).await;
+            assert_eq!(result, Ok(Heartbleed::NoHeartbeat), "{version}");
         }
     }
 }

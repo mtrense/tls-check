@@ -309,14 +309,14 @@ mod tests {
     fn scanned(peer: &str, versions: Vec<VersionScan>) -> Endpoint {
         let mut endpoint = endpoint(peer, "TLSv1.3", "A", Some("AB"));
         let Endpoint::Checked(checked) = &mut endpoint else { unreachable!() };
-        checked.scan = Some(Scan { versions, fallback_scsv: None });
+        checked.scan = Some(Scan { versions, fallback_scsv: None, heartbleed: None });
         endpoint
     }
 
     fn failed_scanned(peer: &str, versions: Vec<VersionScan>) -> Endpoint {
         let mut endpoint = failed(peer);
         let Endpoint::Failed(failed) = &mut endpoint else { unreachable!() };
-        failed.scan = Some(Scan { versions, fallback_scsv: None });
+        failed.scan = Some(Scan { versions, fallback_scsv: None, heartbleed: None });
         endpoint
     }
 

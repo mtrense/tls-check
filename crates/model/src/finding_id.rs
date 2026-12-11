@@ -201,6 +201,10 @@ finding_ids! {
     /// `CRIT`: full mode: the server does not support secure renegotiation (RFC 5746); whether it allows
     /// renegotiation at all is not tested.
     TlsInsecureRenegotiation = "tls.insecure_renegotiation",
+    /// `CRIT`: full mode: the server answers a heartbeat request claiming more payload than it carries with
+    /// that much data from its memory (Heartbleed, CVE-2014-0160): attackers can read private keys, session
+    /// keys and other clients' data.
+    TlsHeartbleed = "tls.heartbleed",
     /// `WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with
     /// MD5, SHA-1 or SHA-224 based signature schemes.
     SigWeakScheme = "sig.weak_scheme",
