@@ -256,6 +256,38 @@ pub(crate) async fn exchange_bytes<C: Connect, R>(
     Ok(tokio::time::timeout(timeout, talk).await.unwrap_or(Answer::Timeout))
 }
 
+/// `talk` within `limit`, [`Answer::Timeout`] after it.
+pub(crate) async fn timeout<R>(limit: Duration, talk: impl Future<Output = Answer<R>>) -> Answer<R> {
+    tokio::time::timeout(limit, talk).await.unwrap_or(Answer::Timeout)
+}
+
+/// Sends `bytes` (if any), then reads into `received` until `parse` (called with everything received on
+/// the connection so far) finds the answer complete.
+pub(crate) async fn read_until<S: AsyncRead + AsyncWrite + Unpin, R>(
+    stream: &mut S,
+    received: &mut Vec<u8>,
+    bytes: Option<&[u8]>,
+    parse: impl Fn(&[u8]) -> Result<Option<R>, ParseError>,
+) -> Answer<R> {
+    if let Some(bytes) = bytes
+        && (stream.write_all(bytes).await.is_err() || stream.flush().await.is_err())
+    {
+        return Answer::Closed;
+    }
+    let mut buf = [0; 4096];
+    loop {
+        match parse(received) {
+            Ok(Some(response)) => return Answer::Response(response),
+            Ok(None) => {}
+            Err(error) => return Answer::Malformed(error),
+        }
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return Answer::Closed,
+            Ok(n) => received.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
 pub(crate) fn judge(version: ProtocolVersion, answer: Answer) -> VersionSupport {
     let hello = match answer {
         Answer::Response(ServerResponse::ServerHello(hello) | ServerResponse::HelloRetryRequest(hello)) => {

@@ -1894,10 +1894,12 @@ name = "tls-check-probe"
 version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
+ "num-bigint",
  "rustls",
  "tls-check-model",
  "tls-check-testkit",
  "tokio",
+ "x509-parser",
 ]
 
 [[package]]

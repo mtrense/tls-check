@@ -1,7 +1,7 @@
 //! Full mode: the raw prober's enumerations for one endpoint — protocol versions (`SSLv2` with a hello of
 //! its own), then per supported version cipher suites, groups, signature schemes and
-//! renegotiation/compression, `TLS_FALLBACK_SCSV` with the second-highest supported version and Heartbleed
-//! with the highest supported of TLS 1.0–1.2.
+//! renegotiation/compression, `TLS_FALLBACK_SCSV` with the second-highest supported version, Heartbleed and
+//! ROBOT with the highest supported of TLS 1.0–1.2.
 
 use std::future::Future;
 
@@ -10,7 +10,7 @@ use futures_util::future::{OptionFuture, join_all};
 use tls_check_model::registry::ProtocolVersion;
 use tls_check_model::{
     CipherSpec, CodePoint, Enumeration, FallbackScsv, Finding, FindingId, Heartbleed, Preference,
-    Renegotiation, Scan, Severity, Support, VersionScan,
+    Renegotiation, Robot, Scan, Severity, Support, VersionScan,
 };
 use tls_check_probe::{
     self as probe, Connect, GroupEnumeration, PROBED_VERSIONS, ProbeOptions, RenegotiationCompression,
@@ -34,6 +34,7 @@ pub(crate) trait Prober: Sync {
     ) -> impl Future<Output = Result<probe::FallbackScsv, String>>;
     fn heartbleed(&self, version: ProtocolVersion)
     -> impl Future<Output = Result<probe::Heartbleed, String>>;
+    fn robot(&self, version: ProtocolVersion) -> impl Future<Output = Result<probe::Robot, String>>;
 }
 
 /// [`tls_check_probe`] over connections from `connector`.
@@ -83,6 +84,10 @@ impl<C: Connect + Sync> Prober for Probes<C> {
     ) -> impl Future<Output = Result<probe::Heartbleed, String>> {
         probe::probe_heartbleed(&self.connector, version, &self.options)
     }
+
+    fn robot(&self, version: ProtocolVersion) -> impl Future<Output = Result<probe::Robot, String>> {
+        probe::probe_robot(&self.connector, version, &self.options)
+    }
 }
 
 /// Which enumerations run for a supported version.
@@ -109,8 +114,8 @@ impl Plan {
 
 /// Probes `SSLv2` and every version of [`PROBED_VERSIONS`] concurrently, then runs the enumerations of all
 /// supported versions concurrently, together with the `TLS_FALLBACK_SCSV` probe of the highest supported
-/// version below the highest one and the Heartbleed probe of the highest supported of TLS 1.0–1.2 (the
-/// connector's limit bounds the connections); returns the scan and a
+/// version below the highest one and the Heartbleed and ROBOT probes of the highest supported of TLS 1.0–1.2
+/// (the connector's limit bounds the connections); returns the scan and a
 /// `scan.incomplete` finding if any probe failed or stopped early. Every probe is a phase of `reporter`.
 pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan, Option<Finding>) {
     let (ssl2, supports) = tokio::join!(
@@ -136,6 +141,9 @@ pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan,
     );
     let heartbleed = OptionFuture::from(
         highest_legacy.map(|version| reporter.during(Phase::Heartbleed(version), prober.heartbleed(version))),
+    );
+    let robot = OptionFuture::from(
+        highest_legacy.map(|version| reporter.during(Phase::Robot(version), prober.robot(version))),
     );
     let versions = join_all(PROBED_VERSIONS.into_iter().zip(supports).map(|(version, support)| async move {
         let VersionSupport::Supported { .. } = support else {
@@ -180,11 +188,12 @@ pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan,
             }),
         }
     }));
-    let (versions, fallback, heartbleed) = tokio::join!(versions, fallback, heartbleed);
+    let (versions, fallback, heartbleed, robot) = tokio::join!(versions, fallback, heartbleed, robot);
     let scan = Scan {
         versions: [ssl2_scan(ssl2)].into_iter().chain(versions).collect(),
         fallback_scsv: fallback_version.zip(fallback).map(|(version, result)| fallback_scsv(version, result)),
         heartbleed: highest_legacy.zip(heartbleed).map(|(version, result)| heartbleed_scan(version, result)),
+        robot: highest_legacy.zip(robot).map(|(version, result)| robot_scan(version, result)),
     };
     let finding = incomplete_finding(&scan);
     (scan, finding)
@@ -209,6 +218,25 @@ fn heartbleed_scan(version: ProtocolVersion, result: Result<probe::Heartbleed, S
         Err(reason) => (None, None, Some(reason)),
     };
     Heartbleed { version: CodePoint::version(version.id()), vulnerable, heartbeat, detail }
+}
+
+fn robot_scan(version: ProtocolVersion, result: Result<probe::Robot, String>) -> Robot {
+    let (vulnerable, rsa_key_exchange, strong_oracle, shortened_flow, detail) = match result {
+        Ok(probe::Robot::NoRsaKeyExchange) => (Some(false), Some(false), None, None, None),
+        Ok(probe::Robot::NotVulnerable) => (Some(false), Some(true), None, None, None),
+        Ok(probe::Robot::Vulnerable { strong, shortened }) => {
+            (Some(true), Some(true), Some(strong), Some(shortened), None)
+        }
+        Err(reason) => (None, None, None, None, Some(reason)),
+    };
+    Robot {
+        version: CodePoint::version(version.id()),
+        vulnerable,
+        rsa_key_exchange,
+        strong_oracle,
+        shortened_flow,
+        detail,
+    }
 }
 
 /// `SSLv2` has no enumerations: its `SERVER-HELLO` lists the cipher specs.
@@ -301,6 +329,11 @@ fn incomplete_finding(scan: &Scan) -> Option<Finding> {
     {
         reasons.push(format!("{} Heartbleed: {reason}", heartbleed.version));
     }
+    if let Some(robot) = &scan.robot
+        && let Some(reason) = &robot.detail
+    {
+        reasons.push(format!("{} ROBOT: {reason}", robot.version));
+    }
     (!reasons.is_empty()).then(|| {
         Finding::new(FindingId::ScanIncomplete, Severity::Info, "full scan incomplete")
             .with_detail(format!("{}; the results may lack accepted settings", reasons.join("; ")))
@@ -334,6 +367,8 @@ mod tests {
         fallback: Option<Result<probe::FallbackScsv, String>>,
         /// `None`: no heartbeat extension.
         heartbleed: Option<Result<probe::Heartbleed, String>>,
+        /// `None`: no RSA key exchange.
+        robot: Option<Result<probe::Robot, String>>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -426,6 +461,11 @@ mod tests {
             self.record("heartbleed", version).await;
             self.heartbleed.clone().unwrap_or(Ok(probe::Heartbleed::NoHeartbeat))
         }
+
+        async fn robot(&self, version: ProtocolVersion) -> Result<probe::Robot, String> {
+            self.record("robot", version).await;
+            self.robot.clone().unwrap_or(Ok(probe::Robot::NoRsaKeyExchange))
+        }
     }
 
     fn version_scan(scan: &Scan, version: ProtocolVersion) -> &VersionScan {
@@ -478,6 +518,7 @@ mod tests {
             "renegotiation TLSv1.2",
             "fallback_scsv TLSv1.2",
             "heartbleed TLSv1.2",
+            "robot TLSv1.2",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -519,6 +560,7 @@ mod tests {
                     Phase::Renegotiation(Tls12),
                     Phase::FallbackScsv(Tls12),
                     Phase::Heartbleed(Tls12),
+                    Phase::Robot(Tls12),
                 ]
                 .map(|phase| format!("{phase:?}")),
             )
@@ -588,6 +630,7 @@ mod tests {
                 "groups TLSv1.1",
                 "heartbleed TLSv1.1",
                 "renegotiation TLSv1.1",
+                "robot TLSv1.1",
                 "suites TLSv1.0",
                 "suites TLSv1.1"
             ]
@@ -846,6 +889,68 @@ mod tests {
         assert_eq!(
             finding.unwrap().detail.as_deref(),
             Some("TLSv1.2 Heartbleed: no answer (timeout); the results may lack accepted settings")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn robot_with_the_highest_version_before_tls13() {
+        let mut fake = Fake::supporting(&[Ssl3, Tls10, Tls11, Tls13]);
+
+        let (result, finding) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(finding, None);
+        let probed: Vec<_> = fake.calls().into_iter().filter(|c| c.starts_with("robot")).collect();
+        assert_eq!(probed, ["robot TLSv1.1"]);
+        let robot = |vulnerable, rsa_key_exchange, strong_oracle, shortened_flow| Robot {
+            version: CodePoint::version(0x0302),
+            vulnerable,
+            rsa_key_exchange,
+            strong_oracle,
+            shortened_flow,
+            detail: None,
+        };
+        assert_eq!(result.robot, Some(robot(Some(false), Some(false), None, None)));
+
+        fake.robot = Some(Ok(probe::Robot::NotVulnerable));
+        let (result, _) = scan(&fake, Reporter::new(None, None)).await;
+        assert_eq!(result.robot, Some(robot(Some(false), Some(true), None, None)));
+
+        fake.robot = Some(Ok(probe::Robot::Vulnerable { strong: true, shortened: false }));
+        let (result, _) = scan(&fake, Reporter::new(None, None)).await;
+        assert_eq!(result.robot, Some(robot(Some(true), Some(true), Some(true), Some(false))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_robot_probe_without_tls10_to_tls12() {
+        let fake = Fake::supporting(&[Ssl3, Tls13]);
+
+        let (scan, _) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(scan.robot, None);
+        assert!(!fake.calls().iter().any(|c| c.starts_with("robot")), "{:?}", fake.calls());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_robot_probe_makes_the_scan_incomplete() {
+        let mut fake = Fake::supporting(&[Tls12]);
+        fake.robot = Some(Err("connection refused".into()));
+
+        let (scan, finding) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(
+            scan.robot,
+            Some(Robot {
+                version: CodePoint::version(0x0303),
+                vulnerable: None,
+                rsa_key_exchange: None,
+                strong_oracle: None,
+                shortened_flow: None,
+                detail: Some("connection refused".into())
+            })
+        );
+        assert_eq!(
+            finding.unwrap().detail.as_deref(),
+            Some("TLSv1.2 ROBOT: connection refused; the results may lack accepted settings")
         );
     }
 }

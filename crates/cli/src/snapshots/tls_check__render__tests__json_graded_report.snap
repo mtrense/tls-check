@@ -251,6 +251,17 @@ expression: render_json(&graded_report())
           "vulnerable": false,
           "heartbeat": false,
           "detail": null
+        },
+        "robot": {
+          "version": {
+            "id": 771,
+            "name": "TLSv1.2"
+          },
+          "vulnerable": false,
+          "rsa_key_exchange": true,
+          "strong_oracle": null,
+          "shortened_flow": null,
+          "detail": null
         }
       },
       "hsts": {

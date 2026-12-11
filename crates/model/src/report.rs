@@ -665,6 +665,30 @@ pub struct Scan {
     /// Heartbleed (CVE-2014-0160), probed with the highest supported of TLS 1.0–1.2; `None` if not probed
     /// (none of them supported: the heartbeat extension does not exist for `SSLv3` and TLS 1.3).
     pub heartbleed: Option<Heartbleed>,
+    /// ROBOT (Bleichenbacher oracle, CVE-2017-13099 and others), probed with the highest supported of
+    /// TLS 1.0–1.2; `None` if not probed (none of them supported).
+    pub robot: Option<Robot>,
+}
+
+/// ROBOT: whether the server reacts differently to `ClientKeyExchange` messages carrying valid and invalid
+/// `PKCS#1` v1.5 padding (an oracle that lets attackers decrypt recorded sessions or sign with its key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Robot {
+    /// The version the probe used: the highest supported of TLS 1.0–1.2.
+    pub version: CodePoint,
+    /// Whether the server's reactions differed (twice in a row); `None` if unknown (see `detail`).
+    pub vulnerable: Option<bool>,
+    /// Whether the server accepted a cipher suite with RSA key transport (without, nothing was tested);
+    /// `None` if unknown.
+    pub rsa_key_exchange: Option<bool>,
+    /// Whether the oracle is strong (it also tells invalid blocks starting with `00 02` apart) rather than
+    /// weak (only nearly valid blocks stand out); `None` unless vulnerable.
+    pub strong_oracle: Option<bool>,
+    /// Whether the oracle only showed without `ChangeCipherSpec` and `Finished` after the
+    /// `ClientKeyExchange`; `None` unless vulnerable.
+    pub shortened_flow: Option<bool>,
+    /// Why the probe failed; `None` if it succeeded.
+    pub detail: Option<String>,
 }
 
 /// Heartbleed (CVE-2014-0160): whether the server answers a heartbeat request (RFC 6520) claiming more
@@ -1404,6 +1428,14 @@ mod tests {
                 heartbeat: Some(true),
                 detail: None,
             }),
+            robot: Some(Robot {
+                version: CodePoint::version(0x0303),
+                vulnerable: Some(true),
+                rsa_key_exchange: Some(true),
+                strong_oracle: Some(false),
+                shortened_flow: Some(true),
+                detail: None,
+            }),
         };
         let json = serde_json::to_value(&scan).unwrap();
         assert_eq!(
@@ -1425,14 +1457,22 @@ mod tests {
             ], "fallback_scsv": {"version": {"id": 0x0300, "name": "SSLv3"}, "supported": false,
                                  "downgrade_sentinel": true, "detail": null},
               "heartbleed": {"version": {"id": 0x0303, "name": "TLSv1.2"}, "vulnerable": false,
-                             "heartbeat": true, "detail": null}})
+                             "heartbeat": true, "detail": null},
+              "robot": {"version": {"id": 0x0303, "name": "TLSv1.2"}, "vulnerable": true,
+                        "rsa_key_exchange": true, "strong_oracle": false, "shortened_flow": true,
+                        "detail": null}})
         );
         assert_eq!(serde_json::from_value::<Scan>(json.clone()).unwrap(), scan);
         let mut without = json;
         without.as_object_mut().unwrap().remove("fallback_scsv");
         without.as_object_mut().unwrap().remove("heartbleed");
+        without.as_object_mut().unwrap().remove("robot");
         let older = serde_json::from_value::<Scan>(without).unwrap();
-        assert_eq!((older.fallback_scsv, older.heartbleed), (None, None), "older reports");
+        assert_eq!((older.fallback_scsv, older.heartbleed, older.robot), (None, None, None), "older reports");
+    }
+
+    #[test]
+    fn preference_and_support_display() {
         for (preference, name) in
             [(Preference::Server, "server"), (Preference::Client, "client"), (Preference::Mixed, "mixed")]
         {

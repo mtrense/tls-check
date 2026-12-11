@@ -364,6 +364,10 @@
           "description": "`CRIT`: full mode: the server answers a heartbeat request claiming more payload than it carries with\n that much data from its memory (Heartbleed, CVE-2014-0160): attackers can read private keys, session\n keys and other clients' data."
         },
         {
+          "const": "tls.robot",
+          "description": "`CRIT`: full mode: the server reacts differently to RSA key exchange messages with valid and invalid\n `PKCS#1` v1.5 padding (ROBOT, a Bleichenbacher oracle): attackers can decrypt recorded sessions\n using RSA key exchange and sign messages with the server's key."
+        },
+        {
           "const": "sig.weak_scheme",
           "description": "`WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with\n MD5, SHA-1 or SHA-224 based signature schemes."
         },

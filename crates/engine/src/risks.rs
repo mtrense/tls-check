@@ -1,6 +1,6 @@
 //! Full mode: risks derived from the configuration the raw prober found — protocol versions, weak cipher
 //! suites, DH parameters, compression, renegotiation, signature schemes — and from its active probes
-//! (`TLS_FALLBACK_SCSV`, Heartbleed).
+//! (`TLS_FALLBACK_SCSV`, Heartbleed, ROBOT).
 
 use tls_check_model::registry::{
     CipherMode, CipherStrength, CipherSuite, ProtocolVersion, SignatureScheme, Ssl2CipherSpec, Weakness,
@@ -42,6 +42,7 @@ pub(crate) fn findings(scan: &Scan) -> Vec<Finding> {
         compression(scan),
         insecure_renegotiation(scan),
         heartbleed(scan),
+        robot(scan),
         weak_signature_schemes(scan),
     ]
     .into_iter()
@@ -259,6 +260,25 @@ fn heartbleed(scan: &Scan) -> Option<Finding> {
     )
 }
 
+/// Only when the server is known to be an oracle, not when the probe failed. Weak oracles are `CRIT` too:
+/// they need more queries, but the attack stays practical.
+fn robot(scan: &Scan) -> Option<Finding> {
+    let robot = scan.robot.as_ref().filter(|r| r.vulnerable == Some(true))?;
+    let strength = if robot.strong_oracle == Some(false) { "a weak oracle" } else { "a strong oracle" };
+    let flow = if robot.shortened_flow == Some(true) {
+        ", only without ChangeCipherSpec and Finished after the ClientKeyExchange"
+    } else {
+        ""
+    };
+    Some(Finding::new(FindingId::TlsRobot, Severity::Crit, "ROBOT (Bleichenbacher oracle)").with_detail(format!(
+        "With {} the server reacts differently to RSA key exchange messages with valid and invalid PKCS#1 \
+         padding ({strength}{flow}): attackers can decrypt recorded sessions that used RSA key exchange and sign \
+         with the server's key; update the TLS library or the load balancer, or disable cipher suites with RSA \
+         key exchange (TLS_RSA_*)",
+        robot.version
+    )))
+}
+
 /// `WARN` if a weak scheme may be chosen for a client offering stronger ones too (the server prefers it, or
 /// follows the client's order), `INFO` if the server always prefers stronger ones.
 fn weak_signature_schemes(scan: &Scan) -> Option<Finding> {
@@ -294,8 +314,8 @@ fn weak_signature_schemes(scan: &Scan) -> Option<Finding> {
 mod tests {
     use tls_check_model::registry::ProtocolVersion;
     use tls_check_model::{
-        CodePoint, Enumeration, FallbackScsv, FindingId, Heartbleed, Preference, Renegotiation, Severity,
-        Support, VersionScan,
+        CodePoint, Enumeration, FallbackScsv, FindingId, Heartbleed, Preference, Renegotiation, Robot,
+        Severity, Support, VersionScan,
     };
 
     use tls_check_model::CipherSpec;
@@ -328,6 +348,7 @@ mod tests {
                 .collect(),
             fallback_scsv: None,
             heartbleed: None,
+            robot: None,
         }
     }
 
@@ -465,6 +486,47 @@ mod tests {
     fn not_vulnerable_or_unknown_heartbleed_is_no_finding() {
         assert_eq!(findings(&with_heartbleed(scan(&[Tls12, Tls13]), Some(false))), []);
         assert_eq!(findings(&with_heartbleed(scan(&[Tls12, Tls13]), None)), []);
+    }
+
+    fn with_robot(mut scan: Scan, vulnerable: Option<bool>, strong: bool, shortened: bool) -> Scan {
+        scan.robot = Some(Robot {
+            version: CodePoint::version(Tls12.id()),
+            vulnerable,
+            rsa_key_exchange: vulnerable.map(|_| true),
+            strong_oracle: (vulnerable == Some(true)).then_some(strong),
+            shortened_flow: (vulnerable == Some(true)).then_some(shortened),
+            detail: vulnerable.is_none().then(|| "reset".into()),
+        });
+        scan
+    }
+
+    #[test]
+    fn an_oracle_is_robot() {
+        let findings = findings(&with_robot(scan(&[Tls12, Tls13]), Some(true), true, false));
+        assert_eq!(summary(&findings), [("tls.robot", Severity::Crit)]);
+        assert_eq!(findings[0].title, "ROBOT (Bleichenbacher oracle)");
+        assert_eq!(
+            findings[0].detail.as_deref(),
+            Some(
+                "With TLSv1.2 the server reacts differently to RSA key exchange messages with valid and invalid \
+                 PKCS#1 padding (a strong oracle): attackers can decrypt recorded sessions that used RSA key \
+                 exchange and sign with the server's key; update the TLS library or the load balancer, or disable \
+                 cipher suites with RSA key exchange (TLS_RSA_*)"
+            )
+        );
+        let weak = super::findings(&with_robot(scan(&[Tls12, Tls13]), Some(true), false, true));
+        assert!(
+            weak[0].detail.as_deref().unwrap().contains(
+                "(a weak oracle, only without ChangeCipherSpec and Finished after the ClientKeyExchange)"
+            ),
+            "{weak:?}"
+        );
+    }
+
+    #[test]
+    fn not_vulnerable_or_unknown_robot_is_no_finding() {
+        assert_eq!(findings(&with_robot(scan(&[Tls12, Tls13]), Some(false), false, false)), []);
+        assert_eq!(findings(&with_robot(scan(&[Tls12, Tls13]), None, false, false)), []);
     }
 
     fn with_ssl2(mut scan: Scan, support: Support, specs: Option<&[u32]>) -> Scan {
@@ -705,6 +767,7 @@ mod tests {
             Some(enumeration(CodePoint::signature_scheme, &[0x0201], None));
         let scan = with_fallback(scan, Some(false), Some(false));
         let scan = with_heartbleed(scan, Some(true));
+        let scan = with_robot(scan, Some(true), true, false);
 
         let ids: Vec<_> = findings(&scan).iter().map(|f| f.id.as_str()).collect();
 
@@ -723,6 +786,7 @@ mod tests {
                 "tls.compression",
                 "tls.insecure_renegotiation",
                 "tls.heartbleed",
+                "tls.robot",
                 "sig.weak_scheme",
             ]
         );

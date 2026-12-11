@@ -205,6 +205,10 @@ finding_ids! {
     /// that much data from its memory (Heartbleed, CVE-2014-0160): attackers can read private keys, session
     /// keys and other clients' data.
     TlsHeartbleed = "tls.heartbleed",
+    /// `CRIT`: full mode: the server reacts differently to RSA key exchange messages with valid and invalid
+    /// `PKCS#1` v1.5 padding (ROBOT, a Bleichenbacher oracle): attackers can decrypt recorded sessions
+    /// using RSA key exchange and sign messages with the server's key.
+    TlsRobot = "tls.robot",
     /// `WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with
     /// MD5, SHA-1 or SHA-224 based signature schemes.
     SigWeakScheme = "sig.weak_scheme",

@@ -89,6 +89,8 @@ pub enum Phase {
     FallbackScsv(ProtocolVersion),
     /// Full mode: Heartbleed, with this version.
     Heartbleed(ProtocolVersion),
+    /// Full mode: ROBOT, with this version.
+    Robot(ProtocolVersion),
     /// Full mode, HTTP targets: the HSTS request.
     Hsts,
 }

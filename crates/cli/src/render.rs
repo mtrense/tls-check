@@ -11,7 +11,7 @@ use tls_check_engine::CheckError;
 use tls_check_model::{
     Caa, ChainEntry, Check, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, Enumeration, ErrorReport,
     FallbackScsv, Finding, FindingId, Grade, Heartbleed, Mode, Preference, Renegotiation, Report, Revocation,
-    RevocationStatus, Scan, SctSource, Severity, Support, Target, TlsaRecord,
+    RevocationStatus, Robot, Scan, SctSource, Severity, Support, Target, TlsaRecord,
 };
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
@@ -285,8 +285,8 @@ fn endpoint_sections(
     Ok(())
 }
 
-/// Full mode: the Protocols section (one row per probed version, then `TLS_FALLBACK_SCSV` and Heartbleed if
-/// probed) and a section per supported version with
+/// Full mode: the Protocols section (one row per probed version, then `TLS_FALLBACK_SCSV`, Heartbleed and
+/// ROBOT if probed) and a section per supported version with
 /// its cipher suites (one per line; `SSLv2`: cipher specs), groups, DH size, signature schemes and
 /// renegotiation/compression, headings followed by `suffix`.
 fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -> io::Result<()> {
@@ -303,6 +303,9 @@ fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -
     }
     if let Some(heartbleed) = &scan.heartbleed {
         row(out, "Heartbleed", heartbleed_status(heartbleed))?;
+    }
+    if let Some(robot) = &scan.robot {
+        row(out, "ROBOT", robot_status(robot))?;
     }
     for version in scan.versions.iter().filter(|v| v.support == Support::Supported) {
         writeln!(out)?;
@@ -390,6 +393,22 @@ fn heartbleed_status(heartbleed: &Heartbleed) -> String {
         (Some(false), Some(false)) => format!("not vulnerable ({version}, no heartbeat extension)"),
         (Some(false), _) => format!("not vulnerable ({version}, over-long heartbeat not answered)"),
         (None, _) => format!("unknown ({})", heartbleed.detail.as_deref().unwrap_or("-")),
+    }
+}
+
+/// `not vulnerable (<version>, no RSA key exchange|same reaction to valid and invalid padding)`,
+/// `vulnerable (<version>, strong|weak oracle[, shortened message flow])` or `unknown (<detail>)`.
+fn robot_status(robot: &Robot) -> String {
+    let version = &robot.version;
+    match (robot.vulnerable, robot.rsa_key_exchange) {
+        (Some(true), _) => {
+            let strength = if robot.strong_oracle == Some(false) { "weak" } else { "strong" };
+            let flow = if robot.shortened_flow == Some(true) { ", shortened message flow" } else { "" };
+            format!("vulnerable ({version}, {strength} oracle{flow})")
+        }
+        (Some(false), Some(false)) => format!("not vulnerable ({version}, no RSA key exchange)"),
+        (Some(false), _) => format!("not vulnerable ({version}, same reaction to valid and invalid padding)"),
+        (None, _) => format!("unknown ({})", robot.detail.as_deref().unwrap_or("-")),
     }
 }
 
@@ -696,8 +715,8 @@ mod tests {
         AltName, CaaIssuer, CaaRecord, Certificate, Check, CipherSpec, ClientAuthRequest, CodePoint, CtLog,
         CtLogState, DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FallbackScsv,
         FetchedCertificate, FindingId, Fingerprints, Grade, GradeCap, Handshake, Heartbleed, Hsts,
-        Preference, PublicKey, Renegotiation, RevocationSource, Scan, Sct, Support, TlsaRecord, TrustResult,
-        TrustStoreKind, UnparseableCertificate, Validity, VersionScan,
+        Preference, PublicKey, Renegotiation, RevocationSource, Robot, Scan, Sct, Support, TlsaRecord,
+        TrustResult, TrustStoreKind, UnparseableCertificate, Validity, VersionScan,
     };
     use tls_check_net::DnsError;
 
@@ -860,6 +879,17 @@ mod tests {
     }
 
     /// Full mode: one endpoint with `SSLv2`, TLS 1.0, 1.2 and 1.3; `SSLv3` unknown, TLS 1.1 rejected.
+    fn robot_not_vulnerable() -> Robot {
+        Robot {
+            version: CodePoint::version(0x0303),
+            vulnerable: Some(false),
+            rsa_key_exchange: Some(true),
+            strong_oracle: None,
+            shortened_flow: None,
+            detail: None,
+        }
+    }
+
     fn scanned_report() -> Report {
         let mut report = minimal_report();
         let unprobed = |id: u16, support: Support, detail: &str| VersionScan {
@@ -947,6 +977,7 @@ mod tests {
                 heartbeat: Some(false),
                 detail: None,
             }),
+            robot: Some(robot_not_vulnerable()),
         };
         let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { unreachable!() };
         endpoint.scan = Some(scan);
@@ -1165,6 +1196,37 @@ mod tests {
         assert_eq!(status(None, None, Some("reset")), "unknown (reset)");
     }
 
+    #[test]
+    fn robot_status_per_result() {
+        let status = |vulnerable, rsa_key_exchange, strong_oracle, shortened_flow, detail: Option<&str>| {
+            robot_status(&Robot {
+                version: CodePoint::version(0x0303),
+                vulnerable,
+                rsa_key_exchange,
+                strong_oracle,
+                shortened_flow,
+                detail: detail.map(str::to_owned),
+            })
+        };
+        assert_eq!(
+            status(Some(false), Some(false), None, None, None),
+            "not vulnerable (TLSv1.2, no RSA key exchange)"
+        );
+        assert_eq!(
+            status(Some(false), Some(true), None, None, None),
+            "not vulnerable (TLSv1.2, same reaction to valid and invalid padding)"
+        );
+        assert_eq!(
+            status(Some(true), Some(true), Some(true), Some(false), None),
+            "vulnerable (TLSv1.2, strong oracle)"
+        );
+        assert_eq!(
+            status(Some(true), Some(true), Some(false), Some(true), None),
+            "vulnerable (TLSv1.2, weak oracle, shortened message flow)"
+        );
+        assert_eq!(status(None, None, None, None, Some("reset")), "unknown (reset)");
+    }
+
     /// `--all-ips` with a failed address and two differing checked ones.
     fn all_ips_report() -> Report {
         let mut report = Report::new("example.com".parse().unwrap());
@@ -1312,7 +1374,7 @@ kx
 cert
   cert.trust_mismatch WARN       ✓     ✓            Trust stores disagree [without --ca-file]
 
-2 of 69 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
+2 of 70 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
 "
         );
     }

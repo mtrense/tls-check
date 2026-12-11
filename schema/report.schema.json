@@ -1101,6 +1101,10 @@
           "description": "`CRIT`: full mode: the server answers a heartbeat request claiming more payload than it carries with\n that much data from its memory (Heartbleed, CVE-2014-0160): attackers can read private keys, session\n keys and other clients' data."
         },
         {
+          "const": "tls.robot",
+          "description": "`CRIT`: full mode: the server reacts differently to RSA key exchange messages with valid and invalid\n `PKCS#1` v1.5 padding (ROBOT, a Bleichenbacher oracle): attackers can decrypt recorded sessions\n using RSA key exchange and sign messages with the server's key."
+        },
+        {
           "const": "sig.weak_scheme",
           "description": "`WARN` (`INFO` if the server prefers stronger schemes): full mode: the server signs the handshake with\n MD5, SHA-1 or SHA-224 based signature schemes."
         },
@@ -1555,6 +1559,54 @@
         }
       ]
     },
+    "Robot": {
+      "description": "ROBOT: whether the server reacts differently to `ClientKeyExchange` messages carrying valid and invalid\n`PKCS#1` v1.5 padding (an oracle that lets attackers decrypt recorded sessions or sign with its key).",
+      "properties": {
+        "detail": {
+          "description": "Why the probe failed; `None` if it succeeded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rsa_key_exchange": {
+          "description": "Whether the server accepted a cipher suite with RSA key transport (without, nothing was tested);\n`None` if unknown.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "shortened_flow": {
+          "description": "Whether the oracle only showed without `ChangeCipherSpec` and `Finished` after the\n`ClientKeyExchange`; `None` unless vulnerable.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "strong_oracle": {
+          "description": "Whether the oracle is strong (it also tells invalid blocks starting with `00 02` apart) rather than\nweak (only nearly valid blocks stand out); `None` unless vulnerable.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "version": {
+          "$ref": "#/$defs/CodePoint",
+          "description": "The version the probe used: the highest supported of TLS 1.0–1.2."
+        },
+        "vulnerable": {
+          "description": "Whether the server's reactions differed (twice in a row); `None` if unknown (see `detail`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
     "Scan": {
       "description": "Full mode (`--full`): what the raw prober found out about one endpoint, beyond the one handshake.",
       "properties": {
@@ -1579,6 +1631,17 @@
             }
           ],
           "description": "Heartbleed (CVE-2014-0160), probed with the highest supported of TLS 1.0–1.2; `None` if not probed\n(none of them supported: the heartbeat extension does not exist for `SSLv3` and TLS 1.3)."
+        },
+        "robot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Robot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "ROBOT (Bleichenbacher oracle, CVE-2017-13099 and others), probed with the highest supported of\nTLS 1.0–1.2; `None` if not probed (none of them supported)."
         },
         "versions": {
           "description": "Every probed protocol version (`SSLv2` … TLS 1.3), oldest first.",

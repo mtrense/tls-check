@@ -213,26 +213,7 @@ impl ServerHello {
     ///
     /// See [`ParseError`].
     pub(crate) fn parse_through_hello_done(received: &[u8]) -> Result<Option<ServerResponse>, ParseError> {
-        let mut first: Option<ServerHello> = None;
-        let walked = walk(received, |record_version, kind, body| {
-            let Some(hello) = first.take() else {
-                let hello = ServerHello::parse(record_version, body)?;
-                if hello.is_hello_retry_request() || hello.selected_version() > TLS12 {
-                    return Ok(Some(hello.into_response()));
-                }
-                first = Some(hello);
-                return Ok(None);
-            };
-            if kind == HANDSHAKE_SERVER_HELLO_DONE {
-                return Ok(Some(ServerResponse::ServerHello(hello)));
-            }
-            first = Some(hello);
-            Ok(None)
-        })?;
-        Ok(walked.map(|walked| match walked {
-            Walked::Alert(alert) => ServerResponse::Alert(alert),
-            Walked::Done(response) => response,
-        }))
+        Ok(CertificateFlight::parse_through_hello_done(received)?.map(|flight| flight.response))
     }
 }
 
@@ -325,6 +306,46 @@ impl CertificateFlight {
                 }
             };
             Ok(Some(CertificateFlight { response: ServerResponse::ServerHello(hello), certificates }))
+        })?;
+        Ok(walked.map(|walked| match walked {
+            Walked::Alert(alert) => {
+                CertificateFlight { response: ServerResponse::Alert(alert), certificates: Vec::new() }
+            }
+            Walked::Done(flight) => flight,
+        }))
+    }
+}
+
+impl CertificateFlight {
+    /// Like [`CertificateFlight::parse`], but reads on to the `ServerHelloDone` after a TLS ≤ 1.2
+    /// `ServerHello` (keeping the certificates of a `Certificate` message on the way).
+    pub(crate) fn parse_through_hello_done(received: &[u8]) -> Result<Option<CertificateFlight>, ParseError> {
+        let mut first: Option<ServerHello> = None;
+        let mut certificates = Vec::new();
+        let walked = walk(received, |record_version, kind, body| {
+            let Some(hello) = first.take() else {
+                let hello = ServerHello::parse(record_version, body)?;
+                if hello.is_hello_retry_request() || hello.selected_version() > TLS12 {
+                    return Ok(Some(CertificateFlight {
+                        response: hello.into_response(),
+                        certificates: Vec::new(),
+                    }));
+                }
+                first = Some(hello);
+                return Ok(None);
+            };
+            match kind {
+                HANDSHAKE_SERVER_HELLO_DONE => {
+                    return Ok(Some(CertificateFlight {
+                        response: ServerResponse::ServerHello(hello),
+                        certificates: std::mem::take(&mut certificates),
+                    }));
+                }
+                HANDSHAKE_CERTIFICATE => certificates = tls12_certificates(body)?,
+                _ => {}
+            }
+            first = Some(hello);
+            Ok(None)
         })?;
         Ok(walked.map(|walked| match walked {
             Walked::Alert(alert) => {
@@ -960,7 +981,7 @@ mod tests {
     #[test]
     fn through_hello_done_reads_the_whole_flight() {
         let mut messages = message(2, &hello_body(0x0303, [1; 32], 0xc02f, Some(&ext(15, &[1]))));
-        messages.extend(message(11, &[0, 0, 3, 0, 0, 0]));
+        messages.extend(message(11, &[0, 0, 4, 0, 0, 1, 0xaa]));
         messages.extend(message(12, &ecdhe_params(0x0017)));
         messages.extend(message(14, &[]));
         let bytes = [record(22, 0x0303, &messages[..60]), record(22, 0x0303, &messages[60..])].concat();
@@ -973,6 +994,41 @@ mod tests {
         }
         let parsed = hello(ServerHello::parse_through_hello_done(&bytes).unwrap().unwrap());
         assert_eq!((parsed.cipher_suite, parsed.extension(15)), (0xc02f, Some(&[1][..])));
+    }
+
+    #[test]
+    fn certificates_through_hello_done() {
+        let certificate = tls_check_testkit::raw::tls12_certificate(&[b"leaf", b"issuer"]);
+        let mut messages = message(2, &hello_body(0x0303, [1; 32], 0x002f, None));
+        messages.extend(message(11, &certificate));
+        messages.extend(message(14, &[]));
+        let bytes = [record(22, 0x0303, &messages[..50]), record(22, 0x0303, &messages[50..])].concat();
+        for len in 0..bytes.len() {
+            assert_eq!(CertificateFlight::parse_through_hello_done(&bytes[..len]), Ok(None), "{len} bytes");
+        }
+        let parsed = CertificateFlight::parse_through_hello_done(&bytes).unwrap().unwrap();
+        assert_eq!(parsed.certificates, [b"leaf".to_vec(), b"issuer".to_vec()]);
+        assert_eq!(hello(parsed.response).cipher_suite, 0x002f);
+        // anonymous suite: no Certificate
+        let mut messages = message(2, &hello_body(0x0303, [1; 32], 0x0034, None));
+        messages.extend(message(12, &[0, 1, 0xff, 0, 1, 2, 0, 1, 1]));
+        messages.extend(message(14, &[]));
+        let parsed = CertificateFlight::parse_through_hello_done(&record(22, 0x0303, &messages)).unwrap();
+        assert_eq!(parsed.unwrap().certificates, Vec::<Vec<u8>>::new());
+        let alert = CertificateFlight::parse_through_hello_done(&record(21, 0x0303, &[2, 40])).unwrap();
+        assert_eq!(
+            alert,
+            Some(CertificateFlight {
+                response: ServerResponse::Alert(Alert { level: 2, description: 40 }),
+                certificates: Vec::new()
+            })
+        );
+        let mut messages = message(2, &hello_body(0x0303, [1; 32], 0x002f, None));
+        messages.extend(message(11, &[0, 0, 9]));
+        assert_eq!(
+            CertificateFlight::parse_through_hello_done(&record(22, 0x0303, &messages)),
+            Err(ParseError::MalformedCertificate)
+        );
     }
 
     #[test]

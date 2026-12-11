@@ -14,14 +14,10 @@
 //! are longer than that); the answer is only checked for its length fields and dropped right away, its
 //! content is neither kept nor reported.
 
-use std::future::Future;
-use std::time::Duration;
-
 use tls_check_model::registry::ProtocolVersion;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::server_hello::{CONTENT_TYPE_ALERT, CONTENT_TYPE_HANDSHAKE, MAX_RECORD_LEN};
-use crate::versions::{Answer, hellos, judge, no_common_suite, padded};
+use crate::versions::{Answer, hellos, judge, no_common_suite, padded, read_until, timeout};
 use crate::{
     ClientHello, Connect, Extension, ParseError, ProbeOptions, ServerHello, ServerResponse, VersionSupport,
 };
@@ -187,38 +183,6 @@ fn judge_reaction(answer: Answer<Reaction>) -> Result<Heartbleed, String> {
         }
         Answer::Response(Reaction::Alert) | Answer::Closed | Answer::Timeout => Ok(Heartbleed::NotVulnerable),
         Answer::Malformed(error) => Err(error.to_string()),
-    }
-}
-
-/// `talk` within `limit`, [`Answer::Timeout`] after it.
-async fn timeout<R>(limit: Duration, talk: impl Future<Output = Answer<R>>) -> Answer<R> {
-    tokio::time::timeout(limit, talk).await.unwrap_or(Answer::Timeout)
-}
-
-/// Sends `bytes` (if any), then reads into `received` until `parse` (called with everything received on
-/// the connection so far) finds the answer complete.
-async fn read_until<S: AsyncRead + AsyncWrite + Unpin, R>(
-    stream: &mut S,
-    received: &mut Vec<u8>,
-    bytes: Option<&[u8]>,
-    parse: impl Fn(&[u8]) -> Result<Option<R>, ParseError>,
-) -> Answer<R> {
-    if let Some(bytes) = bytes
-        && (stream.write_all(bytes).await.is_err() || stream.flush().await.is_err())
-    {
-        return Answer::Closed;
-    }
-    let mut buf = [0; 4096];
-    loop {
-        match parse(received) {
-            Ok(Some(response)) => return Answer::Response(response),
-            Ok(None) => {}
-            Err(error) => return Answer::Malformed(error),
-        }
-        match stream.read(&mut buf).await {
-            Ok(0) | Err(_) => return Answer::Closed,
-            Ok(n) => received.extend_from_slice(&buf[..n]),
-        }
     }
 }
 

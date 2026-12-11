@@ -176,6 +176,7 @@ fn label(phase: Phase) -> String {
         Phase::Renegotiation(v) => format!("{v} renegotiation"),
         Phase::FallbackScsv(v) => format!("{v} fallback SCSV"),
         Phase::Heartbleed(v) => format!("{v} Heartbleed"),
+        Phase::Robot(v) => format!("{v} ROBOT"),
         Phase::Hsts => "HSTS".into(),
     }
 }

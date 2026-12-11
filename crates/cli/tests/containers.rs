@@ -123,12 +123,14 @@ mod containers {
 
     /// Full mode against the legacy OpenSSL server (TLS 1.0–1.3, NULL and anonymous suites, 1024-bit DHE,
     /// SHA-1 signatures; the probe results are pinned in detail in `crates/probe/tests/containers.rs`) and
-    /// the risk findings derived from them.
+    /// the risk findings derived from them. One connection at a time: `s_server` serves connections one after
+    /// the other, and ROBOT's shortened message flow keeps a connection waiting (for `--timeout`).
     #[test]
     #[ignore = "needs the containers, see `just test-containers`"]
     fn openssl_legacy_full_scan() {
         let out = Command::new(env!("CARGO_BIN_EXE_tls-check"))
-            .args(["--json", "--full", "--offline", "-4", "localhost:14433"])
+            .args(["--json", "--full", "--offline", "-4", "--max-connections", "1", "--timeout", "2s"])
+            .arg("localhost:14433")
             .output()
             .expect("run tls-check binary");
         let report: Value = serde_json::from_slice(&out.stdout)
@@ -162,6 +164,12 @@ mod containers {
         assert!(suites.contains(&0x0002) && suites.contains(&0x00a6), "NULL and anonymous: {tls12}");
         assert_eq!(tls12["dh_bits"], 1024, "{tls12}");
         assert_eq!(tls12["renegotiation"]["secure"], true, "{tls12}");
+        let robot = &endpoint["scan"]["robot"];
+        assert_eq!(
+            (&robot["vulnerable"], &robot["rsa_key_exchange"]),
+            (&false.into(), &true.into()),
+            "{robot}"
+        );
         let findings: Vec<_> = endpoint["findings"]
             .as_array()
             .unwrap()
@@ -178,7 +186,14 @@ mod containers {
             assert!(findings.contains(&expected), "{expected:?}: {findings:?}");
         }
         assert!(findings.contains(&("sig.weak_scheme", "info")), "{findings:?}");
-        for absent in ["proto.sslv3", "proto.no_tls13", "tls.compression", "tls.insecure_renegotiation"] {
+        for absent in [
+            "proto.sslv3",
+            "proto.no_tls13",
+            "tls.compression",
+            "tls.insecure_renegotiation",
+            "tls.robot",
+            "scan.incomplete",
+        ] {
             assert!(!findings.iter().any(|(id, _)| *id == absent), "{absent}: {findings:?}");
         }
     }

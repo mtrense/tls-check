@@ -243,6 +243,7 @@ const CATALOG: &[Check] = &[
     entry(Id::TlsCompression, "TLS compression enabled (CRIME)", CRIT, FULL, false, &[]),
     entry(Id::TlsInsecureRenegotiation, "Secure renegotiation not supported", CRIT, FULL, false, &[]),
     entry(Id::TlsHeartbleed, "Heartbleed (CVE-2014-0160)", CRIT, FULL, false, &[]),
+    entry(Id::TlsRobot, "ROBOT (Bleichenbacher oracle)", CRIT, FULL, false, &[]),
     entry(Id::SigWeakScheme, "Weak handshake signature schemes accepted", INFO_WARN, FULL, false, &[]),
     entry(Id::HstsMissing, "No HSTS header", WARN, FULL, false, &[HttpTarget]),
     entry(Id::HstsInvalid, "Invalid HSTS header", WARN, FULL, false, &[HttpTarget]),

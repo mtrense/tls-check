@@ -11,7 +11,10 @@ publish.workspace = true
 # TLS 1.3 key schedule and handshake decryption (signature scheme enumeration)
 aws-lc-rs.workspace = true
 tls-check-model.workspace = true
-tokio = { workspace = true, features = ["io-util", "time"] }
+# ROBOT: raw RSA encryption of crafted PKCS#1 v1.5 blocks, the leaf certificate's RSA key
+num-bigint.workspace = true
+x509-parser.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "time"] }
 
 [dev-dependencies]
 # cross-check: rustls' server-side Acceptor must parse the ClientHellos built here

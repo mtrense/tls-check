@@ -15,7 +15,7 @@ pub use report::{
     ClientAuthRequest, CodePoint, Ct, CtLog, CtLogState, Dane, DaneMatch, DnssecStatus, Endpoint,
     Enumeration, ErrorInfo, ErrorKind, ErrorReport, FailedEndpoint, FallbackScsv, FetchedCertificate,
     Finding, Fingerprints, Grade, GradeCap, Handshake, Heartbleed, Hsts, Preference, PublicKey,
-    Renegotiation, Report, Revocation, RevocationSource, RevocationStatus, SCHEMA_VERSION, Scan, Sct,
+    Renegotiation, Report, Revocation, RevocationSource, RevocationStatus, Robot, SCHEMA_VERSION, Scan, Sct,
     SctSource, Severity, Support, TlsaRecord, TrustResult, TrustStoreKind, UnparseableCertificate, Validity,
     VersionScan,
 };
