@@ -85,6 +85,8 @@ pub enum Phase {
     SignatureSchemes(ProtocolVersion),
     /// Full mode: renegotiation and compression with this version.
     Renegotiation(ProtocolVersion),
+    /// Full mode: `TLS_FALLBACK_SCSV`, offering this (lower) version.
+    FallbackScsv(ProtocolVersion),
     /// Full mode, HTTP targets: the HSTS request.
     Hsts,
 }

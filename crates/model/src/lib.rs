@@ -13,10 +13,10 @@ pub use finding_id::{FindingId, UnknownFindingId};
 pub use report::{
     AltName, Caa, CaaIssuer, CaaRecord, Certificate, ChainEntry, CheckedEndpoint, CipherSpec,
     ClientAuthRequest, CodePoint, Ct, CtLog, CtLogState, Dane, DaneMatch, DnssecStatus, Endpoint,
-    Enumeration, ErrorInfo, ErrorKind, ErrorReport, FailedEndpoint, FetchedCertificate, Finding,
-    Fingerprints, Grade, GradeCap, Handshake, Hsts, Preference, PublicKey, Renegotiation, Report, Revocation,
-    RevocationSource, RevocationStatus, SCHEMA_VERSION, Scan, Sct, SctSource, Severity, Support, TlsaRecord,
-    TrustResult, TrustStoreKind, UnparseableCertificate, Validity, VersionScan,
+    Enumeration, ErrorInfo, ErrorKind, ErrorReport, FailedEndpoint, FallbackScsv, FetchedCertificate,
+    Finding, Fingerprints, Grade, GradeCap, Handshake, Hsts, Preference, PublicKey, Renegotiation, Report,
+    Revocation, RevocationSource, RevocationStatus, SCHEMA_VERSION, Scan, Sct, SctSource, Severity, Support,
+    TlsaRecord, TrustResult, TrustStoreKind, UnparseableCertificate, Validity, VersionScan,
 };
 pub use starttls::{StartTls, UnknownStartTls};
 pub use target::{DEFAULT_PORT, Host, Target, TargetError, parse_hostname};

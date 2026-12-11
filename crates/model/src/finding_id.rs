@@ -177,6 +177,12 @@ finding_ids! {
     ProtoLegacyTls = "proto.legacy_tls",
     /// `WARN`: full mode: the server does not accept TLS 1.3.
     ProtoNoTls13 = "proto.no_tls13",
+    /// `WARN` (`INFO` if its answer carries the TLS 1.3 downgrade sentinel): full mode: the server accepts a
+    /// lower protocol version than its highest one although the client signals a fallback with
+    /// `TLS_FALLBACK_SCSV` (RFC 7507), so attackers can force clients that retry with lower versions down to
+    /// weaker ones (POODLE-style downgrade); clients supporting TLS 1.3 detect the downgrade via the sentinel
+    /// (RFC 8446 §4.1.3).
+    ProtoNoFallbackScsv = "proto.no_fallback_scsv",
     /// `CRIT`: full mode: the server accepts cipher suites without encryption (NULL) or server authentication
     /// (anonymous), export-grade suites (FREAK, Logjam), RC4 or single DES.
     CipherInsecure = "cipher.insecure",

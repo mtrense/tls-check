@@ -24,6 +24,7 @@ Protocols
   TLSv1.1      not supported (connection closed without an answer)
   TLSv1.2      supported
   TLSv1.3      supported
+  Fallback     SCSV supported (TLSv1.2 fallback refused)
 
 SSLv2
   Ciphers      SSL_CK_RC4_128_WITH_MD5

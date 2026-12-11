@@ -10,8 +10,8 @@ use time::{OffsetDateTime, UtcOffset};
 use tls_check_engine::CheckError;
 use tls_check_model::{
     Caa, ChainEntry, Check, CheckedEndpoint, Ct, Dane, DaneMatch, Endpoint, Enumeration, ErrorReport,
-    Finding, FindingId, Grade, Mode, Preference, Renegotiation, Report, Revocation, RevocationStatus, Scan,
-    SctSource, Severity, Support, Target, TlsaRecord,
+    FallbackScsv, Finding, FindingId, Grade, Mode, Preference, Renegotiation, Report, Revocation,
+    RevocationStatus, Scan, SctSource, Severity, Support, Target, TlsaRecord,
 };
 
 /// Writes `report` as pretty-printed JSON plus a trailing newline (never colored).
@@ -285,7 +285,7 @@ fn endpoint_sections(
     Ok(())
 }
 
-/// Full mode: the Protocols section (one row per probed version) and a section per supported version with
+/// Full mode: the Protocols section (one row per probed version, then `TLS_FALLBACK_SCSV` if probed) and a section per supported version with
 /// its cipher suites (one per line; `SSLv2`: cipher specs), groups, DH size, signature schemes and
 /// renegotiation/compression, headings followed by `suffix`.
 fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -> io::Result<()> {
@@ -296,6 +296,9 @@ fn scan_sections(p: &Painter, scan: &Scan, suffix: &str, out: &mut impl Write) -
             Some(detail) => row(out, &version.version, format_args!("{} ({detail})", version.support)),
             None => row(out, &version.version, version.support),
         }?;
+    }
+    if let Some(fallback) = &scan.fallback_scsv {
+        row(out, "Fallback", fallback_status(fallback))?;
     }
     for version in scan.versions.iter().filter(|v| v.support == Support::Supported) {
         writeln!(out)?;
@@ -358,6 +361,20 @@ fn enumeration_lines(enumeration: &Enumeration, one_per_line: bool) -> Vec<Strin
         lines.push(format!("(incomplete: {reason})"));
     }
     lines
+}
+
+/// `SCSV supported (<version> fallback refused)`, `SCSV not supported (<version> fallback accepted[, TLS 1.3
+/// downgrade sentinel])` or `unknown (<detail>)`.
+fn fallback_status(fallback: &FallbackScsv) -> String {
+    let version = &fallback.version;
+    match (fallback.supported, fallback.downgrade_sentinel) {
+        (Some(true), _) => format!("SCSV supported ({version} fallback refused)"),
+        (Some(false), Some(true)) => {
+            format!("SCSV not supported ({version} fallback accepted, TLS 1.3 downgrade sentinel)")
+        }
+        (Some(false), _) => format!("SCSV not supported ({version} fallback accepted)"),
+        (None, _) => format!("unknown ({})", fallback.detail.as_deref().unwrap_or("-")),
+    }
 }
 
 /// `Secure reneg` (`yes`, `no (RFC 5746 not supported)`, `unknown (<detail>)`) and, if known,
@@ -661,9 +678,9 @@ mod tests {
     use time::OffsetDateTime;
     use tls_check_model::{
         AltName, CaaIssuer, CaaRecord, Certificate, Check, CipherSpec, ClientAuthRequest, CodePoint, CtLog,
-        CtLogState, DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FetchedCertificate,
-        FindingId, Fingerprints, Grade, GradeCap, Handshake, Hsts, Preference, PublicKey, Renegotiation,
-        RevocationSource, Scan, Sct, Support, TlsaRecord, TrustResult, TrustStoreKind,
+        CtLogState, DnssecStatus, Enumeration, ErrorInfo, ErrorKind, FailedEndpoint, FallbackScsv,
+        FetchedCertificate, FindingId, Fingerprints, Grade, GradeCap, Handshake, Hsts, Preference, PublicKey,
+        Renegotiation, RevocationSource, Scan, Sct, Support, TlsaRecord, TrustResult, TrustStoreKind,
         UnparseableCertificate, Validity, VersionScan,
     };
     use tls_check_net::DnsError;
@@ -902,6 +919,12 @@ mod tests {
                 tls12,
                 tls13,
             ],
+            fallback_scsv: Some(FallbackScsv {
+                version: CodePoint::version(0x0303),
+                supported: Some(true),
+                downgrade_sentinel: None,
+                detail: None,
+            }),
         };
         let Endpoint::Checked(endpoint) = &mut report.endpoints[0] else { unreachable!() };
         endpoint.scan = Some(scan);
@@ -1076,6 +1099,25 @@ mod tests {
         assert_eq!(rows(None, None, Some("reset")), owned(&[("Secure reneg", "unknown (reset)")]));
     }
 
+    #[test]
+    fn fallback_status_per_result() {
+        let status = |supported, downgrade_sentinel, detail: Option<&str>| {
+            fallback_status(&FallbackScsv {
+                version: CodePoint::version(0x0303),
+                supported,
+                downgrade_sentinel,
+                detail: detail.map(str::to_owned),
+            })
+        };
+        assert_eq!(status(Some(true), None, None), "SCSV supported (TLSv1.2 fallback refused)");
+        assert_eq!(status(Some(false), Some(false), None), "SCSV not supported (TLSv1.2 fallback accepted)");
+        assert_eq!(
+            status(Some(false), Some(true), None),
+            "SCSV not supported (TLSv1.2 fallback accepted, TLS 1.3 downgrade sentinel)"
+        );
+        assert_eq!(status(None, None, Some("reset")), "unknown (reset)");
+    }
+
     /// `--all-ips` with a failed address and two differing checked ones.
     fn all_ips_report() -> Report {
         let mut report = Report::new("example.com".parse().unwrap());
@@ -1223,7 +1265,7 @@ kx
 cert
   cert.trust_mismatch WARN       ✓     ✓            Trust stores disagree [without --ca-file]
 
-2 of 67 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
+2 of 68 checks (--quick --offline). ONLINE: needs third-party lookups (never with --offline); [...]: conditions.
 "
         );
     }

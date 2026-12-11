@@ -18,6 +18,7 @@ pub(crate) fn findings(scan: &Scan) -> Vec<Finding> {
         sslv3(scan),
         legacy_tls(scan),
         no_tls13(scan),
+        no_fallback_scsv(scan),
         insecure_suites(scan),
         suites_with(scan, Weakness::Block64).map(|detail| {
             Finding::new(
@@ -108,6 +109,31 @@ fn no_tls13(scan: &Scan) -> Option<Finding> {
             Finding::new(FindingId::ProtoNoTls13, Severity::Warn, "TLS 1.3 not supported")
                 .with_detail("TLS 1.3 is faster and removes legacy cryptography; enable it")
         })
+}
+
+/// `WARN`, or `INFO` when the server's answer carries the TLS 1.3 downgrade sentinel; only when the fallback
+/// is known to be accepted, not when the probe failed.
+fn no_fallback_scsv(scan: &Scan) -> Option<Finding> {
+    let fallback = scan.fallback_scsv.as_ref().filter(|f| f.supported == Some(false))?;
+    let sentinel = fallback.downgrade_sentinel == Some(true);
+    let mut detail = format!(
+        "The server accepted {} from a client signalling a fallback (RFC 7507), so attackers can make clients \
+         that retry with lower versions use weaker ones; support TLS_FALLBACK_SCSV",
+        fallback.version
+    );
+    if sentinel {
+        detail.push_str(
+            "; clients supporting TLS 1.3 still detect the downgrade (RFC 8446 downgrade sentinel)",
+        );
+    }
+    Some(
+        Finding::new(
+            FindingId::ProtoNoFallbackScsv,
+            if sentinel { Severity::Info } else { Severity::Warn },
+            "TLS_FALLBACK_SCSV not supported (downgrade protection)",
+        )
+        .with_detail(detail),
+    )
 }
 
 /// `"<version>: <item>, <item>; <version>: …"` over the versions for which `items` lists something;
@@ -252,7 +278,8 @@ fn weak_signature_schemes(scan: &Scan) -> Option<Finding> {
 mod tests {
     use tls_check_model::registry::ProtocolVersion;
     use tls_check_model::{
-        CodePoint, Enumeration, FindingId, Preference, Renegotiation, Severity, Support, VersionScan,
+        CodePoint, Enumeration, FallbackScsv, FindingId, Preference, Renegotiation, Severity, Support,
+        VersionScan,
     };
 
     use tls_check_model::CipherSpec;
@@ -283,6 +310,7 @@ mod tests {
                     }
                 })
                 .collect(),
+            fallback_scsv: None,
         }
     }
 
@@ -345,6 +373,49 @@ mod tests {
         assert_eq!(findings[0].title, "SSLv3 supported (POODLE)");
         assert_eq!(findings[1].title, "Deprecated TLS versions supported: TLSv1.0, TLSv1.1");
         assert_eq!(findings[2].title, "TLS 1.3 not supported");
+    }
+
+    fn with_fallback(mut scan: Scan, supported: Option<bool>, downgrade_sentinel: Option<bool>) -> Scan {
+        scan.fallback_scsv = Some(FallbackScsv {
+            version: CodePoint::version(Tls12.id()),
+            supported,
+            downgrade_sentinel,
+            detail: supported.is_none().then(|| "reset".into()),
+        });
+        scan
+    }
+
+    #[test]
+    fn accepted_fallback_is_no_fallback_scsv() {
+        let findings = findings(&with_fallback(scan(&[Tls12, Tls13]), Some(false), Some(false)));
+        assert_eq!(summary(&findings), [("proto.no_fallback_scsv", Severity::Warn)]);
+        assert_eq!(findings[0].title, "TLS_FALLBACK_SCSV not supported (downgrade protection)");
+        assert_eq!(
+            findings[0].detail.as_deref(),
+            Some(
+                "The server accepted TLSv1.2 from a client signalling a fallback (RFC 7507), so attackers can \
+                 make clients that retry with lower versions use weaker ones; support TLS_FALLBACK_SCSV"
+            )
+        );
+    }
+
+    #[test]
+    fn accepted_fallback_with_the_downgrade_sentinel_is_info() {
+        let findings = findings(&with_fallback(scan(&[Tls12, Tls13]), Some(false), Some(true)));
+        assert_eq!(summary(&findings), [("proto.no_fallback_scsv", Severity::Info)]);
+        assert!(
+            findings[0].detail.as_deref().unwrap().ends_with(
+                "; clients supporting TLS 1.3 still detect the downgrade (RFC 8446 downgrade sentinel)"
+            ),
+            "{:?}",
+            findings[0].detail
+        );
+    }
+
+    #[test]
+    fn refused_or_unknown_fallback_is_no_finding() {
+        assert_eq!(findings(&with_fallback(scan(&[Tls12, Tls13]), Some(true), None)), []);
+        assert_eq!(findings(&with_fallback(scan(&[Tls12, Tls13]), None, None)), []);
     }
 
     fn with_ssl2(mut scan: Scan, support: Support, specs: Option<&[u32]>) -> Scan {
@@ -583,6 +654,7 @@ mod tests {
             Some(Renegotiation { secure: Some(false), compression_method: Some(1), detail: None });
         version(&mut scan, Tls12).signature_schemes =
             Some(enumeration(CodePoint::signature_scheme, &[0x0201], None));
+        let scan = with_fallback(scan, Some(false), Some(false));
 
         let ids: Vec<_> = findings(&scan).iter().map(|f| f.id.as_str()).collect();
 
@@ -592,6 +664,7 @@ mod tests {
                 "proto.sslv3",
                 "proto.legacy_tls",
                 "proto.no_tls13",
+                "proto.no_fallback_scsv",
                 "cipher.insecure",
                 "cipher.block64",
                 "cipher.no_forward_secrecy",

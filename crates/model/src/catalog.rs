@@ -227,6 +227,7 @@ const CATALOG: &[Check] = &[
     entry(Id::ProtoSslv3, "SSLv3 supported (POODLE)", CRIT, FULL, false, &[]),
     entry(Id::ProtoLegacyTls, "TLS 1.0/1.1 supported", WARN, FULL, false, &[]),
     entry(Id::ProtoNoTls13, "TLS 1.3 not supported", WARN, FULL, false, &[]),
+    entry(Id::ProtoNoFallbackScsv, "TLS_FALLBACK_SCSV not supported", INFO_WARN, FULL, false, &[]),
     entry(Id::CipherInsecure, "Insecure cipher suites accepted", CRIT, FULL, false, &[]),
     entry(Id::CipherBlock64, "64-bit block cipher suites accepted (SWEET32)", WARN, FULL, false, &[]),
     entry(
@@ -298,7 +299,7 @@ impl Check {
     /// it does not cap.
     ///
     /// `CRIT` caps at `F`; `WARN` at `C` for TLS 1.0/1.1, at `A-` for the "modern best practice" warnings (no
-    /// TLS 1.3, no post-quantum key exchange, missing, invalid or short HSTS) and at `B` otherwise; a failed
+    /// TLS 1.3, no post-quantum key exchange, no `TLS_FALLBACK_SCSV`, missing, invalid or short HSTS) and at `B` otherwise; a failed
     /// HSTS request at `A` (no `A+` without a policy); `OK` and other `INFO` findings do not cap. The engine
     /// may waive a cap depending on the report (`dane.insecure` with an indeterminate DNSSEC status).
     pub fn grade_cap(&self, severity: Severity) -> Option<Grade> {
@@ -309,7 +310,12 @@ impl Check {
             (Severity::Warn, Id::ProtoLegacyTls) => Some(Grade::C),
             (
                 Severity::Warn,
-                Id::ProtoNoTls13 | Id::KxNoPq | Id::HstsShortMaxAge | Id::HstsMissing | Id::HstsInvalid,
+                Id::ProtoNoTls13
+                | Id::KxNoPq
+                | Id::ProtoNoFallbackScsv
+                | Id::HstsShortMaxAge
+                | Id::HstsMissing
+                | Id::HstsInvalid,
             ) => Some(Grade::AMinus),
             (Severity::Warn, _) => Some(Grade::B),
         }
@@ -500,6 +506,7 @@ mod tests {
         for id in [
             FindingId::ProtoNoTls13,
             FindingId::KxNoPq,
+            FindingId::ProtoNoFallbackScsv,
             FindingId::HstsShortMaxAge,
             FindingId::HstsMissing,
             FindingId::HstsInvalid,

@@ -9,9 +9,9 @@ mod containers {
 
     use tls_check_model::registry::ProtocolVersion;
     use tls_check_probe::{
-        COMPRESSION_NULL, Connect, Preference, ProbeOptions, Ssl2Support, VersionSupport, enumerate,
-        enumerate_groups, enumerate_signature_schemes, enumerate_suites, probe_renegotiation_compression,
-        probe_ssl2,
+        COMPRESSION_NULL, Connect, FallbackScsv, Preference, ProbeOptions, Ssl2Support, VersionSupport,
+        enumerate, enumerate_groups, enumerate_signature_schemes, enumerate_suites, probe_fallback_scsv,
+        probe_renegotiation_compression, probe_ssl2,
     };
 
     const PORT: u16 = 14433;
@@ -115,6 +115,16 @@ mod containers {
             let result = probe_renegotiation_compression(&connector(), version, &options()).await.unwrap();
             assert!(result.secure_renegotiation, "{version}: {result:?}");
             assert_eq!(result.compression_method, COMPRESSION_NULL, "{version}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the containers, see `just test-containers`"]
+    async fn fallback_scsv_is_supported() {
+        // OpenSSL implements RFC 7507: TLS 1.0–1.2 below its highest version TLS 1.3 are refused
+        for version in [ProtocolVersion::Tls10, ProtocolVersion::Tls12] {
+            let result = probe_fallback_scsv(&connector(), version, &options()).await;
+            assert_eq!(result, Ok(FallbackScsv::Supported), "{version}");
         }
     }
 }

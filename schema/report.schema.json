@@ -761,6 +761,40 @@
       ],
       "type": "object"
     },
+    "FallbackScsv": {
+      "description": "`TLS_FALLBACK_SCSV` (RFC 7507), from a hello offering a version below the server's highest one together\nwith the signalling suite `0x5600`.",
+      "properties": {
+        "detail": {
+          "description": "Why the probe failed; `None` if it succeeded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "downgrade_sentinel": {
+          "description": "The server accepted the fallback, but its `ServerHello` random carries the TLS 1.3 downgrade sentinel\n(RFC 8446 §4.1.3), so clients supporting TLS 1.3 still detect the downgrade; `None` unless\n`supported` is `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "supported": {
+          "description": "Whether the server refused the fallback with an `inappropriate_fallback` alert; `None` if unknown\n(see `detail`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "version": {
+          "$ref": "#/$defs/CodePoint",
+          "description": "The (supported) version offered: the highest one below the server's highest version."
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
     "FetchedCertificate": {
       "description": "A certificate downloaded via Authority Information Access to complete the chain.",
       "properties": {
@@ -1029,6 +1063,10 @@
         {
           "const": "proto.no_tls13",
           "description": "`WARN`: full mode: the server does not accept TLS 1.3."
+        },
+        {
+          "const": "proto.no_fallback_scsv",
+          "description": "`WARN` (`INFO` if its answer carries the TLS 1.3 downgrade sentinel): full mode: the server accepts a\n lower protocol version than its highest one although the client signals a fallback with\n `TLS_FALLBACK_SCSV` (RFC 7507), so attackers can force clients that retry with lower versions down to\n weaker ones (POODLE-style downgrade); clients supporting TLS 1.3 detect the downgrade via the sentinel\n (RFC 8446 §4.1.3)."
         },
         {
           "const": "cipher.insecure",
@@ -1482,6 +1520,17 @@
     "Scan": {
       "description": "Full mode (`--full`): what the raw prober found out about one endpoint, beyond the one handshake.",
       "properties": {
+        "fallback_scsv": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FallbackScsv"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`TLS_FALLBACK_SCSV` downgrade protection (RFC 7507); `None` if not probed: fewer than two of\n`SSLv3` … TLS 1.3 supported (nothing to fall back to)."
+        },
         "versions": {
           "description": "Every probed protocol version (`SSLv2` … TLS 1.3), oldest first.",
           "items": {

@@ -659,6 +659,26 @@ impl fmt::Display for Hsts {
 pub struct Scan {
     /// Every probed protocol version (`SSLv2` … TLS 1.3), oldest first.
     pub versions: Vec<VersionScan>,
+    /// `TLS_FALLBACK_SCSV` downgrade protection (RFC 7507); `None` if not probed: fewer than two of
+    /// `SSLv3` … TLS 1.3 supported (nothing to fall back to).
+    pub fallback_scsv: Option<FallbackScsv>,
+}
+
+/// `TLS_FALLBACK_SCSV` (RFC 7507), from a hello offering a version below the server's highest one together
+/// with the signalling suite `0x5600`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FallbackScsv {
+    /// The (supported) version offered: the highest one below the server's highest version.
+    pub version: CodePoint,
+    /// Whether the server refused the fallback with an `inappropriate_fallback` alert; `None` if unknown
+    /// (see `detail`).
+    pub supported: Option<bool>,
+    /// The server accepted the fallback, but its `ServerHello` random carries the TLS 1.3 downgrade sentinel
+    /// (RFC 8446 §4.1.3), so clients supporting TLS 1.3 still detect the downgrade; `None` unless
+    /// `supported` is `false`.
+    pub downgrade_sentinel: Option<bool>,
+    /// Why the probe failed; `None` if it succeeded.
+    pub detail: Option<String>,
 }
 
 /// One protocol version in full mode: whether the server accepts it and, if so, what it offers with it.
@@ -1353,6 +1373,12 @@ mod tests {
                     }),
                 },
             ],
+            fallback_scsv: Some(FallbackScsv {
+                version: CodePoint::version(0x0300),
+                supported: Some(false),
+                downgrade_sentinel: Some(true),
+                detail: None,
+            }),
         };
         let json = serde_json::to_value(&scan).unwrap();
         assert_eq!(
@@ -1371,9 +1397,13 @@ mod tests {
                             "incomplete": "timeout"},
                  "dh_bits": 2048, "signature_schemes": null,
                  "renegotiation": {"secure": true, "compression_method": 0, "detail": null}}
-            ]})
+            ], "fallback_scsv": {"version": {"id": 0x0300, "name": "SSLv3"}, "supported": false,
+                                 "downgrade_sentinel": true, "detail": null}})
         );
-        assert_eq!(serde_json::from_value::<Scan>(json).unwrap(), scan);
+        assert_eq!(serde_json::from_value::<Scan>(json.clone()).unwrap(), scan);
+        let mut without = json;
+        without.as_object_mut().unwrap().remove("fallback_scsv");
+        assert_eq!(serde_json::from_value::<Scan>(without).unwrap().fallback_scsv, None, "older reports");
         for (preference, name) in
             [(Preference::Server, "server"), (Preference::Client, "client"), (Preference::Mixed, "mixed")]
         {

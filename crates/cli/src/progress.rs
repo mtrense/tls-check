@@ -174,6 +174,7 @@ fn label(phase: Phase) -> String {
         Phase::Groups(v) => format!("{v} groups"),
         Phase::SignatureSchemes(v) => format!("{v} signature schemes"),
         Phase::Renegotiation(v) => format!("{v} renegotiation"),
+        Phase::FallbackScsv(v) => format!("{v} fallback SCSV"),
         Phase::Hsts => "HSTS".into(),
     }
 }

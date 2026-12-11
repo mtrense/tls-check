@@ -1,6 +1,6 @@
 //! Full mode: the raw prober's enumerations for one endpoint — protocol versions (`SSLv2` with a hello of
 //! its own), then per supported version cipher suites, groups, signature schemes and
-//! renegotiation/compression.
+//! renegotiation/compression, and `TLS_FALLBACK_SCSV` with the second-highest supported version.
 
 use std::future::Future;
 
@@ -8,8 +8,8 @@ use crate::progress::{Phase, Reporter};
 use futures_util::future::{OptionFuture, join_all};
 use tls_check_model::registry::ProtocolVersion;
 use tls_check_model::{
-    CipherSpec, CodePoint, Enumeration, Finding, FindingId, Preference, Renegotiation, Scan, Severity,
-    Support, VersionScan,
+    CipherSpec, CodePoint, Enumeration, FallbackScsv, Finding, FindingId, Preference, Renegotiation, Scan,
+    Severity, Support, VersionScan,
 };
 use tls_check_probe::{
     self as probe, Connect, GroupEnumeration, PROBED_VERSIONS, ProbeOptions, RenegotiationCompression,
@@ -27,6 +27,10 @@ pub(crate) trait Prober: Sync {
         &self,
         version: ProtocolVersion,
     ) -> impl Future<Output = Result<RenegotiationCompression, String>>;
+    fn fallback_scsv(
+        &self,
+        version: ProtocolVersion,
+    ) -> impl Future<Output = Result<probe::FallbackScsv, String>>;
 }
 
 /// [`tls_check_probe`] over connections from `connector`.
@@ -62,6 +66,13 @@ impl<C: Connect + Sync> Prober for Probes<C> {
     ) -> impl Future<Output = Result<RenegotiationCompression, String>> {
         probe::probe_renegotiation_compression(&self.connector, version, &self.options)
     }
+
+    fn fallback_scsv(
+        &self,
+        version: ProtocolVersion,
+    ) -> impl Future<Output = Result<probe::FallbackScsv, String>> {
+        probe::probe_fallback_scsv(&self.connector, version, &self.options)
+    }
 }
 
 /// Which enumerations run for a supported version.
@@ -87,7 +98,8 @@ impl Plan {
 }
 
 /// Probes `SSLv2` and every version of [`PROBED_VERSIONS`] concurrently, then runs the enumerations of all
-/// supported versions concurrently (the connector's limit bounds the connections); returns the scan and a
+/// supported versions concurrently, together with the `TLS_FALLBACK_SCSV` probe of the highest supported
+/// version below the highest one (the connector's limit bounds the connections); returns the scan and a
 /// `scan.incomplete` finding if any probe failed or stopped early. Every probe is a phase of `reporter`.
 pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan, Option<Finding>) {
     let (ssl2, supports) = tokio::join!(
@@ -105,6 +117,12 @@ pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan,
     let highest_legacy = [ProtocolVersion::Tls12, ProtocolVersion::Tls11, ProtocolVersion::Tls10]
         .into_iter()
         .find(|version| supported(version));
+    let mut supported_versions = PROBED_VERSIONS.into_iter().filter(supported).rev();
+    let fallback_version = supported_versions.nth(1);
+    let fallback = OptionFuture::from(
+        fallback_version
+            .map(|version| reporter.during(Phase::FallbackScsv(version), prober.fallback_scsv(version))),
+    );
     let versions = join_all(PROBED_VERSIONS.into_iter().zip(supports).map(|(version, support)| async move {
         let VersionSupport::Supported { .. } = support else {
             return not_supported(version, &support);
@@ -147,11 +165,25 @@ pub(crate) async fn scan(prober: &impl Prober, reporter: Reporter<'_>) -> (Scan,
                 Err(reason) => Renegotiation { secure: None, compression_method: None, detail: Some(reason) },
             }),
         }
-    }))
-    .await;
-    let scan = Scan { versions: [ssl2_scan(ssl2)].into_iter().chain(versions).collect() };
+    }));
+    let (versions, fallback) = tokio::join!(versions, fallback);
+    let scan = Scan {
+        versions: [ssl2_scan(ssl2)].into_iter().chain(versions).collect(),
+        fallback_scsv: fallback_version.zip(fallback).map(|(version, result)| fallback_scsv(version, result)),
+    };
     let finding = incomplete_finding(&scan);
     (scan, finding)
+}
+
+fn fallback_scsv(version: ProtocolVersion, result: Result<probe::FallbackScsv, String>) -> FallbackScsv {
+    let (supported, downgrade_sentinel, detail) = match result {
+        Ok(probe::FallbackScsv::Supported) => (Some(true), None, None),
+        Ok(probe::FallbackScsv::NotSupported { downgrade_sentinel }) => {
+            (Some(false), Some(downgrade_sentinel), None)
+        }
+        Err(reason) => (None, None, Some(reason)),
+    };
+    FallbackScsv { version: CodePoint::version(version.id()), supported, downgrade_sentinel, detail }
 }
 
 /// `SSLv2` has no enumerations: its `SERVER-HELLO` lists the cipher specs.
@@ -234,6 +266,11 @@ fn incomplete_finding(scan: &Scan) -> Option<Finding> {
             reasons.push(format!("{} renegotiation: {reason}", v.version));
         }
     }
+    if let Some(fallback) = &scan.fallback_scsv
+        && let Some(reason) = &fallback.detail
+    {
+        reasons.push(format!("{} fallback SCSV: {reason}", fallback.version));
+    }
     (!reasons.is_empty()).then(|| {
         Finding::new(FindingId::ScanIncomplete, Severity::Info, "full scan incomplete")
             .with_detail(format!("{}; the results may lack accepted settings", reasons.join("; ")))
@@ -263,6 +300,8 @@ mod tests {
         renegotiation: HashMap<ProtocolVersion, Result<RenegotiationCompression, String>>,
         /// `None`: closes without an answer.
         ssl2: Option<Ssl2Support>,
+        /// `None`: refused with `inappropriate_fallback`.
+        fallback: Option<Result<probe::FallbackScsv, String>>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -345,6 +384,11 @@ mod tests {
                 .cloned()
                 .unwrap_or(Ok(RenegotiationCompression { secure_renegotiation: true, compression_method: 0 }))
         }
+
+        async fn fallback_scsv(&self, version: ProtocolVersion) -> Result<probe::FallbackScsv, String> {
+            self.record("fallback_scsv", version).await;
+            self.fallback.clone().unwrap_or(Ok(probe::FallbackScsv::Supported))
+        }
     }
 
     fn version_scan(scan: &Scan, version: ProtocolVersion) -> &VersionScan {
@@ -395,6 +439,7 @@ mod tests {
             "signature_schemes TLSv1.3",
             "renegotiation SSLv3",
             "renegotiation TLSv1.2",
+            "fallback_scsv TLSv1.2",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -434,6 +479,7 @@ mod tests {
                     Phase::SignatureSchemes(Tls12),
                     Phase::SignatureSchemes(Tls13),
                     Phase::Renegotiation(Tls12),
+                    Phase::FallbackScsv(Tls12),
                 ]
                 .map(|phase| format!("{phase:?}")),
             )
@@ -496,7 +542,16 @@ mod tests {
         let calls = fake.calls();
         let probed: Vec<_> =
             calls.iter().filter(|c| !c.starts_with("version ")).map(String::as_str).collect();
-        assert_eq!(probed, ["groups TLSv1.1", "renegotiation TLSv1.1", "suites TLSv1.0", "suites TLSv1.1"]);
+        assert_eq!(
+            probed,
+            [
+                "fallback_scsv TLSv1.0",
+                "groups TLSv1.1",
+                "renegotiation TLSv1.1",
+                "suites TLSv1.0",
+                "suites TLSv1.1"
+            ]
+        );
         let tls10 = version_scan(&scan, Tls10);
         assert_eq!(names(tls10.cipher_suites.as_ref()), ["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"]);
         assert_eq!((&tls10.groups, &tls10.signature_schemes, &tls10.renegotiation), (&None, &None, &None));
@@ -632,6 +687,67 @@ mod tests {
         assert_eq!(
             names(version_scan(&scan, Tls12).cipher_suites.as_ref()),
             ["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_scsv_with_the_second_highest_supported_version() {
+        let mut fake = Fake::supporting(&[Tls10, Tls12, Tls13]);
+        fake.ssl2 = Some(Ssl2Support::Supported { cipher_specs: vec![] });
+
+        let (result, finding) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(finding, None);
+        assert!(fake.calls().contains(&"fallback_scsv TLSv1.2".to_owned()), "{:?}", fake.calls());
+        assert_eq!(
+            result.fallback_scsv,
+            Some(FallbackScsv {
+                version: CodePoint::version(0x0303),
+                supported: Some(true),
+                downgrade_sentinel: None,
+                detail: None
+            })
+        );
+
+        fake.fallback = Some(Ok(probe::FallbackScsv::NotSupported { downgrade_sentinel: true }));
+        let (scan, _) = scan(&fake, Reporter::new(None, None)).await;
+        let fallback = scan.fallback_scsv.unwrap();
+        assert_eq!((fallback.supported, fallback.downgrade_sentinel), (Some(false), Some(true)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_fallback_scsv_probe_with_a_single_version() {
+        // SSLv2 has no TLS hello, so it does not count as a version to fall back to
+        let mut fake = Fake::supporting(&[Tls12]);
+        fake.ssl2 = Some(Ssl2Support::Supported { cipher_specs: vec![] });
+
+        let (scan, _) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(scan.fallback_scsv, None);
+        assert!(!fake.calls().iter().any(|c| c.starts_with("fallback_scsv")), "{:?}", fake.calls());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_fallback_scsv_probe_makes_the_scan_incomplete() {
+        let mut fake = Fake::supporting(&[Tls11, Tls12]);
+        fake.fallback = Some(Err("fatal alert protocol_version (70)".into()));
+
+        let (scan, finding) = scan(&fake, Reporter::new(None, None)).await;
+
+        assert_eq!(
+            scan.fallback_scsv,
+            Some(FallbackScsv {
+                version: CodePoint::version(0x0302),
+                supported: None,
+                downgrade_sentinel: None,
+                detail: Some("fatal alert protocol_version (70)".into())
+            })
+        );
+        assert_eq!(
+            finding.unwrap().detail.as_deref(),
+            Some(
+                "TLSv1.1 fallback SCSV: fatal alert protocol_version (70); the results may lack accepted settings"
+            )
         );
     }
 }

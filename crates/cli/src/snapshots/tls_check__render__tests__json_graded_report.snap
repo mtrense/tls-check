@@ -233,7 +233,16 @@ expression: render_json(&graded_report())
             },
             "renegotiation": null
           }
-        ]
+        ],
+        "fallback_scsv": {
+          "version": {
+            "id": 771,
+            "name": "TLSv1.2"
+          },
+          "supported": true,
+          "downgrade_sentinel": null,
+          "detail": null
+        }
       },
       "hsts": {
         "status": 200,
