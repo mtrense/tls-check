@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-12
+
 ### Added
 - Live progress on stderr (running phases and connections per address), shown when stderr is a terminal and cleared before the report; `--progress` forces it as plain lines, `--no-progress` turns it off
 - `--list-checks`: lists every check (finding ID) grouped by area with its severities, modes and conditions, without a target; `--quick`/`--full` and `--offline` filter, `--json` prints it as JSON (schema `schema/catalog.schema.json`)
@@ -12,6 +14,14 @@ All notable changes to this project are documented in this file. The format is b
 - Full mode probes Heartbleed (CVE-2014-0160) non-destructively with the highest supported of TLS 1.0–1.2: a `Heartbleed` row in Protocols, `heartbleed` in the JSON `scan` and a `CRIT` finding `tls.heartbleed`
 - Full mode checks for ROBOT (Bleichenbacher oracle) with the highest supported of TLS 1.0–1.2: five `ClientKeyExchange` messages with valid and broken PKCS#1 padding over RSA key exchange, with and without `ChangeCipherSpec`/`Finished`; a `ROBOT` row in Protocols, `robot` in the JSON `scan` and a `CRIT` finding `tls.robot` (strong or weak oracle)
 - Full mode probes CCS injection (CVE-2014-0224) with the highest supported of TLS 1.0–1.2 (two early `ChangeCipherSpec` records) and Ticketbleed (CVE-2016-9244) with TLS 1.2 (resuming the server's own session ticket with a 16-byte session ID): `CCS inject` and `Ticketbleed` rows in Protocols, `ccs_injection` and `ticketbleed` in the JSON `scan` and `CRIT` findings `tls.ccs_injection` and `tls.ticketbleed`
+- Engine progress events (`Options::progress`) for phases and connections
+- Check catalog with one entry per finding ID; the README findings table has an IDs column
+
+### Changed
+- The grade cap rule lives in the check catalog; the engine keeps only the DANE/DNSSEC exception
+
+### Security
+- serde_json 1.0.157 (fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) and serde 1.0.230 (replaces yanked 1.0.229)
 
 ## [0.2.0] - 2026-12-06
 
